@@ -1792,6 +1792,109 @@ test("hive2.3: rejected refresh requests login; temporary/timeout refresh keeps 
   }
 });
 
+function sharedKeychain(initial: string) {
+  const state = { raw: initial, reads: 0 };
+  return {
+    state,
+    chain: (refreshToken: string, expiresAt: number) => JSON.stringify({ claudeAiOauth: { accessToken: `access-for-${refreshToken}`, refreshToken, expiresAt, subscriptionType: "max" } }),
+    opts: {
+      keychainReader: async () => { state.reads += 1; return state.raw; },
+      keychainStateReader: async () => { state.reads += 1; return { status: "present" as const, raw: state.raw }; },
+      keychainWriter: async (_home: string, raw: string) => { state.raw = raw; return true; },
+    },
+  };
+}
+
+test("hon49.1: a refresh rejected because the CLI rotated the shared Keychain chain meanwhile re-reads and retries once with the advanced chain", async () => {
+  const r = rig();
+  try {
+    const account = seedExpiredClaude(r, "rotated", "cli-old");
+    const keychain = sharedKeychain(readFileSync(join(account.homePath, ".credentials.json"), "utf8"));
+    const sent: string[] = [];
+    const svc = service(r, {
+      ...keychain.opts,
+      fetchers: {
+        claudeRefresh: async (token) => {
+          sent.push(token);
+          if (token === "cli-old") {
+            keychain.state.raw = keychain.chain("cli-new", r.now() - 1);
+            return refused;
+          }
+          return granted({ accessToken: "daemon-access", refreshToken: "daemon-refresh", expiresAt: r.now() + HOUR });
+        },
+        claudeUsage: async () => ({ five_hour: { utilization: 1 }, seven_day: { utilization: 2 } }),
+      },
+    });
+    const [row] = await svc.refreshLimits([account.id]);
+    assert.deepEqual(sent, ["cli-old", "cli-new"], "one retry, with the chain the CLI advanced to");
+    assert.equal(row?.readable, true);
+    assert.equal(r.store.getAccount(account.id)?.status, "ok", "a raced rotation does not hold the account as auth_needed");
+    assert.ok(r.log.some(line => line === `account.refresh.retry account=${account.id} reason=chain_advanced`));
+    assert.ok(!r.log.some(line => /cli-old|cli-new|daemon-refresh|daemon-access/.test(line)), "no token value reaches the log");
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("hon49.2: a rejected refresh whose re-read finds the CLI already holds a fresh chain uses it without another refresh", async () => {
+  const r = rig();
+  try {
+    const account = seedExpiredClaude(r, "cli-refreshed", "cli-old");
+    const keychain = sharedKeychain(readFileSync(join(account.homePath, ".credentials.json"), "utf8"));
+    const sent: string[] = [];
+    const svc = service(r, {
+      ...keychain.opts,
+      fetchers: {
+        claudeRefresh: async (token) => {
+          sent.push(token);
+          keychain.state.raw = keychain.chain("cli-new", r.now() + HOUR);
+          return refused;
+        },
+        claudeUsage: async (token) => { assert.equal(token, "access-for-cli-new"); return { five_hour: { utilization: 1 }, seven_day: { utilization: 2 } }; },
+      },
+    });
+    const [row] = await svc.refreshLimits([account.id]);
+    assert.deepEqual(sent, ["cli-old"]);
+    assert.equal(row?.readable, true);
+    assert.equal(r.store.getAccount(account.id)?.status, "ok");
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("hon49.3: a rejected refresh whose re-read shows the same chain is not retried; a rejected retry is final", async () => {
+  const r = rig();
+  try {
+    const dead = seedExpiredClaude(r, "dead", "dead-refresh");
+    const deadKeychain = sharedKeychain(readFileSync(join(dead.homePath, ".credentials.json"), "utf8"));
+    const deadSent: string[] = [];
+    const deadSvc = service(r, { ...deadKeychain.opts, fetchers: { claudeRefresh: async (token) => { deadSent.push(token); return refused; } } });
+    await deadSvc.refreshLimits([dead.id]);
+    assert.deepEqual(deadSent, ["dead-refresh"], "an unchanged chain is never replayed");
+    assert.equal(r.store.getAccount(dead.id)?.status, "auth_needed");
+    assert.ok(!r.log.some(line => line.startsWith(`account.refresh.retry account=${dead.id}`)));
+
+    const churn = seedExpiredClaude(r, "churn", "churn-0");
+    const churnKeychain = sharedKeychain(readFileSync(join(churn.homePath, ".credentials.json"), "utf8"));
+    const churnSent: string[] = [];
+    const churnSvc = service(r, {
+      ...churnKeychain.opts,
+      fetchers: {
+        claudeRefresh: async (token) => {
+          churnSent.push(token);
+          churnKeychain.state.raw = churnKeychain.chain(`churn-${churnSent.length}`, r.now() - 1);
+          return refused;
+        },
+      },
+    });
+    await churnSvc.refreshLimits([churn.id]);
+    assert.deepEqual(churnSent, ["churn-0", "churn-1"], "exactly one retry even when the chain keeps moving");
+    assert.equal(r.store.getAccount(churn.id)?.status, "auth_needed");
+  } finally {
+    r.cleanup();
+  }
+});
+
 test("hive2.4: daemon-restart recovery re-attempts every auth_needed Claude account and leaves other harnesses alone", async () => {
   const r = rig();
   try {

@@ -1716,6 +1716,8 @@ export class HiveDaemon {
         this.runtimeStartHolds.set(row.beeId, "account_auth_needed");
         this.log(`runtime.start.held bee=${row.beeId} account=${row.account} code=account_auth_needed — Waiting for refreshed account material`);
       }
+      const account = this.mustStore().getAccount(row.account);
+      if (account && account.status !== "paused") this.scheduleRuntimeStartVerification(account, Date.now());
     }
     return blocked;
   }
@@ -1745,16 +1747,7 @@ export class HiveDaemon {
       this.log(`runtime.start.held bee=${bee.id} account=${account.id} command=${commandId} code=${readiness.code} — ${readiness.message}`);
     }
     const now = Date.now();
-    if (readiness.code === "credential_file_damaged") {
-      const revision = this.mustAccounts().credentialRevision(account);
-      const prior = this.runtimeStartProbeAt.get(account.id);
-      if (!prior || prior.revision !== revision || now >= prior.at) {
-        const attempts = prior?.revision === revision ? prior.attempts + 1 : 1;
-        this.runtimeStartProbeAt.set(account.id, { at: now + Math.min(30_000 * 2 ** Math.min(attempts - 1, 5), 15 * 60_000), attempts, revision });
-        this.log(`runtime.start.verify account=${account.id} attempt=${attempts} nextAttemptAt=${this.runtimeStartProbeAt.get(account.id)!.at}`);
-        this.mustAccounts().scheduleVerification([account.id]);
-      }
-    }
+    if (readiness.code === "credential_file_damaged" || readiness.code === "account_auth_needed") this.scheduleRuntimeStartVerification(account, now);
     const command = this.accountActivationCandidates.get(bee.id);
     if (command && now - command.enqueuedAt >= 60_000) {
       const credential = ["credential_file_damaged", "account_auth_needed", "account_credential_missing", "account_credential_invalid", "account_credential_expired"].includes(readiness.code);
@@ -1766,6 +1759,18 @@ export class HiveDaemon {
       if (!flag || (flag.detail.startsWith("account_credentials_unusable:") || flag.detail.startsWith("runtime_start_held:")) && flag.detail !== detail) this.mustStore().setFlag(bee.id, kind, detail);
     }
     return true;
+  }
+
+  private scheduleRuntimeStartVerification(account: AccountRow, now: number): void {
+    const accounts = this.accounts;
+    if (!accounts || this.stopping) return;
+    const revision = accounts.credentialRevision(account);
+    const prior = this.runtimeStartProbeAt.get(account.id);
+    if (prior && prior.revision === revision && now < prior.at) return;
+    const attempts = prior?.revision === revision ? prior.attempts + 1 : 1;
+    this.runtimeStartProbeAt.set(account.id, { at: now + Math.min(30_000 * 2 ** Math.min(attempts - 1, 5), 15 * 60_000), attempts, revision });
+    this.log(`runtime.start.verify account=${account.id} attempt=${attempts} nextAttemptAt=${this.runtimeStartProbeAt.get(account.id)!.at}`);
+    accounts.scheduleVerification([account.id]);
   }
 
   private sweepRunnerSocketsAtBoot(driver: RuntimeHost): void {

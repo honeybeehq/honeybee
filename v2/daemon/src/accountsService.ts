@@ -3884,7 +3884,7 @@ export class AccountsService {
     return locked.value;
   }
 
-  private async rotateClaudeChain(account: AccountRow, minTtlMs: number, runningClaude: boolean): Promise<ClaudeRefreshOutcome> {
+  private async rotateClaudeChain(account: AccountRow, minTtlMs: number, runningClaude: boolean, retried = false): Promise<ClaudeRefreshOutcome> {
     // Claude processes read the Keychain item first and refresh into it
     // alone, leaving a consumed refresh token in the home file and vault: the
     // chain is rotated only from a Keychain read that is known good.
@@ -3906,7 +3906,13 @@ export class AccountsService {
     }
     if (result.kind === "rejected") {
       this.log(`account.refresh.rejected account=${account.id} reason=${JSON.stringify(describeRefreshFailure(result))}`);
-      return { kind: "rejected" };
+      if (retried) return { kind: "rejected" };
+      const reread = await this.keychainStateReader(account.homePath).catch((): KeychainState => ({ status: "unreadable" }));
+      if (reread.status === "unreadable") return { kind: "rejected" };
+      const latest = await this.freshestClaudeCredential(account, reread);
+      if (!latest?.refreshToken || latest.refreshToken === credential.refreshToken) return { kind: "rejected" };
+      this.log(`account.refresh.retry account=${account.id} reason=chain_advanced`);
+      return this.rotateClaudeChain(account, minTtlMs, runningClaude, true);
     }
     if (result.kind !== "success") {
       const detail = `${result.kind}: ${describeRefreshFailure(result)}`;
