@@ -18,10 +18,10 @@
  * so tests never touch a real keychain; the default reader is a no-op off
  * macOS or under HIVE_NO_KEYCHAIN.
  */
-import { readClaudeKeychainState as readNativeKeychainState, securityExecutable } from "./nativeKeychain.ts";
+import { claudeKeychainAccount, readClaudeKeychainState as readNativeKeychainState, securityExecutable } from "./nativeKeychain.ts";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { homedir, userInfo } from "node:os";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 
@@ -129,7 +129,7 @@ export const writeClaudeKeychainEntry: KeychainWriter = async (homePath, credent
   } catch {
     return false;
   }
-  const username = userInfo().username;
+  const username = claudeKeychainAccount();
   const service = claudeKeychainService(homePath);
   const writeAndVerify = async (command: string, expected: string): Promise<boolean> => {
     try {
@@ -163,7 +163,7 @@ export const removeClaudeKeychainEntry: KeychainRemover = async homePath => {
   if (!keychainAvailable()) return false;
   const security = securityExecutable();
   try {
-    await execFileAsync(security, ["delete-generic-password", "-a", userInfo().username, "-s", claudeKeychainService(homePath)], { timeout: SECURITY_EXEC_TIMEOUT_MS });
+    await execFileAsync(security, ["delete-generic-password", "-a", claudeKeychainAccount(), "-s", claudeKeychainService(homePath)], { timeout: SECURITY_EXEC_TIMEOUT_MS });
     return true;
   } catch {
     return (await readClaudeKeychainState(homePath)).status === "absent";

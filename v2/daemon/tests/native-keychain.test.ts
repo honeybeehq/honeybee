@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { buildAddGenericPasswordCommand, claudeKeychainService, credentialDigest, decodeSecurityPasswordOutput, identityOnlyCredentials, keychainAvailable, readClaudeKeychain, readClaudeKeychainState, writeClaudeKeychainEntry } from "../src/nativeKeychain.ts";
+import { buildAddGenericPasswordCommand, claudeKeychainAccount, claudeKeychainService, credentialDigest, decodeSecurityPasswordOutput, identityOnlyCredentials, keychainAvailable, readClaudeKeychain, readClaudeKeychainState, writeClaudeKeychainEntry } from "../src/nativeKeychain.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -61,6 +61,16 @@ test("keychain reads distinguish explicit absence from unreadable and preserve p
   assert.deepEqual(await read(async () => ({ stdout: "\n" })), { status: "present", raw: "" });
   const healthy = '{"claudeAiOauth":{"accessToken":"a","expiresAt":1}}';
   assert.deepEqual(await read(async () => ({ stdout: `${healthy}\n` })), { status: "present", raw: healthy });
+});
+
+test("the Claude Keychain item account is the one Claude Code itself reads: USER first, the OS user otherwise, claude-code-user for names it refuses", () => {
+  assert.equal(claudeKeychainAccount({ USER: "ola" }, () => "ola"), "ola");
+  assert.equal(claudeKeychainAccount({ USER: "ola.n" }, () => "osuser"), "ola.n");
+  assert.equal(claudeKeychainAccount({}, () => "osuser"), "osuser");
+  assert.equal(claudeKeychainAccount({ USER: "" }, () => "osuser"), "osuser");
+  assert.equal(claudeKeychainAccount({ USER: "ola nordmann" }, () => "osuser"), "claude-code-user");
+  assert.equal(claudeKeychainAccount({}, () => "øla"), "claude-code-user");
+  assert.equal(claudeKeychainAccount({}, () => { throw new Error("no passwd entry"); }), "claude-code-user");
 });
 
 test("keychain reads prefer the current user's item over a same-service item under another account", async () => {

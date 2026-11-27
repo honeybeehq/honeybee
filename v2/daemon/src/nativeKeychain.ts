@@ -67,6 +67,16 @@ export function securityExecutable(env: NodeJS.ProcessEnv = process.env): string
   return shim;
 }
 
+export function claudeKeychainAccount(env: NodeJS.ProcessEnv = process.env, osUser: () => string = () => userInfo().username): string {
+  let account: string;
+  try {
+    account = env.USER || osUser();
+  } catch {
+    return "claude-code-user";
+  }
+  return /^[a-zA-Z0-9._-]+$/.test(account) ? account : "claude-code-user";
+}
+
 export function keychainAvailable(): boolean {
   // HIVE_NO_KEYCHAIN lets tests exercise activation against temp homes
   // without writing entries into the developer's real keychain.
@@ -145,7 +155,7 @@ export async function readClaudeKeychainState(homePath: string, deps: KeychainRe
     // replays a dead refresh token into auth_needed. The service-only lookup
     // stays as a fallback for legacy items stored under another account.
     const service = claudeKeychainService(homePath);
-    const account = deps.account ?? userInfo().username;
+    const account = deps.account ?? claudeKeychainAccount();
     try {
       const { stdout } = await execSecurity(["find-generic-password", "-w", "-a", account, "-s", service], { timeout: SECURITY_EXEC_TIMEOUT_MS });
       return { status: "present", raw: stdout.trim() };
@@ -288,7 +298,7 @@ export async function writeClaudeKeychainEntry(homePath: string, credentials: st
   } catch {
     return { ok: false, reason: "unrepresentable" };
   }
-  const username = userInfo().username;
+  const username = claudeKeychainAccount();
   const service = claudeKeychainService(homePath);
   const writeAndVerify = async (command: string, expected: string): Promise<boolean> => {
     try {
