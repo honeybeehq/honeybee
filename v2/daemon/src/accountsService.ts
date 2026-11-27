@@ -597,6 +597,16 @@ function claudeHomeIdentity(dir: string): ClaudeIdentity | null {
 }
 
 
+function liveRefreshToken(raw: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const oauth = (JSON.parse(raw) as { claudeAiOauth?: { refreshToken?: unknown } }).claudeAiOauth;
+    return typeof oauth?.refreshToken === "string" && oauth.refreshToken.trim().length > 0 ? oauth.refreshToken : null;
+  } catch {
+    return null;
+  }
+}
+
 function keychainDocument(state: KeychainState | null): Record<string, unknown> {
   if (state?.status !== "present") return {};
   try {
@@ -3908,9 +3918,10 @@ export class AccountsService {
       this.log(`account.refresh.rejected account=${account.id} reason=${JSON.stringify(describeRefreshFailure(result))}`);
       if (retried) return { kind: "rejected" };
       const reread = await this.keychainStateReader(account.homePath).catch((): KeychainState => ({ status: "unreadable" }));
-      if (reread.status === "unreadable") return { kind: "rejected" };
-      const latest = await this.freshestClaudeCredential(account, reread);
-      if (!latest?.refreshToken || latest.refreshToken === credential.refreshToken) return { kind: "rejected" };
+      const advanced = keychain.status === "present"
+        ? reread.status === "present" ? liveRefreshToken(reread.raw) : null
+        : reread.status === "absent" || reread.status === "unavailable" ? liveRefreshToken(readIfFile(join(account.homePath, ".credentials.json"))) : null;
+      if (!advanced || advanced === credential.refreshToken) return { kind: "rejected" };
       this.log(`account.refresh.retry account=${account.id} reason=chain_advanced`);
       return this.rotateClaudeChain(account, minTtlMs, runningClaude, true);
     }

@@ -21,7 +21,7 @@
 import { claudeKeychainAccount, readClaudeKeychainState as readNativeKeychainState, securityExecutable } from "./nativeKeychain.ts";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 
@@ -162,10 +162,14 @@ export type KeychainRemover = (homePath: string) => Promise<boolean>;
 export const removeClaudeKeychainEntry: KeychainRemover = async homePath => {
   if (!keychainAvailable()) return false;
   const security = securityExecutable();
-  try {
-    await execFileAsync(security, ["delete-generic-password", "-a", claudeKeychainAccount(), "-s", claudeKeychainService(homePath)], { timeout: SECURITY_EXEC_TIMEOUT_MS });
-    return true;
-  } catch {
-    return (await readClaudeKeychainState(homePath)).status === "absent";
+  let osUser: string | null = null;
+  try { osUser = userInfo().username; } catch {}
+  let deleted = false;
+  for (const account of new Set([claudeKeychainAccount(), ...(osUser ? [osUser] : [])])) {
+    try {
+      await execFileAsync(security, ["delete-generic-password", "-a", account, "-s", claudeKeychainService(homePath)], { timeout: SECURITY_EXEC_TIMEOUT_MS });
+      deleted = true;
+    } catch {}
   }
+  return deleted || (await readClaudeKeychainState(homePath)).status === "absent";
 };

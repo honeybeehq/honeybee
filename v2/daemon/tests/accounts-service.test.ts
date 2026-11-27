@@ -1793,13 +1793,17 @@ test("hive2.3: rejected refresh requests login; temporary/timeout refresh keeps 
 });
 
 function sharedKeychain(initial: string) {
-  const state = { raw: initial, reads: 0 };
+  const state: { raw: string; reads: number; mode: "present" | "absent" | "unreadable" | "throws" } = { raw: initial, reads: 0, mode: "present" };
   return {
     state,
     chain: (refreshToken: string, expiresAt: number) => JSON.stringify({ claudeAiOauth: { accessToken: `access-for-${refreshToken}`, refreshToken, expiresAt, subscriptionType: "max" } }),
     opts: {
-      keychainReader: async () => { state.reads += 1; return state.raw; },
-      keychainStateReader: async () => { state.reads += 1; return { status: "present" as const, raw: state.raw }; },
+      keychainReader: async () => { state.reads += 1; if (state.mode === "throws") throw new Error("security failed"); return state.mode === "present" ? state.raw : null; },
+      keychainStateReader: async () => {
+        state.reads += 1;
+        if (state.mode === "throws") throw new Error("security failed");
+        return state.mode === "present" ? { status: "present" as const, raw: state.raw } : { status: state.mode };
+      },
       keychainWriter: async (_home: string, raw: string) => { state.raw = raw; return true; },
     },
   };
@@ -1890,6 +1894,61 @@ test("hon49.3: a rejected refresh whose re-read shows the same chain is not retr
     await churnSvc.refreshLimits([churn.id]);
     assert.deepEqual(churnSent, ["churn-0", "churn-1"], "exactly one retry even when the chain keeps moving");
     assert.equal(r.store.getAccount(churn.id)?.status, "auth_needed");
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("hon49.4: a rejected Keychain chain is never retried from an older copy: a Keychain item gone, unreadable or failing on the re-read ends the refresh", async () => {
+  const r = rig();
+  try {
+    for (const mode of ["absent", "unreadable", "throws"] as const) {
+      const account = seedExpiredClaude(r, `reread-${mode}`, "home-consumed");
+      const keychain = sharedKeychain(JSON.stringify({ claudeAiOauth: { accessToken: "kc-access", refreshToken: "kc-live", expiresAt: r.now() - 1 } }));
+      const sent: string[] = [];
+      const svc = service(r, {
+        ...keychain.opts,
+        fetchers: {
+          claudeRefresh: async (token) => {
+            sent.push(token);
+            keychain.state.mode = mode;
+            return refused;
+          },
+        },
+      });
+      await svc.refreshLimits([account.id]);
+      assert.deepEqual(sent, ["kc-live"], `re-read ${mode}: the consumed home copy is never sent`);
+      assert.equal(r.store.getAccount(account.id)?.status, "auth_needed");
+      assert.ok(!r.log.some(line => line.startsWith(`account.refresh.retry account=${account.id}`)));
+    }
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("hon49.5: without a Keychain, a rejected refresh retries once when the CLI rotated the home file meanwhile", async () => {
+  const r = rig();
+  try {
+    const account = seedExpiredClaude(r, "home-rotated", "home-old");
+    const sent: string[] = [];
+    const svc = service(r, {
+      keychainReader: async () => null,
+      keychainStateReader: async () => ({ status: "unavailable" as const }),
+      fetchers: {
+        claudeRefresh: async (token) => {
+          sent.push(token);
+          if (token === "home-old") {
+            writeFileSync(join(account.homePath, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "x", refreshToken: "home-new", expiresAt: r.now() - 1 } }));
+            return refused;
+          }
+          return granted({ accessToken: "daemon-access", refreshToken: "daemon-refresh", expiresAt: r.now() + HOUR });
+        },
+        claudeUsage: async () => ({ five_hour: { utilization: 1 }, seven_day: { utilization: 2 } }),
+      },
+    });
+    await svc.refreshLimits([account.id]);
+    assert.deepEqual(sent, ["home-old", "home-new"]);
+    assert.equal(r.store.getAccount(account.id)?.status, "ok");
   } finally {
     r.cleanup();
   }

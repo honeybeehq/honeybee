@@ -112,6 +112,7 @@ for (const stayAlive of [false, true]) test(`auth death isolated daemons: revoke
     const first = await cb.request<SendRpcResult>("send", { beeId, body: "first queued message" });
     const second = await cb.request<SendRpcResult>("send", { beeId, body: "second queued message" });
     assert.deepEqual(first.runtimeStartHold, { code: "account_auth_needed", message: "Waiting for refreshed account material" });
+    await poll(async () => new RegExp(`runtime\\.start\\.verify account=${leasedId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} attempt=1 `).test(readFileSync(join(holder.dir, "hived.log"), "utf8")), "the auth-death hold schedules verification");
     assert.equal((await view(beeId)).runtime?.generation, generation);
     if (!stayAlive) {
       await db.kill(); cb.close(); db = await startDaemon(holder.dir, { env: env(holder.dir), stopTimeoutMs: 30_000 }); cb = await db.client();

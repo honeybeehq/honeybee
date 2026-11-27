@@ -1747,7 +1747,7 @@ export class HiveDaemon {
       this.log(`runtime.start.held bee=${bee.id} account=${account.id} command=${commandId} code=${readiness.code} — ${readiness.message}`);
     }
     const now = Date.now();
-    if (readiness.code === "credential_file_damaged" || readiness.code === "account_auth_needed") this.scheduleRuntimeStartVerification(account, now);
+    if (readiness.code === "credential_file_damaged" || readiness.code === "account_auth_needed" && account.status === "auth_needed") this.scheduleRuntimeStartVerification(account, now);
     const command = this.accountActivationCandidates.get(bee.id);
     if (command && now - command.enqueuedAt >= 60_000) {
       const credential = ["credential_file_damaged", "account_auth_needed", "account_credential_missing", "account_credential_invalid", "account_credential_expired"].includes(readiness.code);
