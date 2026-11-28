@@ -1,4 +1,4 @@
-import type { CoreStore, QuotaRecoveryRow } from "../../core/src/index.ts";
+import { AGY_HELD_TURN_REASON, type CoreStore, type QuotaRecoveryRow } from "../../core/src/index.ts";
 
 export class QuotaRecovery {
   private readonly store: CoreStore;
@@ -29,6 +29,10 @@ export class QuotaRecovery {
       live += 1;
       if (!this.store.quotaRecoveryValid(row)) {
         this.store.cancelQuotaRecovery(row.id, "control_or_placement_changed");
+        continue;
+      }
+      if (row.state === "waiting" && row.reason === AGY_HELD_TURN_REASON) {
+        live -= 1;
         continue;
       }
       if (row.state === "rotating") {

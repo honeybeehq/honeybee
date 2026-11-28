@@ -7,7 +7,7 @@ import { admitSecretExecution } from "./secretExecution.ts";
 import type { BeeTellParams, BeeReactParams, HumanOutputMode, BeeTellResult, BeeReactResult, SetHumanOutputModeResult } from "../../core/src/humanOutputTypes.ts";
 import type { AutomationKind, HumanChatAdmission } from "../../core/src/types.ts";
 import { isQuotaTextFallback } from "../../adapters/src/quota.ts";
-import { ACCOUNT_PIN_SCOPES, type AccountPinScope } from "../../core/src/index.ts";
+import { ACCOUNT_PIN_SCOPES, AGY_HELD_TURN_REASON, HELD_TURN_SUPERSEDED, type AccountPinScope } from "../../core/src/index.ts";
 import { isFableModel, autoswapDisabled, isThreadWriterLockedDetail, beeFlagDetail, renderFlagDetail, startFloorFlagDetail, startFloorOfFlagDetail, START_FLOOR_FLAG_PREFIX } from "../../core/src/index.ts";
 import { StartFloor, hostTmpPath, type StartSubstrate, type StartVolumeRolePath, type StartVolumeStatfs } from "./startFloor.ts";
 import { RUNNER_SOCKET_FILE_NAME, sweepRunnerSockets } from "./runnerSocketSweep.ts";
@@ -673,7 +673,6 @@ export function beeIdentityEnv(
 }
 
 const OP_LOG_TAIL = 40;
-const AGY_HELD_TURN_REASON = "agy_held_turn";
 /** `account.lease` margin requests above a day are a caller bug: no Claude access token lives that long. */
 const MAX_LEASE_MIN_TTL_MS = 24 * 60 * 60_000;
 const MIN_TICK_YIELD_MS = 1;
@@ -4141,6 +4140,9 @@ export class HiveDaemon {
       const tags = Array.isArray(params.tags) ? params.tags.filter((tag): tag is string => typeof tag === "string") : [];
       const pin = store.accountPinOf({ agent, tags, parentId: typeof params.parentId === "string" ? params.parentId : null });
       if (pin) {
+        if (!store.getAccount(pin.account)) {
+          throw new RpcError("agy_account_required", `${operation}: the agy account ${pin.account} pinned to ${pin.scope} ${pin.id} no longer exists; pin an agy account to the Project or Champion, or pass --account`, { harness: agent, pin });
+        }
         request = pin.account;
         pinReason = `pinned to ${pin.scope} ${pin.id}`;
       } else if (store.listAccounts({ harness: agent }).length === 0) {
@@ -5271,7 +5273,7 @@ export class HiveDaemon {
         : inherited?.ok
         ? { account: inherited.account, reason: inherited.reason, allocation: inherited.receipt, reservationId: inherited.reservation?.id }
         : this.resolveSpawnAccount(accountRequest, targetAgent,
-            { args: args ?? [], allocationContext: params.allocationContext, allocationClaim: params.allocationClaim },
+            { args: args ?? [], allocationContext: params.allocationContext, allocationClaim: params.allocationClaim, tags: bee.tags, parentId: bee.parentId },
             key, "handoff", expected.generation, source.account, beeId);
       const { account, reason, allocation, reservationId } = resolved;
       // The switch installs the target account's home env over the bee's own
@@ -9189,7 +9191,14 @@ export class HiveDaemon {
   private admitProviderTurn(beeId: string, generation: number): boolean {
     const store = this.mustStore();
     const bee = store.getBee(beeId);
-    if (bee && this.isAgyAgent(bee.agent)) return store.heldRateLimitedTurn(beeId) === null;
+    if (bee && this.isAgyAgent(bee.agent)) {
+      const held = store.heldRateLimitedTurn(beeId);
+      if (held) {
+        store.cancelQuotaRecovery(held.id, HELD_TURN_SUPERSEDED);
+        this.log(`turn.held_superseded bee=${beeId} recovery=${held.id} messages=${held.messageIds.join(",") || "-"}`);
+      }
+      return true;
+    }
     if (!bee?.account || bee.activeMoveId || bee.activeHandoffId || !this.accounts || autoswapDisabled(bee) || bee.agent !== "claude" && bee.agent !== "codex") return true;
     const recoveries = store.listQuotaRecoveries(beeId);
     const pending = recoveries.find(row => (row.state === "waiting" || row.state === "rotating") && store.quotaRecoveryValid(row));
@@ -9228,8 +9237,7 @@ export class HiveDaemon {
     return false;
   }
 
-  private recoverAgyTurnInPlace(row: import("../../core/src/index.ts").QuotaRecoveryRow, bee: BeeRow): void {
-    void bee;
+  private parkAgyHeldTurn(row: import("../../core/src/index.ts").QuotaRecoveryRow): void {
     this.mustStore().waitQuotaRecovery(row.id, null, AGY_HELD_TURN_REASON);
   }
 
@@ -9240,7 +9248,7 @@ export class HiveDaemon {
     if (!row || row.state !== "waiting" || !store.quotaRecoveryValid(row)) return;
     let bee = store.getBee(row.beeId)!;
     if (this.isAgyAgent(bee.agent)) {
-      this.recoverAgyTurnInPlace(row, bee);
+      this.parkAgyHeldTurn(row);
       return;
     }
     if (row.trigger === "proactive" && accounts.proactiveOwnerWaitExpired(row.createdAt)) {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_AGENTS } from "../src/config.ts";
-import { RpcError, type MailboxResult, type SendRpcResult, type SpawnResult, type SwapAccountResult, type ViewResult } from "../src/protocol.ts";
+import { RpcError, type SendRpcResult, type SpawnResult, type SwapAccountResult, type ViewResult } from "../src/protocol.ts";
 import type { AccountAddResult, AccountGetResult, AccountListResult, AccountPinClearResult, AccountPinListResult, AccountPinSetResult } from "../src/protocol.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 
@@ -104,18 +104,15 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
       return current.view.turnStop?.held ? current : null;
     }, "typed rate-limited turn end", 60_000);
     assert.deepEqual(stopped.view.turnStop, {
-      reason: "rate_limited", stopReason: null, errorCode: 429, detail: "Resource has been exhausted (e.g. check quota).",
+      reason: "rate_limited", stopReason: null, errorCode: 429, detail: "matched error code 429: Resource has been exhausted (e.g. check quota).",
       resetsAt: null, retryAfterSeconds: null, account: a.id, generation: stopped.view.generation, at: stopped.view.turnStop!.at,
       held: true, heldMessageIds: [held.messageId], recoveryId: stopped.view.turnStop!.recoveryId,
     });
     assert.ok(stopped.view.flags.includes("resource_blocked"));
     assert.equal(stopped.view.runtimeState, "idle");
 
-    const later = await client.request<SendRpcResult>("send", { beeId, body: "queued behind the limit" });
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    assert.equal(promptTexts(log).some((text) => text.includes("queued behind the limit")), false, "later mail is not delivered into a rate-limited session");
-    const { messages } = await client.request<MailboxResult>("mailbox", { beeId });
-    assert.equal(messages.find((m) => m.id === later.messageId)?.deliveredAt ?? null, null, "and stays in the mailbox");
+    assert.equal(promptTexts(log).filter((text) => text.includes("held message one")).length, 1, "nothing resends the held message by itself");
     assert.equal((await view(beeId)).bee?.account, a.id, "no automatic rotation to account b");
     const limited = await client.request<AccountGetResult>("account.get", { id: a.id });
     assert.deepEqual(limited.rateLimit && [limited.rateLimit.resetsAt, limited.rateLimit.beeId, limited.rateLimit.generation], [null, beeId, stopped.view.generation], "the account row carries the limit with an unknown reset");
@@ -126,17 +123,12 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
     const again = await client.request<SwapAccountResult>("bee.swapAccount", { beeId, account: b.id, idempotencyKey: "move-to-b" });
     assert.equal(again.commandId, moved.commandId, "the idempotency key returns the original move");
 
-    await waitFor(async () => promptTexts(log).some((text) => text.includes("queued behind the limit")) ? true : null, "held and queued mail delivered on account b", 60_000);
-    const texts = promptTexts(log);
-    const heldAt = texts.flatMap((text, index) => text.includes("held message one") ? [index] : []);
-    const queuedAt = texts.findIndex((text) => text.includes("queued behind the limit"));
-    assert.equal(heldAt.length, 2, "the held message is replayed once after the move");
-    assert.ok(heldAt[1]! < queuedAt, "in FIFO order before later mail");
+    await waitFor(async () => promptTexts(log).filter((text) => text.includes("held message one")).length === 2 ? true : null, "held message replayed on account b", 60_000);
     await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop ? true : null, "normal turn on b clears the stop", 60_000);
     const after = await view(beeId);
     assert.equal(after.bee?.account, b.id);
     assert.notEqual(after.bee?.providerSessionId, firstSession, "a new agy session on account b: a's session lives in a's home");
-    assert.equal(after.view.flags.includes("resource_blocked"), false);
+    await waitFor(async () => (await view(beeId)).view.flags.includes("resource_blocked") ? null : true, "a normal turn on b clears resource_blocked", 30_000);
   } finally {
     await daemon.stop();
     cleanup();
@@ -195,6 +187,110 @@ test("a stated reset is recorded but never resumes by itself; refusal holds with
     await waitFor(async () => (await view(beeId)).view.flags.includes("auth_needed") ? true : null, "session auth error flags the bee", 60_000);
     await waitFor(async () => (await client.request<AccountGetResult>("account.get", { id: a.id })).account.status === "auth_needed" ? true : null, "signed-out is learned from the session's own auth error", 30_000);
     setStop(a.home, null);
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("a new message supersedes a held turn and is delivered; a still-limited agy holds again, one attempt per sent message", { timeout: 240_000 }, async () => {
+  const { client, daemon, dir, log, cleanup, account } = await rig();
+  try {
+    const a = await account("a");
+    const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
+    const { beeId } = await client.request<SpawnResult>("spawn", { name: "agy-supersede", agent: "agy", cwd: dir, args: ["acp"], account: a.id });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "agy booted", 60_000);
+    const sentCount = (text: string) => promptTexts(log).filter((prompt) => prompt.includes(text)).length;
+    for (const shape of ["rate_limit_error", "refusal"]) {
+      setStop(a.home, { shape });
+      const first = await client.request<SendRpcResult>("send", { beeId, body: `${shape} first` });
+      const held = await waitFor(async () => (await view(beeId)).view.turnStop?.heldMessageIds.includes(first.messageId) ? (await view(beeId)).view.turnStop : null, `${shape}: first message held`, 60_000);
+      const firstRecovery = held.recoveryId;
+      const second = await client.request<SendRpcResult>("send", { beeId, body: `${shape} second` });
+      const reheld = await waitFor(async () => (await view(beeId)).view.turnStop?.heldMessageIds.includes(second.messageId) ? (await view(beeId)).view.turnStop : null, `${shape}: second message delivered, still limited, held again`, 60_000);
+      assert.deepEqual(reheld.heldMessageIds, [second.messageId], `${shape}: the new hold is for the new message only`);
+      assert.equal(sentCount(`${shape} first`), 1, `${shape}: the superseded message is not resent`);
+      assert.equal(sentCount(`${shape} second`), 1, `${shape}: one attempt per sent message`);
+      const snapshot = await client.request<{ quotaRecoveries?: Array<{ id: string; state: string; reason: string | null }> }>("snapshot", {});
+      assert.deepEqual(snapshot.quotaRecoveries?.filter((row) => row.id === firstRecovery).map((row) => [row.state, row.reason]), [["cancelled", "superseded_by_message"]], `${shape}: the first hold ends typed`);
+      setStop(a.home, null);
+      const third = await client.request<SendRpcResult>("send", { beeId, body: `${shape} third` });
+      await waitFor(async () => {
+        const current = await view(beeId);
+        return current.view.runtimeState === "idle" && !current.view.turnStop && sentCount(`${shape} third`) === 1 ? true : null;
+      }, `${shape}: once agy answers, the next message runs normally`, 60_000);
+      void third;
+    }
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("a machine restart while a turn is held keeps the stop visible; sending again works", { timeout: 240_000 }, async () => {
+  const { client: first, daemon: firstDaemon, dir, log, cleanup, account } = await rig();
+  let daemon: DaemonHandle = firstDaemon;
+  try {
+    const a = await account("a");
+    const { beeId } = await first.request<SpawnResult>("spawn", { name: "agy-restart", agent: "agy", cwd: dir, args: ["acp"], account: a.id });
+    await waitFor(async () => (await first.request<ViewResult>("view", { beeId })).view.runtimeState === "idle" ? true : null, "agy booted", 60_000);
+    setStop(a.home, { shape: "rate_limit_error" });
+    const held = await first.request<SendRpcResult>("send", { beeId, body: "held across a restart" });
+    const before = await waitFor(async () => (await first.request<ViewResult>("view", { beeId })).view.turnStop?.held ? (await first.request<ViewResult>("view", { beeId })) : null, "held", 60_000);
+    const pid = before.runtime?.pid;
+    assert.ok(pid, "runtime pid");
+    first.close();
+    await daemon.kill();
+    process.kill(pid!, "SIGKILL");
+    await waitFor(() => { try { process.kill(pid!, 0); return null; } catch { return true; } }, "agy runtime gone", 10_000);
+    daemon = await startDaemon(dir, { env: { HIVE_GATEWAYS_DISABLE: "1" } });
+    const client = await daemon.client();
+    const after = await waitFor(async () => {
+      const current = await client.request<ViewResult>("view", { beeId });
+      return current.view.runtimeState === "stopped" ? current : null;
+    }, "runtime reconciled stopped after the restart", 30_000);
+    assert.equal(after.view.exitCause, "machine_restart");
+    assert.equal(after.view.turnStop?.reason, "rate_limited", "the stop and its reason are still shown");
+    assert.deepEqual(after.view.turnStop?.heldMessageIds, [held.messageId], "the stopped message is still marked as held, not done");
+    assert.ok(after.view.flags.includes("resource_blocked"));
+    setStop(a.home, null);
+    await client.request("send", { beeId, body: "after the restart" });
+    await waitFor(async () => {
+      const current = await client.request<ViewResult>("view", { beeId });
+      return current.view.runtimeState === "idle" && !current.view.turnStop && promptTexts(log).some((text) => text.includes("after the restart")) ? true : null;
+    }, "sending again revives the bee and the message runs", 60_000);
+    assert.equal(promptTexts(log).filter((text) => text.includes("held across a restart")).length, 1, "the stopped message was not silently replayed");
+    client.close();
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("a bee created with the old print-mode args revives cleanly over ACP", { timeout: 180_000 }, async () => {
+  const { client, daemon, dir, log, cleanup, account } = await rig();
+  try {
+    const a = await account("a");
+    const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
+    const legacy = ["--print=", "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--print-timeout", "12h", "--model", "gemini-4-argon", "--conversation", "old-print-id"];
+    const { beeId } = await client.request<SpawnResult>("spawn", { name: "agy-legacy", agent: "agy", cwd: dir, args: legacy, account: a.id });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "legacy-args bee booted", 60_000);
+    assert.deepEqual((await view(beeId)).bee?.args, legacy, "the stored args are left as they were");
+    const boots = () => stubLog(log).filter((m) => Array.isArray(m.argv));
+    assert.deepEqual(boots().at(-1)?.argv, ["acp"], "agy runs acp with the print plumbing stripped");
+    const configs = () => stubLog(log).filter((m) => m.method === "session/set_config_option").map((m) => (m.params as { configId: string; value: string }));
+    assert.deepEqual(configs().map((c) => [c.configId, c.value]), [["model", "gemini-4-argon"]], "--model still reaches the ACP session");
+    const generation = (await view(beeId)).view.generation!;
+    await client.request("stop", { beeId });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "stopped" ? true : null, "stopped", 30_000);
+    await client.request("send", { beeId, body: "after revive" });
+    await waitFor(async () => {
+      const current = await view(beeId);
+      return current.view.generation! > generation && current.view.runtimeState === "idle" && promptTexts(log).some((text) => text.includes("after revive")) ? true : null;
+    }, "revived over ACP and answered", 60_000);
+    assert.deepEqual(boots().at(-1)?.argv, ["acp"]);
+    assert.ok(stubLog(log).some((m) => m.method === "session/resume"), "the revive resumes its ACP session, not the old print --conversation id");
+    assert.equal(stubLog(log).some((m) => m.method === "session/resume" && JSON.stringify(m.params).includes("old-print-id")), false);
   } finally {
     await daemon.stop();
     cleanup();
@@ -265,8 +361,19 @@ test("an agy account pinned to a Project or Champion is inherited by its workers
     assert.equal(veraSub.account, b.id, "a subagent of a started Champion inherits its pin");
     await client.request("champion.put", { id: "nopin", name: "No Pin", agent: "agy", idempotencyKey: "champ-nopin" });
     await rejects(() => client.request("champion.start", { id: "nopin", idempotencyKey: "start-nopin" }), "agy_account_required", AGY_FIX);
+    const stubWorker = await client.request<SpawnResult>("spawn", { name: "p1-stub-handoff", agent: "stub", cwd: dir, tags: ["apiary:project=p-1"], account: null });
+    const stubView = await waitFor(async () => { const v = await view(stubWorker.beeId); return v.view.runtimeState === "idle" ? v : null; }, "stub worker idle", 60_000);
+    const handoff = await client.request<{ to?: { account?: string | null } }>("bee.handoff", { beeId: stubWorker.beeId, idempotencyKey: "h-p1", expected: { generation: stubView.runtime!.generation, agent: "stub" }, target: { agent: "agy" } });
+    void handoff;
+    await waitFor(async () => (await view(stubWorker.beeId)).bee?.account === a.id ? true : null, "a handoff to agy with no account resolves the Project pin from the bee's tags", 60_000);
     const external = await client.request<SpawnResult>("spawn", { name: "kernel-worker", agent: "agy", cwd: dir, args: ["acp"], parentId: "remote-orchestrator-id", parentExternal: true, tags: ["apiary:project=p-1", "apiary:role=worker"] });
     assert.equal(external.account, a.id, "a worker whose orchestrator lives on another node resolves the pin from its own Project tag");
+
+    const spare = await account("spare");
+    await client.request("account.pin.set", { scope: "project", id: "p-spare", account: spare.id });
+    await client.request("account.remove", { id: spare.id });
+    assert.deepEqual((await client.request<AccountPinListResult>("account.pin.list", { scope: "project", id: "p-spare" })).pins, [], "removing an account clears its pins");
+    await rejects(() => client.request("spawn", { name: "p-spare-worker", agent: "agy", cwd: dir, args: ["acp"], tags: ["apiary:project=p-spare"] }), "agy_account_required", AGY_FIX);
   } finally {
     await daemon.stop();
     cleanup();

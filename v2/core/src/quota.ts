@@ -9,6 +9,8 @@ export type QuotaBoundary = {
 
 export const TURN_STOP_REASONS = ["rate_limited", "refusal", "unknown_stop_reason"] as const;
 export type TurnStopReason = (typeof TURN_STOP_REASONS)[number];
+export const AGY_HELD_TURN_REASON = "agy_held_turn";
+export const HELD_TURN_SUPERSEDED = "superseded_by_message";
 export const HELD_TURN_STOP_REASONS: ReadonlySet<TurnStopReason> = new Set(["rate_limited", "refusal"]);
 
 export type TurnStop = {

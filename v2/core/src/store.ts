@@ -8107,6 +8107,11 @@ export class CoreStore {
         this.stmt("DELETE FROM login_flows WHERE id = ?").run(flow.id);
         this.audit("login_flow.removed", null, { flowId: flow.id, account: id, reason: "account_removed" });
       }
+      for (const pin of this.listAccountPins()) {
+        if (pin.account !== id) continue;
+        this.stmt("DELETE FROM meta WHERE key = ?").run(`account_pin:${pin.scope}:${pin.id}`);
+        this.audit("account.pin", null, { action: "clear", previous: pin, reason: "account_removed" });
+      }
       this.stmt("DELETE FROM accounts WHERE id = ?").run(id);
       // A cursor pointing at the removed account is stale but harmless (the
       // rotation treats an unknown last id as "start over"); drop it anyway

@@ -1,7 +1,7 @@
 import { automationDeliveryClass } from "../../core/src/types.ts";
 import { runSteps, type Steps } from "../../core/src/loopPacer.ts";
 import { renderMailBatch } from "./mailBatch.ts";
-import type { QuotaBoundary, TurnStop } from "../../core/src/quota.ts";
+import { AGY_HELD_TURN_REASON, type QuotaBoundary, type TurnStop } from "../../core/src/quota.ts";
 import { deliveryConfirmationIntentFits } from "../../core/src/deliveryConfirmationTypes.ts";
 import {ProcessIdentityUnavailableError} from "../../driver-hsr/src/psutil.ts";
 import { ExecutionFenceError } from "../../core/src/executionFence.ts";
@@ -765,6 +765,8 @@ export class DaemonCore {
       quota: { harness: "agy", window: "other", resetsAt: stop.resetsAt ?? null, providerCategory: stop.reason === "refusal" ? "acp_refusal" : "acp_rate_limit_error" },
       turn: { messageIds, progress: held.progress },
     });
+    const recovery = this.store.heldRateLimitedTurn(beeId);
+    if (recovery) this.store.waitQuotaRecovery(recovery.id, null, AGY_HELD_TURN_REASON);
     this.log(`turn.held bee=${beeId} gen=${generation} reason=${stop.reason} messages=${messageIds.join(",") || "-"}`);
   }
 
