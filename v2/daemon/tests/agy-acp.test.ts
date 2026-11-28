@@ -7,7 +7,7 @@ import { composeSpawn } from "../src/daemon.ts";
 import { BUILTIN_AGENTS } from "../src/config.ts";
 import { createTranscriptProjector } from "../../adapters/src/transcripts.ts";
 import type { TranscriptProjectedEvent } from "../../adapters/src/transcript.ts";
-import type { DeployInfoResult, ListResult, SpawnResult, ViewResult } from "../src/protocol.ts";
+import type { DeployInfoResult, InterruptResult, ListResult, SpawnResult, ViewResult } from "../src/protocol.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 
 const STUB = fileURLToPath(new URL("./fixtures/agy-acp-stub.mjs", import.meta.url));
@@ -128,9 +128,12 @@ test("a live agy ACP bee maps tools, permission requests and usage, interrupts, 
     assert.deepEqual(usage?.kind === "token_usage" ? [usage.usage, usage.model, usage.modelContextWindow] : null,
       [{ input: 200, output: 20, cacheRead: 80, cacheWrite: 0, reasoning: 6, total: 300 }, "gemini-4-argon-low", 1048576]);
 
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "tool turn ended", 30_000);
     await client.request("send", { beeId, body: "WAIT-FOR-CANCEL" });
-    await waitFor(async () => (await view(beeId)).view.working ? true : null, "turn running", 30_000);
-    await client.request("bee.interrupt", { beeId });
+    const assistantTexts = () => project(logPath).flatMap((event) => event.kind === "message" && event.role === "assistant" ? [event.text] : []);
+    await waitFor(async () => (await view(beeId)).view.working && assistantTexts().includes("working") ? true : null, "agy is inside the turn to cancel", 30_000);
+    const interrupted = await client.request<InterruptResult>("bee.interrupt", { beeId });
+    assert.equal(interrupted.interrupted, true, "the interrupt reaches the running turn");
     await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "interrupted turn ended", 30_000);
     assert.ok(stubLog(log).some((m) => m.method === "session/cancel"), "interrupt sends session/cancel");
     const lastTurnEnd = () => project(logPath).filter((event) => event.kind === "turn_end").at(-1);

@@ -33,7 +33,7 @@ jobs:
           test "$(node -p 'process.platform + "-" + process.arch')" = "${{ matrix.target }}"
           node scripts/build-peercred.mjs
           node scripts/probe-peercred.mjs
-      - name: Verify forced-platform daemon provenance on macOS
+      - name: Verify forced-platform daemon provenance and ACP runtimes on macOS
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -42,7 +42,7 @@ jobs:
           brew list tmux >/dev/null 2>&1 || brew install tmux
           npm ci
           npm run build
-          node scripts/run-v2-daemon-tests.mjs v2/daemon/tests/local-rpc-security.test.ts v2/daemon/tests/human-ref.test.ts v2/daemon/tests/local-rpc-trust.test.ts
+          node scripts/run-v2-daemon-tests.mjs v2/daemon/tests/local-rpc-security.test.ts v2/daemon/tests/human-ref.test.ts v2/daemon/tests/local-rpc-trust.test.ts v2/daemon/tests/agy-acp.test.ts v2/daemon/tests/kimi.test.ts v2/daemon/tests/turn-quiet-rpc.test.ts
       - uses: actions/upload-artifact@v4
         with:
           name: peercred-${{ matrix.target }}
