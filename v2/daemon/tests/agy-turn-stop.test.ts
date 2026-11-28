@@ -151,6 +151,11 @@ test("a stated reset is recorded but never resumes by itself; refusal holds with
     await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "agy booted", 60_000);
     const sentCount = (text: string) => promptTexts(log).filter((prompt) => prompt.includes(text)).length;
 
+    const watch = await daemon.client();
+    const frames: WatchFrame[] = [];
+    watch.onEvent = (frame: WatchFrame) => frames.push(frame);
+    await watch.request("watch");
+    const putsOfA = () => frames.flatMap((frame) => frame.type === "delta" ? frame.events : []).filter((event) => event.kind === "account.put" && (event.payload.account as { id: string }).id === a.id).map((event) => event.payload.account as { exhaustedAt: number | null });
     const resetAt = new Date(Date.now() + 3000);
     setStop(a.home, { shape: "rate_limit_error", resetTime: resetAt.toISOString(), retryDelay: "3s" });
     const held = await client.request<SendRpcResult>("send", { beeId, body: "held past the reset" });
@@ -166,6 +171,10 @@ test("a stated reset is recorded but never resumes by itself; refusal holds with
     await waitFor(async () => sentCount("held past the reset") > 1 || promptTexts(log).some((text) => text.includes("Continue the interrupted turn")) ? true : null, "explicit retry delivers the held turn", 60_000);
     await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop ? true : null, "retried turn ends normally", 60_000);
     await waitFor(async () => (await client.request<AccountGetResult>("account.get", { id: a.id })).rateLimit === null ? true : null, "a successful turn clears the account limit", 30_000);
+    await waitFor(() => putsOfA().some((row) => row.exhaustedAt === null) && putsOfA().some((row) => row.exhaustedAt !== null) ? true : null, "the limit ending is published as account.put (exhaustedAt null), after the put that set it", 10_000);
+    const lastSet = putsOfA().map((row) => row.exhaustedAt !== null).lastIndexOf(true);
+    assert.ok(putsOfA().slice(lastSet + 1).some((row) => row.exhaustedAt === null), "the clearing put comes after the last limiting put");
+    watch.close();
 
     setStop(a.home, { shape: "refusal" });
     const refused = await client.request<SendRpcResult>("send", { beeId, body: "refuse me" });
