@@ -245,9 +245,11 @@ match can be told apart from a status match. Then:
   unknown (`null`). Honeybee never estimates one.
 - The turn's messages are held so that a move or retry can replay them. The
   hold never gates delivery. A new message to the bee cancels the hold
-  (`superseded_by_message`) and is delivered normally. If agy is still
-  limited, that turn stops and holds the new message instead. That is one
-  attempt per sent message, and never a timer.
+  (`superseded_by_message`) and is delivered normally. The stopped message is
+  dropped: it is not replayed, and a later move or retry never brings it
+  back. To run it again, send it again. If agy is still limited,
+  the new turn stops and holds the new message instead. That is one attempt per
+  sent message, and never a timer.
 - The held turn is never resumed by itself, not even after a stated reset.
 - While a turn is held, the idle runtime is not stopped. After a machine
   restart, `turnStop` and its reason still show, with the stopped message in
