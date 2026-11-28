@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openCoreStore } from "../../core/src/index.ts";
 import { RuntimeHost } from "../src/index.ts";
-import { agyAdapter, claudeAdapter, stubAdapter } from "../../adapters/src/index.ts";
+import { agyAcpAdapter, claudeAdapter, stubAdapter } from "../../adapters/src/index.ts";
 import type { AdapterSignal } from "../../adapters/src/types.ts";
 import type { DriverObservation } from "../../harness/src/driver.ts";
 import { scaledMs } from "../../core/tests/timeScale.ts";
@@ -877,18 +877,15 @@ test("agy auth before init is flag evidence, not real boot evidence", async (t) 
   const fake = join(dir, "preinit-auth-agy.mjs");
   writeFileSync(fake, `
     process.stdout.write(JSON.stringify({
-      event: "result",
-      result: {
-        conversation_id: "",
-        status: "ERROR",
-        error: "authentication failed or timed out",
-      },
+      jsonrpc: "2.0",
+      id: 1,
+      error: { code: -32000, message: "authentication failed or timed out" },
     }) + "\\n");
     setTimeout(() => process.exit(0), 50);
   `);
   const driver = new RuntimeHost({
     sessionLogDir: join(dir, "logs"),
-    resolve: () => ({ adapter: agyAdapter, command: process.execPath, args: [fake] }),
+    resolve: () => ({ adapter: agyAcpAdapter({ cwd: dir, allowPermissions: false }), command: process.execPath, args: [fake] }),
   });
   try {
     driver.start("agy-auth", 1);

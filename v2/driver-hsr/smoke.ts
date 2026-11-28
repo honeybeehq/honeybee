@@ -5,7 +5,7 @@
  *   npm run v2:smoke -- claude [--model m]   # real claude CLI from PATH
  *   npm run v2:smoke -- codex  [--model m]   # real codex app-server from PATH
  *   npm run v2:smoke -- grok   [--model m]   # real grok agent stdio from PATH
- *   npm run v2:smoke -- agy    [--model m]   # real agy print mode from PATH
+ *   npm run v2:smoke -- agy    [--model m]   # real agy acp from PATH
  *   npm run v2:smoke -- muse   [--model m] [--provider echo]  # real muse serve from PATH
  *
  * Spawns ONE real bee (plus one short-lived boot-delivery bee), runs two short
@@ -19,7 +19,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RuntimeHost, type SpawnSpec } from "./src/index.ts";
-import { agyAdapter, claudeAdapter, codexAdapter, grokAdapter, grokSpawnPlan, museAdapter, museSpawnPlan, stubAdapter } from "../adapters/src/index.ts";
+import { agyAcpAdapter, claudeAdapter, codexAdapter, grokAdapter, grokSpawnPlan, museAdapter, museSpawnPlan, stubAdapter } from "../adapters/src/index.ts";
 import type { DeliverOutcome, DriverObservation } from "../harness/src/driver.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -42,16 +42,9 @@ function specFor(): SpawnSpec {
   switch (harness) {
     case "agy":
       return {
-        adapter: agyAdapter,
+        adapter: agyAcpAdapter({ cwd, allowPermissions: true, ...(model ? { model } : {}) }),
         command: "agy",
-        args: [
-          "--print=",
-          "--input-format", "stream-json",
-          "--output-format", "stream-json",
-          "--dangerously-skip-permissions",
-          "--print-timeout", "12h",
-          ...(model ? ["--model", model] : []),
-        ],
+        args: ["acp"],
         cwd,
         env: { ...(process.env as Record<string, string>), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
       };

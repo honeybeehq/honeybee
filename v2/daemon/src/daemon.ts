@@ -243,10 +243,8 @@ import { claudeProjectKey } from "../../adapters/src/claude.ts";
 import { renderTranscriptLines } from "../../adapters/src/transcripts.ts";
 import {
   agyAcpAdapter,
-  agyAdapter,
   agyArgGrammar,
   agySpawnPlan,
-  AGY_ACP_SUBCOMMAND,
   AGY_AUTH_METHOD_ENV,
   claudeAdapter,
   claudeArgGrammar,
@@ -512,7 +510,7 @@ function adapterFor(
 ): HarnessAdapter | null {
   switch (name) {
     case "agy":
-      return agyAdapter;
+      return agyAcpAdapter({ cwd, allowPermissions: false, mcpServers: grokMcpServers, ...(providerSessionId ? { resumeSessionId: providerSessionId } : {}) });
     case "claude":
       return claudeAdapter;
     case "codex": {
@@ -600,22 +598,19 @@ export function composeSpawn(
     : [];
   const composed = composeArgv(grammar, [spec.args, spec.defaultArgs, bee.args, resume, startup]);
   if (adapterName === "agy") {
-    const ownArgs = spec.args?.includes(AGY_ACP_SUBCOMMAND) ? composed : composeArgv(grammar, [spec.defaultArgs, bee.args]);
-    const plan = agySpawnPlan(composed, ownArgs);
-    if (plan.acp) {
-      const authMethodId = spawnEnv[AGY_AUTH_METHOD_ENV];
-      return {
-        adapter: agyAcpAdapter({
-          cwd: bee.cwd, allowPermissions: plan.allowPermissions, mcpServers: grokMcpServers,
-          ...(plan.model ? { model: plan.model } : {}),
-          ...(plan.effort ? { effort: plan.effort } : {}),
-          ...(plan.mode ? { mode: plan.mode } : {}),
-          ...(authMethodId ? { authMethodId } : {}),
-          ...(bee.providerSessionId ? { resumeSessionId: bee.providerSessionId } : {}),
-        }),
-        args: plan.argv, model: plan.model,
-      };
-    }
+    const plan = agySpawnPlan(composed);
+    const authMethodId = spawnEnv[AGY_AUTH_METHOD_ENV];
+    return {
+      adapter: agyAcpAdapter({
+        cwd: bee.cwd, allowPermissions: plan.allowPermissions, mcpServers: grokMcpServers,
+        ...(plan.model ? { model: plan.model } : {}),
+        ...(plan.effort ? { effort: plan.effort } : {}),
+        ...(plan.mode ? { mode: plan.mode } : {}),
+        ...(authMethodId ? { authMethodId } : {}),
+        ...(bee.providerSessionId ? { resumeSessionId: bee.providerSessionId } : {}),
+      }),
+      args: plan.argv, model: plan.model,
+    };
   }
   if (adapterName === "kimi") {
     const plan = kimiSpawnPlan(composed);

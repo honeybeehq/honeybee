@@ -1,8 +1,3 @@
-/**
- * agy print-mode adapter. agy emits NDJSON on stdout and accepts one NDJSON
- * user envelope per turn on stdin. The protocol was captured from agy 1.1.24
- * on 2026-09-02; unknown events remain replayable log noise.
- */
 import {
   asObject,
   bootedToIdle,
@@ -24,84 +19,6 @@ import {
 } from "./transcript.ts";
 import { createGrokProjector, isGrokCheckpointState, type GrokCheckpointState, type GrokMcpServerStdio } from "./grok.ts";
 
-function resultSignals(resultValue: unknown): AdapterSignal[] {
-  const result = asObject(resultValue);
-  if (!result || typeof result.status !== "string") return [];
-
-  if (result.status === "SUCCESS") {
-    return [...successfulTurnClears(), { kind: "turn_ended" }];
-  }
-
-  if (result.status === "ERROR") {
-    const message = typeof result.error === "string"
-      ? result.error
-      : typeof result.response === "string" && result.response.length > 0
-        ? result.response
-        : "agy result error";
-    const signals: AdapterSignal[] = [];
-    if (isAuthNeededMessage(message)) {
-      signals.push({ kind: "flag", flag: "auth_needed", action: "set", detail: message.slice(0, 500) });
-    } else if (isResourceBlockedMessage(message)) {
-      signals.push({ kind: "flag", flag: "resource_blocked", action: "set", detail: message.slice(0, 500) });
-    }
-    signals.push({ kind: "turn_ended" });
-    return signals;
-  }
-
-  // CANCELED is a normal terminal result. In request-review mode, a queued
-  // next message can cancel a tool approval without crashing the process.
-  return [{ kind: "turn_ended" }];
-}
-
-export function parseAgyLine(line: string): AdapterSignal[] {
-  const message = parseJsonLine(line);
-  if (!message || typeof message.event !== "string") return [];
-
-  switch (message.event) {
-    case "init": {
-      const sessionId = typeof message.conversation_id === "string" && message.conversation_id.length > 0
-        ? message.conversation_id
-        : undefined;
-      return bootedToIdle(sessionId);
-    }
-    case "step_update": {
-      const update = asObject(message.step_update);
-      return update?.step_type === "agent_response" ? [{ kind: "turn_started" }] : [];
-    }
-    case "result":
-      return resultSignals(message.result);
-    default:
-      return [];
-  }
-}
-
-/** One stream-json input line in the shape accepted by agy 1.1.24. */
-export function encodeAgyMessage(body: string): string {
-  return JSON.stringify({
-    event: "user",
-    message: { content: [{ type: "text", text: body }] },
-  });
-}
-
-export function agyResumeArgs(providerSessionId: string): string[] {
-  return ["--conversation", providerSessionId];
-}
-
-export const agyAdapter: HarnessAdapter = {
-  harness: "agy",
-  acceptsMidTurn: false,
-  confirmsDelivery: false,
-  readyAtSpawn: false,
-  bootLines(): string[] {
-    return [];
-  },
-  parseLine: parseAgyLine,
-  encodeMessage(body: string, _ctx: EncodeContext): string | null {
-    return encodeAgyMessage(body);
-  },
-  resumeArgs: agyResumeArgs,
-};
-
 export const AGY_ACP_SUBCOMMAND = "acp";
 export const AGY_AUTH_METHOD_ENV = "HIVE_AGY_AUTH_METHOD";
 
@@ -116,9 +33,13 @@ export interface AgyAcpOptions {
   mcpServers?: readonly GrokMcpServerStdio[];
 }
 
-export type AgySpawnPlan =
-  | { acp: false }
-  | { acp: true; argv: string[]; model?: string; effort?: string; mode?: string; allowPermissions: boolean };
+export interface AgySpawnPlan {
+  argv: string[];
+  model?: string;
+  effort?: string;
+  mode?: string;
+  allowPermissions: boolean;
+}
 
 const AGY_PRINT_ONLY_VALUE_FLAGS = new Set(["--input-format", "--output-format", "--print-timeout", "--conversation", "--json-schema", "--project", "--settings"]);
 const AGY_PRINT_ONLY_BOOLEAN_FLAGS = new Set(["--print", "--prompt", "-p", "--continue", "-c", "--new-project", "--remote-agent", "--remote-control", "--disable-slash-commands"]);
@@ -129,12 +50,11 @@ function flagParts(arg: string): { flag: string; inline?: string } {
   return eq === -1 ? { flag: arg } : { flag: arg.slice(0, eq), inline: arg.slice(eq + 1) };
 }
 
-export function agySpawnPlan(args: readonly string[], permissionArgs: readonly string[] = args): AgySpawnPlan {
-  let acp = false;
+export function agySpawnPlan(args: readonly string[]): AgySpawnPlan {
   let model: string | undefined;
   let effort: string | undefined;
   let mode: string | undefined;
-  const allowPermissions = permissionArgs.includes("--dangerously-skip-permissions");
+  const allowPermissions = args.includes("--dangerously-skip-permissions");
   const rest: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -146,7 +66,7 @@ export function agySpawnPlan(args: readonly string[], permissionArgs: readonly s
       i += 1;
       return next;
     };
-    if (arg === AGY_ACP_SUBCOMMAND) acp = true;
+    if (arg === AGY_ACP_SUBCOMMAND) continue;
     else if (flag === "--model") model = value();
     else if (flag === "--effort") effort = value();
     else if (flag === "--mode") mode = value();
@@ -156,9 +76,7 @@ export function agySpawnPlan(args: readonly string[], permissionArgs: readonly s
     else if (AGY_ACP_VALUE_FLAGS.has(flag) && inline === undefined && args[i + 1] !== undefined) rest.push(arg, args[++i]!);
     else rest.push(arg);
   }
-  if (!acp) return { acp: false };
   return {
-    acp: true,
     argv: [AGY_ACP_SUBCOMMAND, ...rest],
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),

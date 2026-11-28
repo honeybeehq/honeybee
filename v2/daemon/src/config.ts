@@ -564,13 +564,7 @@ export const BUILTIN_AGENTS: Record<string, AgentSpecConfig> = {
   },
   agy: {
     command: "agy",
-    args: [
-      "--print=",
-      "--input-format", "stream-json",
-      "--output-format", "stream-json",
-      "--dangerously-skip-permissions",
-      "--print-timeout", "12h",
-    ],
+    args: ["acp"],
     adapter: "agy",
     env: { AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
   },

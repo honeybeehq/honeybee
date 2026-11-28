@@ -16,14 +16,14 @@ function request(signals: AdapterSignal[]): Record<string, unknown> {
   return JSON.parse(respond.lines[0]!) as Record<string, unknown>;
 }
 
-test("agy spawn plan: acp anywhere selects ACP, lifts model/effort/mode/permissions and drops print plumbing", () => {
-  assert.deepEqual(agySpawnPlan(["--print=", "--input-format", "stream-json", "--model", "gemini-4-neon"]), { acp: false });
+test("agy spawn plan: always ACP, lifts model/effort/mode/permissions and drops print plumbing from older bees", () => {
+  assert.deepEqual(agySpawnPlan(["--print=", "--input-format", "stream-json", "--model", "gemini-4-neon"]), { argv: ["acp"], model: "gemini-4-neon", allowPermissions: false });
   assert.deepEqual(agySpawnPlan([
     "--print=", "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--print-timeout", "12h",
     "--dangerously-skip-permissions", "acp", "--model=gemini-4-neon-high", "--effort", "xhigh", "--mode", "auto", "--conversation", "old", "--agent", "acp", "--sandbox",
-  ]), { acp: true, argv: ["acp", "--agent", "acp", "--sandbox"], model: "gemini-4-neon-high", effort: "xhigh", mode: "auto", allowPermissions: true });
-  assert.deepEqual(agySpawnPlan(["acp"]), { acp: true, argv: ["acp"], allowPermissions: false });
-  assert.deepEqual(agySpawnPlan(["--print=", "--dangerously-skip-permissions", "acp"], ["acp"]), { acp: true, argv: ["acp"], allowPermissions: false }, "permission comes from the bee's own args");
+  ]), { argv: ["acp", "--agent", "acp", "--sandbox"], model: "gemini-4-neon-high", effort: "xhigh", mode: "auto", allowPermissions: true });
+  assert.deepEqual(agySpawnPlan(["acp"]), { argv: ["acp"], allowPermissions: false });
+  assert.deepEqual(agySpawnPlan([]), { argv: ["acp"], allowPermissions: false });
   assert.throws(() => agySpawnPlan(["acp", "--model"]), /--model requires a value/);
 });
 

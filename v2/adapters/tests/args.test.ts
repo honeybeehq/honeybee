@@ -95,30 +95,16 @@ test("args.compose.6: grokSpawnPlan lifts --model/--effort in front of stdio", (
 });
 
 test("args.compose.7: agy valued flags use later-wins composition and permission bypass is idempotent", () => {
-  const valueFlags = [
-    "--model",
-    "--effort",
-    "--conversation",
-    "--print-timeout",
-    "--agent",
-    "--project",
-    "--log-file",
-    "--add-dir",
-    "--mode",
-  ];
-  assert.deepEqual([...agyArgGrammar.valueFlags], valueFlags);
+  assert.deepEqual([...agyArgGrammar.valueFlags], ["--model", "--effort", "--agent", "--log-file", "--add-dir", "--mode"]);
   const argv = composeArgv(agyArgGrammar, [
-    ["--print=", "--dangerously-skip-permissions", "--model", "default", "--print-timeout", "12h"],
+    ["acp", "--dangerously-skip-permissions", "--model", "default"],
     ["--dangerously-skip-permissions", "--model=gemini-3.8-flash-low", "--effort", "high"],
-    ["--conversation", "recorded-session"],
   ]);
   assert.deepEqual(argv, [
-    "--print=",
+    "acp",
     "--dangerously-skip-permissions",
-    "--print-timeout", "12h",
     "--model=gemini-3.8-flash-low",
     "--effort", "high",
-    "--conversation", "recorded-session",
   ]);
 });
 

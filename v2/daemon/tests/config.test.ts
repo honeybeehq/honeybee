@@ -65,13 +65,7 @@ test("config.1: absent file resolves to pure defaults (the file may be absent)",
     assert.deepEqual(cfg.agents.agy, BUILTIN_AGENTS.agy);
     assert.deepEqual(cfg.agents.agy, {
       command: "agy",
-      args: [
-        "--print=",
-        "--input-format", "stream-json",
-        "--output-format", "stream-json",
-        "--dangerously-skip-permissions",
-        "--print-timeout", "12h",
-      ],
+      args: ["acp"],
       adapter: "agy",
       env: { AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
     });

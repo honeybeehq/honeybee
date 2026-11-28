@@ -18,11 +18,12 @@ function firstRequest(signals: ReturnType<NonNullable<ReturnType<typeof composeS
   return JSON.parse(respond.lines[0]!) as Record<string, unknown>;
 }
 
-test("agy keeps print mode unless the argv carries agy's acp subcommand", () => {
+test("agy always runs over ACP, with or without the acp subcommand in the bee's args", () => {
   const spec = BUILTIN_AGENTS.agy!;
-  const print = composeSpawn(spec, "agy", { cwd: "/tmp", args: ["--model", "gemini-4-neon"], providerSessionId: "conv-1" });
-  assert.deepEqual(print.args, [...spec.args!, "--model", "gemini-4-neon", "--conversation", "conv-1"]);
-  assert.deepEqual(print.adapter?.bootLines(), []);
+  assert.deepEqual(spec.args, ["acp"]);
+  const plain = composeSpawn(spec, "agy", { cwd: "/tmp", args: ["--model", "gemini-4-neon"], providerSessionId: "conv-1" });
+  assert.deepEqual(plain.args, ["acp"]);
+  assert.equal(JSON.parse(plain.adapter!.bootLines()[0]!).method, "initialize");
 
   const acp = composeSpawn(spec, "agy", { cwd: "/work", args: ["--dangerously-skip-permissions", "acp", "--model", "gemini-4-neon", "--effort", "xhigh", "--add-dir", "/extra"], providerSessionId: null });
   assert.deepEqual(acp.args, ["acp", "--add-dir", "/extra"], "print plumbing and lifted flags never reach agy acp");
@@ -31,9 +32,9 @@ test("agy keeps print mode unless the argv carries agy's acp subcommand", () => 
   assert.equal(spec.env?.AGY_CLI_DISABLE_AUTO_UPDATE, "1", "the ACP path inherits the agent spec env");
 });
 
-test("an agy ACP bee answers permissions from its own args, never from the print-mode plumbing", () => {
+test("an agy ACP bee answers permissions from its args, never from the old print-mode plumbing", () => {
   const spec = BUILTIN_AGENTS.agy!;
-  assert.ok(spec.args?.includes("--dangerously-skip-permissions"), "the print spec carries the flag for print mode");
+  assert.equal(spec.args?.includes("--dangerously-skip-permissions"), false);
   const answer = (args: string[], agent = spec) => {
     const { adapter } = composeSpawn(agent, "agy", { cwd: "/work", args, providerSessionId: null });
     const reply = firstRequest(adapter!.parseLine(JSON.stringify({ jsonrpc: "2.0", id: "1", method: "session/request_permission", params: { options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } })));

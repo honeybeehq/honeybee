@@ -200,24 +200,19 @@ test("args.daemon.2c: composeSpawn injects live gateways into Grok session setup
   assert.deepEqual(setup.params.mcpServers, mcpServers);
 });
 
-test("args.daemon.2d: composeSpawn agy keeps model and effort on argv, de-duplicates yolo, and resumes by conversation", () => {
+test("args.daemon.2d: composeSpawn agy always runs ACP, lifts model and effort into the session, and resumes by session id", () => {
   const spec = { ...BUILTIN_AGENTS.agy!, defaultArgs: ["--model", "default", "--dangerously-skip-permissions"] };
   const r = composeSpawn(spec, "agy", bee({
-    args: ["--model", "gemini-3.8-flash-low", "--effort", "high", "--conversation", "stale"],
+    args: ["--model", "gemini-3.8-flash-low", "--effort", "high"],
     providerSessionId: "conversation-1",
   }));
-  assert.deepEqual(r.args, [
-    "--print=",
-    "--input-format", "stream-json",
-    "--output-format", "stream-json",
-    "--dangerously-skip-permissions",
-    "--print-timeout", "12h",
-    "--model", "gemini-3.8-flash-low",
-    "--effort", "high",
-    "--conversation", "conversation-1",
-  ]);
-  assert.equal(r.model, undefined);
+  assert.deepEqual(r.args, ["acp"]);
+  assert.equal(r.model, "gemini-3.8-flash-low");
   assert.equal(r.adapter?.harness, "agy");
+  const init = JSON.parse(r.adapter!.bootLines()[0]!) as { method: string };
+  assert.equal(init.method, "initialize");
+  const legacy = composeSpawn({ command: "agy", args: ["--print=", "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--print-timeout", "12h"], adapter: "agy" }, "agy", bee({ args: ["--conversation", "stale"] }));
+  assert.deepEqual(legacy.args, ["acp"], "a config still carrying the old print args runs ACP");
 });
 
 test("args.daemon.3: composeSpawn stub/unknown — verbatim concatenation, no de-dup, no resume; unknown adapter → null", () => {
