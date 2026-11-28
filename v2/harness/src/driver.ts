@@ -82,6 +82,7 @@ export interface DriverObservation {
   endedQuiet?: boolean;
   lastMessage?: string;
   stop?: TurnStop;
+  held?: { messageIds: number[]; progress: "none" | "some" | "unknown" };
 }
 
 export interface DeliverOutcome {

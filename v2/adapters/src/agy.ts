@@ -13,7 +13,6 @@ import {
   type InterruptContext,
   type TurnStop,
 } from "./types.ts";
-import type { QuotaBoundary } from "../../core/src/quota.ts";
 import {
   projectorCheckpoint, checkpointRecord, checkpointEntries, checkpointNullable,
   checkpointString, checkpointStrings, checkpointBoolean, checkpointNumber,
@@ -107,7 +106,6 @@ function acpFailure(message: string, startup: boolean): AdapterSignal[] {
 }
 
 const AGY_KNOWN_STOP_REASONS = new Set(["end_turn", "max_tokens", "max_turn_requests", "cancelled"]);
-const AGY_RATE_LIMIT_STOP_REASONS = new Set(["refusal"]);
 const AGY_RATE_LIMIT_ERROR_CODES = new Set([429]);
 const AGY_RATE_LIMIT_STATUSES = new Set(["RESOURCE_EXHAUSTED", "RATE_LIMIT_EXCEEDED", "QUOTA_EXHAUSTED"]);
 const AGY_RESET_KEYS = ["resetsAt", "resetAt", "resetTime", "reset_time", "resets_at", "quotaResetTime", "quotaResetTimeStamp"];
@@ -159,10 +157,9 @@ function agyErrorIsRateLimit(error: Record<string, unknown>, message: string): b
     || (m.includes("quota") && (m.includes("exceeded") || m.includes("exhausted"))) || m.includes("usage limit"));
 }
 
-function agyRateLimited(stop: TurnStop, category: QuotaBoundary["providerCategory"]): AdapterSignal[] {
-  const quota: QuotaBoundary = { harness: "agy", window: "other", resetsAt: stop.resetsAt ?? null, providerCategory: category };
+function agyRateLimited(stop: TurnStop): AdapterSignal[] {
   return [
-    { kind: "flag", flag: "resource_blocked", action: "set", detail: `agy rate limited: ${stop.detail}`.slice(0, 500), quota, ...(stop.resetsAt !== undefined ? { resetsAt: stop.resetsAt } : {}) },
+    { kind: "flag", flag: "resource_blocked", action: "set", detail: `agy rate limited: ${stop.detail}`.slice(0, 500), ...(stop.resetsAt !== undefined ? { resetsAt: stop.resetsAt } : {}) },
     { kind: "turn_ended", stop },
   ];
 }
@@ -174,7 +171,7 @@ export function agyPromptEndSignals(row: Record<string, unknown>): AdapterSignal
     const errorCode = typeof error.code === "number" ? error.code : undefined;
     const base = { detail: message.slice(0, 500), ...(errorCode !== undefined ? { errorCode } : {}) };
     if (isAuthNeededMessage(message)) return [{ kind: "flag", flag: "auth_needed", action: "set", detail: message.slice(0, 500) }, { kind: "turn_ended" }];
-    if (agyErrorIsRateLimit(error, message)) return agyRateLimited({ reason: "rate_limited", ...base, ...agyStatedLimitTimes(error) }, "acp_rate_limit_error");
+    if (agyErrorIsRateLimit(error, message)) return agyRateLimited({ reason: "rate_limited", ...base, ...agyStatedLimitTimes(error) });
     const blocked: AdapterSignal[] = isResourceBlockedMessage(message) ? [{ kind: "flag", flag: "resource_blocked", action: "set", detail: message.slice(0, 500) }] : [];
     return [...blocked, { kind: "turn_ended", stop: { reason: "unknown_stop_reason", ...base } }];
   }
@@ -184,9 +181,7 @@ export function agyPromptEndSignals(row: Record<string, unknown>): AdapterSignal
   if (stopReason === "end_turn" || stopReason === undefined) return [...successfulTurnClears(), { kind: "turn_ended" }];
   if (typeof stopReason === "string" && AGY_KNOWN_STOP_REASONS.has(stopReason)) return [{ kind: "turn_ended" }];
   const named = typeof stopReason === "string" ? stopReason : JSON.stringify(stopReason);
-  if (typeof stopReason === "string" && AGY_RATE_LIMIT_STOP_REASONS.has(stopReason)) {
-    return agyRateLimited({ reason: "rate_limited", stopReason, detail: `agy ended the turn with stopReason ${named}`, ...agyStatedLimitTimes(result) }, "acp_refusal");
-  }
+  if (stopReason === "refusal") return [{ kind: "turn_ended", stop: { reason: "refusal", stopReason, detail: "agy refused the turn (stopReason refusal)" } }];
   return [{ kind: "turn_ended", stop: { reason: "unknown_stop_reason", stopReason: named, detail: `agy ended the turn with an unrecognised stopReason ${named}`.slice(0, 500) } }];
 }
 

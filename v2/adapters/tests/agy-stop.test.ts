@@ -14,12 +14,9 @@ test("agy stop: end_turn clears flags; cancelled, max_tokens and max_turn_reques
   }
 });
 
-test("agy stop: stopReason refusal is a typed rate limit with an unknown reset and a quota boundary that holds the turn", () => {
-  const signals = end({ result: { stopReason: "refusal" } });
-  assert.deepEqual(signals, [
-    { kind: "flag", flag: "resource_blocked", action: "set", detail: "agy rate limited: agy ended the turn with stopReason refusal",
-      quota: { harness: "agy", window: "other", resetsAt: null, providerCategory: "acp_refusal" } },
-    { kind: "turn_ended", stop: { reason: "rate_limited", stopReason: "refusal", detail: "agy ended the turn with stopReason refusal" } },
+test("agy stop: stopReason refusal is its own typed reason, not a rate limit: no flag, no reset", () => {
+  assert.deepEqual(end({ result: { stopReason: "refusal" } }), [
+    { kind: "turn_ended", stop: { reason: "refusal", stopReason: "refusal", detail: "agy refused the turn (stopReason refusal)" } },
   ]);
 });
 
@@ -27,8 +24,7 @@ test("agy stop: a 429 / RESOURCE_EXHAUSTED error is a rate limit; the reset time
   const stated = end({ error: { code: 429, message: "Resource has been exhausted (e.g. check quota).", data: { status: "RESOURCE_EXHAUSTED", resetTime: "2026-11-28T22:00:00Z" } } });
   const resetsAt = Date.parse("2026-11-28T22:00:00Z");
   assert.deepEqual(stated, [
-    { kind: "flag", flag: "resource_blocked", action: "set", detail: "agy rate limited: Resource has been exhausted (e.g. check quota).",
-      quota: { harness: "agy", window: "other", resetsAt, providerCategory: "acp_rate_limit_error" }, resetsAt },
+    { kind: "flag", flag: "resource_blocked", action: "set", detail: "agy rate limited: Resource has been exhausted (e.g. check quota).", resetsAt },
     { kind: "turn_ended", stop: { reason: "rate_limited", detail: "Resource has been exhausted (e.g. check quota).", errorCode: 429, resetsAt } },
   ]);
 

@@ -484,6 +484,7 @@ export const RPC_ERROR_CODES = [
   "account_referenced",
   /** `auto` found no usable account (none registered/credentialed, all paused, or none untried). */
   "account_unavailable",
+  "agy_account_required",
   /** New automatic work is queued until fresh quota/activity facts expose safe capacity. */
   "account_wait",
   /** A portable allocator-owner claim is absent or unknown. */

@@ -3685,7 +3685,7 @@ export class HiveDaemon {
     }
     const onlyAccountIds = this.admissionAccountIdsParam(params, "onlyAccountIds");
     if (this.isAgyAgent(harness) && onlyAccountIds?.size !== 1) {
-      throw new RpcError("account_unavailable", "account.admission.acquire: agy accounts are chosen explicitly; pass exactly one agy account in onlyAccountIds", { reason: "agy_account_required" });
+      throw new RpcError("agy_account_required", "account.admission.acquire: agy accounts are never chosen automatically; pass exactly one agy account in onlyAccountIds (the Project's or Champion's pinned account, or the one the person chose)", { harness, onlyAccountIds: onlyAccountIds ? [...onlyAccountIds] : null });
     }
     const target = this.admissionTargetParam(params, "account.admission.acquire");
     const context = this.allocationContextParam(params);
@@ -4146,7 +4146,7 @@ export class HiveDaemon {
       } else if (store.listAccounts({ harness: agent }).length === 0) {
         return { account: null, reason: null };
       } else {
-        throw new RpcError("account_unavailable", `${operation}: agy accounts are chosen explicitly; name an agy account or pin one to the Project or Champion`, { reason: "agy_account_required" });
+        throw new RpcError("agy_account_required", `${operation}: agy accounts are never chosen automatically; pin an agy account to the Project or Champion, or pass --account (hive account pin <project|champion> <id> <account>)`, { harness: agent });
       }
     }
     const unisolated = this.accounts?.isolationRefusal(agent) ?? null;
@@ -9229,20 +9229,8 @@ export class HiveDaemon {
   }
 
   private recoverAgyTurnInPlace(row: import("../../core/src/index.ts").QuotaRecoveryRow, bee: BeeRow): void {
-    const store = this.mustStore();
-    const resetsAt = row.quota?.resetsAt ?? null;
-    if (resetsAt === null || resetsAt > Date.now() || !bee.account) {
-      store.waitQuotaRecovery(row.id, resetsAt, AGY_HELD_TURN_REASON);
-      return;
-    }
-    try {
-      const result = this.rpcSwapAccount({ beeId: bee.id, account: bee.account, quotaRecoveryId: row.id, idempotencyKey: `agy-reset:${row.id}:${row.attempt}` });
-      this.log(`quota.agy_retry recovery=${row.id} account=${bee.account} action=${result.action}`);
-      this.requestTick();
-    } catch (error) {
-      store.waitQuotaRecovery(row.id, null, AGY_HELD_TURN_REASON);
-      this.log(`quota.agy_retry recovery=${row.id} account=${bee.account} refused=${error instanceof Error ? error.message : String(error)}`);
-    }
+    void bee;
+    this.mustStore().waitQuotaRecovery(row.id, null, AGY_HELD_TURN_REASON);
   }
 
   private async recoverQuota(id: string): Promise<void> {

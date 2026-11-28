@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_AGENTS } from "../src/config.ts";
@@ -11,13 +12,15 @@ import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helper
 const STUB = fileURLToPath(new URL("./fixtures/agy-acp-stub.mjs", import.meta.url));
 type Client = Awaited<ReturnType<DaemonHandle["client"]>>;
 
-async function rejects(fn: () => Promise<unknown>, code: string, detail?: Record<string, unknown>): Promise<void> {
+const AGY_FIX = /pin an agy account to the Project or Champion, or pass --account/;
+
+async function rejects(fn: () => Promise<unknown>, code: string, message?: RegExp): Promise<void> {
   try {
     await fn();
   } catch (err) {
     assert.ok(err instanceof RpcError, `expected RpcError, got ${String(err)}`);
     assert.equal(err.code, code, err.message);
-    if (detail) for (const [key, value] of Object.entries(detail)) assert.deepEqual(err.details?.[key], value, key);
+    if (message) assert.match(err.message, message);
     return;
   }
   assert.fail(`expected ${code}`);
@@ -44,7 +47,10 @@ function setStop(home: string, shape: Record<string, unknown> | null): void {
 }
 
 async function rig(): Promise<{ client: Client; daemon: DaemonHandle; dir: string; log: string; cleanup: () => void; account: (name: string) => Promise<{ id: string; home: string }> }> {
-  const { dir, cleanup } = makeDaemonDir();
+  const extra = mkdtempSync(join(tmpdir(), "hb-agy-champ-"));
+  const made = makeDaemonDir({ champions: { homesDir: join(extra, "champion-homes") }, transcripts: { segments: { storeDir: join(extra, "objects") } } });
+  const dir = made.dir;
+  const cleanup = () => { made.cleanup(); rmSync(extra, { recursive: true, force: true }); };
   const log = join(dir, "agy-stub.ndjson");
   const command = join(dir, "agy");
   writeFileSync(command, `#!/bin/sh\nexec "${process.execPath}" "${STUB}" "$@"\n`);
@@ -69,11 +75,11 @@ test("agy accounts are never chosen automatically: no auto, no rr, no automatic 
     assert.equal(unbound.account ?? null, null, "with no agy account the bee runs unbound, as before");
     await account("a");
     await account("b");
-    await rejects(() => client.request("spawn", { name: "agy-auto", agent: "agy", cwd: dir, args: ["acp"] }), "account_unavailable", { reason: "agy_account_required" });
-    await rejects(() => client.request("spawn", { name: "agy-auto2", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "account_unavailable", { reason: "agy_account_required" });
+    await rejects(() => client.request("spawn", { name: "agy-auto", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
+    await rejects(() => client.request("spawn", { name: "agy-auto2", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "agy_account_required", AGY_FIX);
     await rejects(() => client.request("spawn", { name: "agy-rr", agent: "agy", cwd: dir, args: ["acp"], account: "rr" }), "invalid_request");
     await rejects(() => client.request("spawn", { name: "agy-rr2", agent: "agy-rr", cwd: dir, args: ["acp"] }), "invalid_request");
-    await rejects(() => client.request("account.admission.acquire", { harness: "agy", operation: "spawn", idempotencyKey: "acq-1", target: { node: "test-node", workId: "w-1", expectedGeneration: 0 }, allocationContext: { source: "test" } }), "account_unavailable", { reason: "agy_account_required" });
+    await rejects(() => client.request("account.admission.acquire", { harness: "agy", operation: "spawn", idempotencyKey: "acq-1", target: { node: "test-node", workId: "w-1", expectedGeneration: 0 }, allocationContext: { source: "test" } }), "agy_account_required", /pass exactly one agy account in onlyAccountIds/);
   } finally {
     await daemon.stop();
     cleanup();
@@ -91,14 +97,14 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
     const firstSession = (await view(beeId)).bee?.providerSessionId;
     assert.match(String(firstSession), /^agy-session-/);
 
-    setStop(a.home, { shape: "refusal" });
+    setStop(a.home, { shape: "rate_limit_error" });
     const held = await client.request<SendRpcResult>("send", { beeId, body: "held message one" });
     const stopped = await waitFor(async () => {
       const current = await view(beeId);
       return current.view.turnStop?.held ? current : null;
     }, "typed rate-limited turn end", 60_000);
     assert.deepEqual(stopped.view.turnStop, {
-      reason: "rate_limited", stopReason: "refusal", errorCode: null, detail: "agy ended the turn with stopReason refusal",
+      reason: "rate_limited", stopReason: null, errorCode: 429, detail: "Resource has been exhausted (e.g. check quota).",
       resetsAt: null, retryAfterSeconds: null, account: a.id, generation: stopped.view.generation, at: stopped.view.turnStop!.at,
       held: true, heldMessageIds: [held.messageId], recoveryId: stopped.view.turnStop!.recoveryId,
     });
@@ -137,25 +143,40 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
   }
 });
 
-test("an agy rate limit with a stated reset retries in place at that time; unknown stops and auth errors surface typed", { timeout: 240_000 }, async () => {
+test("a stated reset is recorded but never resumes by itself; refusal holds without an account limit; unknown stops and auth errors surface typed", { timeout: 240_000 }, async () => {
   const { client, daemon, dir, log, cleanup, account } = await rig();
   try {
     const a = await account("a");
     const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
     const { beeId } = await client.request<SpawnResult>("spawn", { name: "agy-reset", agent: "agy", cwd: dir, args: ["acp"], account: a.id });
     await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "agy booted", 60_000);
+    const sentCount = (text: string) => promptTexts(log).filter((prompt) => prompt.includes(text)).length;
 
-    const resetAt = new Date(Date.now() + 6000);
-    setStop(a.home, { shape: "rate_limit_error", resetTime: resetAt.toISOString(), retryDelay: "6s" });
-    const held = await client.request<SendRpcResult>("send", { beeId, body: "retry me at reset" });
+    const resetAt = new Date(Date.now() + 3000);
+    setStop(a.home, { shape: "rate_limit_error", resetTime: resetAt.toISOString(), retryDelay: "3s" });
+    const held = await client.request<SendRpcResult>("send", { beeId, body: "held past the reset" });
     const stopped = await waitFor(async () => (await view(beeId)).view.turnStop?.held ? (await view(beeId)).view.turnStop : null, "rate limited with a reset", 60_000);
-    assert.deepEqual([stopped.reason, stopped.errorCode, stopped.resetsAt, stopped.retryAfterSeconds, stopped.heldMessageIds], ["rate_limited", 429, resetAt.getTime(), 6, [held.messageId]]);
+    assert.deepEqual([stopped.reason, stopped.errorCode, stopped.resetsAt, stopped.retryAfterSeconds, stopped.heldMessageIds], ["rate_limited", 429, resetAt.getTime(), 3, [held.messageId]]);
+    assert.equal((await client.request<AccountGetResult>("account.get", { id: a.id })).rateLimit?.resetsAt, resetAt.getTime(), "the stated reset is recorded on the account");
     setStop(a.home, null);
-    const before = promptTexts(log).filter((text) => text.includes("retry me at reset")).length;
-    await waitFor(async () => promptTexts(log).filter((text) => text.includes("retry me at reset")).length > before || promptTexts(log).some((text) => text.includes("Continue the interrupted turn")) ? true : null, "in-place retry after agy's stated reset", 60_000);
-    assert.ok(Date.now() >= resetAt.getTime(), "never before the reset agy stated");
+    await new Promise((resolve) => setTimeout(resolve, resetAt.getTime() - Date.now() + 3000));
+    assert.equal(sentCount("held past the reset"), 1, "the reset passing does not resend the held message");
+    assert.equal((await view(beeId)).view.turnStop?.held, true, "the turn stays held after the reset");
+    const retried = await client.request<SwapAccountResult>("bee.swapAccount", { beeId, account: a.id });
+    assert.deepEqual([retried.from, retried.to, retried.transcript], [a.id, a.id, "none"], "the explicit retry stays on the account and its session");
+    await waitFor(async () => sentCount("held past the reset") > 1 || promptTexts(log).some((text) => text.includes("Continue the interrupted turn")) ? true : null, "explicit retry delivers the held turn", 60_000);
     await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop ? true : null, "retried turn ends normally", 60_000);
-    assert.equal((await view(beeId)).bee?.account, a.id, "the retry stays on the same account");
+    await waitFor(async () => (await client.request<AccountGetResult>("account.get", { id: a.id })).rateLimit === null ? true : null, "a successful turn clears the account limit", 30_000);
+
+    setStop(a.home, { shape: "refusal" });
+    const refused = await client.request<SendRpcResult>("send", { beeId, body: "refuse me" });
+    const refusal = await waitFor(async () => (await view(beeId)).view.turnStop?.reason === "refusal" ? (await view(beeId)) : null, "typed refusal", 60_000);
+    assert.deepEqual([refusal.view.turnStop?.stopReason, refusal.view.turnStop?.held, refusal.view.turnStop?.heldMessageIds], ["refusal", true, [refused.messageId]], "a refusal holds the message");
+    assert.equal(refusal.view.flags.includes("resource_blocked"), false, "a refusal is not a rate limit");
+    assert.equal((await client.request<AccountGetResult>("account.get", { id: a.id })).rateLimit, null, "and sets no limit on the account");
+    setStop(a.home, null);
+    await client.request<SwapAccountResult>("bee.swapAccount", { beeId, account: a.id });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop ? true : null, "refused turn released explicitly", 60_000);
 
     setStop(a.home, { shape: "unknown_stop", stopReason: "context_exhausted" });
     await client.request("send", { beeId, body: "unknown stop" });
@@ -233,7 +254,19 @@ test("an agy account pinned to a Project or Champion is inherited by its workers
 
     assert.deepEqual(await client.request<AccountPinClearResult>("account.pin.clear", { scope: "champion", id: "kal" }), { cleared: true });
     assert.equal((await client.request<AccountPinClearResult>("account.pin.clear", { scope: "champion", id: "kal" })).cleared, false);
-    await rejects(() => client.request("spawn", { name: "kal-sub-2", agent: "agy", cwd: dir, args: ["acp"], parentId: champion.beeId }), "account_unavailable", { reason: "agy_account_required" });
+    await rejects(() => client.request("spawn", { name: "kal-sub-2", agent: "agy", cwd: dir, args: ["acp"], parentId: champion.beeId }), "agy_account_required", AGY_FIX);
+
+    await client.request("account.pin.set", { scope: "champion", id: "vera", account: b.id });
+    await client.request("champion.put", { id: "vera", name: "Vera", agent: "agy", idempotencyKey: "champ-vera" });
+    const started = await client.request<{ beeId: string }>("champion.start", { id: "vera", idempotencyKey: "start-vera" });
+    assert.equal((await view(started.beeId)).bee?.account, b.id, "champion.start resolves the Champion's pin");
+    assert.deepEqual((await view(started.beeId)).view.accountPin, { scope: "champion", id: "vera", account: b.id });
+    const veraSub = await client.request<SpawnResult>("spawn", { name: "vera-sub", agent: "agy", cwd: dir, args: ["acp"], parentId: started.beeId });
+    assert.equal(veraSub.account, b.id, "a subagent of a started Champion inherits its pin");
+    await client.request("champion.put", { id: "nopin", name: "No Pin", agent: "agy", idempotencyKey: "champ-nopin" });
+    await rejects(() => client.request("champion.start", { id: "nopin", idempotencyKey: "start-nopin" }), "agy_account_required", AGY_FIX);
+    const external = await client.request<SpawnResult>("spawn", { name: "kernel-worker", agent: "agy", cwd: dir, args: ["acp"], parentId: "remote-orchestrator-id", parentExternal: true, tags: ["apiary:project=p-1", "apiary:role=worker"] });
+    assert.equal(external.account, a.id, "a worker whose orchestrator lives on another node resolves the pin from its own Project tag");
   } finally {
     await daemon.stop();
     cleanup();

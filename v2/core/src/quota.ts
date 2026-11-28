@@ -7,8 +7,9 @@ export type QuotaBoundary = {
   providerCategory: "rate_limit_event" | "synthetic_limit" | "errored_result_limit" | "rateLimitReachedType" | "usageLimitExceeded" | "text_fallback" | "acp_refusal" | "acp_rate_limit_error";
 };
 
-export const TURN_STOP_REASONS = ["rate_limited", "unknown_stop_reason"] as const;
+export const TURN_STOP_REASONS = ["rate_limited", "refusal", "unknown_stop_reason"] as const;
 export type TurnStopReason = (typeof TURN_STOP_REASONS)[number];
+export const HELD_TURN_STOP_REASONS: ReadonlySet<TurnStopReason> = new Set(["rate_limited", "refusal"]);
 
 export type TurnStop = {
   reason: TurnStopReason;

@@ -200,10 +200,12 @@ Honeybee never picks an agy account by itself. `--account auto`, `--account
 rr`, `agy-auto`, `agy-rr`, automatic admission (`account.admission.acquire`
 without exactly one account in `onlyAccountIds`), rotation after a rate limit
 and weekly-ceiling moves all leave agy out. An agy spawn without an explicit
-account uses the account pinned to its Project or Champion. It is refused with
-`account_unavailable` (`reason: agy_account_required`) when there is no pin and
-the node has agy accounts. With no agy accounts at all, the bee runs unbound, as
-before.
+account uses the account pinned to its Project or Champion. When there is no
+pin and the node has agy accounts, it is refused with the typed error
+`agy_account_required`: "pin an agy account to the Project or Champion, or pass
+--account". `account.admission.acquire` for agy returns the same error unless
+`onlyAccountIds` holds exactly one agy account. With no agy accounts at all,
+the bee runs unbound, as before.
 
 ```sh
 hive account pin <project|champion> <id> <agy account>
@@ -221,9 +223,9 @@ of one session.
 #### Rate limits and moving a session
 
 agy has no limits source, so Honeybee learns a rate limit only from the end of
-a turn. A prompt that ends with `stopReason: "refusal"`, or with a JSON-RPC error
-that has code 429, a `RESOURCE_EXHAUSTED` status or rate-limit or quota wording,
-ends the turn with `turnStop.reason: "rate_limited"`. Then:
+a turn. A prompt that ends with a JSON-RPC error that has code 429, a
+`RESOURCE_EXHAUSTED` status, or rate-limit, quota or "too many requests"
+wording ends the turn with `turnStop.reason: "rate_limited"`. Then:
 
 - The bee is flagged `resource_blocked` and the account records the limit.
 - `resetsAt` is set only when agy states an absolute reset time (`resetTime`,
@@ -232,15 +234,23 @@ ends the turn with `turnStop.reason: "rate_limited"`. Then:
   unknown (`null`). Honeybee never estimates one.
 - The turn's messages are held. Later mail waits in the mailbox, and the idle
   runtime is not stopped while the turn is held.
-- If agy stated a reset time, the held turn retries on the same account at that
-  time. Otherwise it waits for an explicit move.
+- The held turn is never resumed by itself, not even after a stated reset. It
+  resumes only on an explicit move or retry (below).
+
+A prompt that ends with `stopReason: "refusal"` ends the turn with
+`turnStop.reason: "refusal"`. Nobody has yet seen agy's real limit signal, and
+a refusal may be a content refusal, so it is not treated as a rate limit: it
+holds the turn the same way, but it sets no flag and no limit on the account.
 
 `hive bee swap-account <bee> <agy account>` (`bee.swapAccount`) moves that one
 session. With a held turn, the move claims it and replays the held messages
-first, then the waiting mail. agy keeps its sessions in the account home, so a
-move to another account starts a new agy session there (`transcript: "fresh"`)
-and replays the original messages. Moving to the same account retries in
-place. `account: "auto"` is refused for agy.
+first, then the waiting mail. `bee.swapAccount` to the bee's own account is the
+explicit retry: it resumes the same agy session. `account: "auto"` is refused
+for agy.
+
+A move to another account starts a fresh agy session and replays the held
+message, but it does not carry the earlier context (`transcript: "fresh"`),
+because agy keeps its sessions in the account home.
 
 A stop reason or error that Honeybee does not recognise ends the turn with
 `turnStop.reason: "unknown_stop_reason"`. It is never treated as a normal turn
@@ -252,7 +262,7 @@ Bee view (`view`, `list`, snapshot), absent when it does not apply:
 
 ```ts
 turnStop?: {
-  reason: "rate_limited" | "unknown_stop_reason";
+  reason: "rate_limited" | "refusal" | "unknown_stop_reason";
   stopReason: string | null;
   errorCode: number | null;
   detail: string;
@@ -287,6 +297,10 @@ Pins: `account.pin.set {scope, id, account, idempotencyKey?}` returns `{pin}`;
 `account.pin.list {scope?, id?}` returns `{pins}`. `AccountPin` is `{scope, id,
 harness: "agy", account, setAt}`. A non-agy account is refused with
 `harness_mismatch`.
+
+Errors: `agy_account_required` (spawn, `champion.start`, `bee.import` and
+`account.admission.acquire` with no account to use; the message names the
+fix); `invalid_request` for `rr` or `auto` on an agy spawn or move.
 
 Capabilities: `agy.acp.v1`, `agy.turn_stop.v1`, `agy.account_pin.v1`.
 

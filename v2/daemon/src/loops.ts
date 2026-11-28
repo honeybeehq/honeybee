@@ -1,7 +1,7 @@
 import { automationDeliveryClass } from "../../core/src/types.ts";
 import { runSteps, type Steps } from "../../core/src/loopPacer.ts";
 import { renderMailBatch } from "./mailBatch.ts";
-import type { QuotaBoundary } from "../../core/src/quota.ts";
+import type { QuotaBoundary, TurnStop } from "../../core/src/quota.ts";
 import { deliveryConfirmationIntentFits } from "../../core/src/deliveryConfirmationTypes.ts";
 import {ProcessIdentityUnavailableError} from "../../driver-hsr/src/psutil.ts";
 import { ExecutionFenceError } from "../../core/src/executionFence.ts";
@@ -757,6 +757,17 @@ export class DaemonCore {
   // observations → store state
   // -------------------------------------------------------------------------
 
+  private holdStoppedTurn(beeId: string, generation: number, stop: TurnStop, held: NonNullable<DriverObservation["held"]>): void {
+    const messageIds = [...new Set(held.messageIds)].sort((a, b) => a - b);
+    this.store.recordQuotaEvidence({
+      eventId: `stop:${beeId}:${generation}:${messageIds.join(",") || "native"}`,
+      beeId, generation,
+      quota: { harness: "agy", window: "other", resetsAt: stop.resetsAt ?? null, providerCategory: stop.reason === "refusal" ? "acp_refusal" : "acp_rate_limit_error" },
+      turn: { messageIds, progress: held.progress },
+    });
+    this.log(`turn.held bee=${beeId} gen=${generation} reason=${stop.reason} messages=${messageIds.join(",") || "-"}`);
+  }
+
   private applyObservation(obs: DriverObservation): void {
     if (obs.kind === "turn_ended" || obs.kind === "exited") this.moveAcceptPoint(obs.beeId, obs.generation, obs.kind);
     if (!this.store.getBee(obs.beeId)) {
@@ -875,6 +886,7 @@ export class DaemonCore {
         // only: the agent produced nothing, so lastOutputAt must not move.
         obs.kind === "turn_ended" && obs.synthetic !== true ? { recordOutput: true, endedQuiet: obs.endedQuiet, lastMessage: obs.lastMessage, stop: obs.stop } : this.turnOpenerOf(obs),
       );
+      if (obs.kind === "turn_ended" && obs.stop && obs.held) this.holdStoppedTurn(obs.beeId, obs.generation, obs.stop, obs.held);
       this.log(`obs.${obs.kind} bee=${obs.beeId} gen=${obs.generation}${obs.synthetic ? " synthetic" : ""}`);
       if ((obs.kind === "turn_ended" && obs.synthetic !== true) || obs.kind === "exited") this.onTranscriptQuiet(obs.beeId, obs.generation, obs.kind);
     }

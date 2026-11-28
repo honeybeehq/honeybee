@@ -1,5 +1,5 @@
 import { quotaSourceId } from "../../adapters/src/quota.ts";
-import type { QuotaBoundary } from "../../core/src/quota.ts";
+import { HELD_TURN_STOP_REASONS, type QuotaBoundary } from "../../core/src/quota.ts";
 import type {RuntimeIdentityHooks} from "../../core/src/runtimeProcessIdentity.ts";
 import { DELIVERY_CONFIRMATION_MAX_WIRE_BYTES } from "../../core/src/deliveryConfirmationTypes.ts";
 import {authenticatedProcessPeer} from "../../harness/src/processIdentity.ts";
@@ -1786,6 +1786,7 @@ export class RuntimeHost implements RuntimeDriver {
         return;
       }
       case "turn_ended": {
+        const held = signal.stop && HELD_TURN_STOP_REASONS.has(signal.stop.reason) ? this.turnEvidence(p) : null;
         const outcome = p.quiet?.end() ?? {};
         const lastMessage = outcome.said === undefined ? null : lastMessageExcerpt(outcome.said);
         p.turnId = null;
@@ -1799,6 +1800,7 @@ export class RuntimeHost implements RuntimeDriver {
           ...(outcome.quiet !== undefined ? { endedQuiet: outcome.quiet } : {}),
           ...(lastMessage === null ? {} : { lastMessage }),
           ...(signal.stop ? { stop: signal.stop } : {}),
+          ...(held ? { held } : {}),
         });
         return;
       }
