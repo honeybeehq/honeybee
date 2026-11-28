@@ -1121,7 +1121,10 @@ export interface AccountListResult {
   credentialHealth: Record<string, CredentialHealth>;
   rateLimits?: Record<string, AccountRateLimit>;
   pins?: import("../../core/src/types.ts").AccountPin[];
+  agyAuthMethods?: Record<string, AgyAuthMethod | null>;
 }
+
+export type AgyAuthMethod = "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform";
 
 export interface AccountRateLimit {
   at: number;
@@ -1144,6 +1147,7 @@ export interface AccountGetResult {
   loginFlow: MirrorLoginFlowRow | null;
   rateLimit?: AccountRateLimit | null;
   pins?: import("../../core/src/types.ts").AccountPin[];
+  agyAuthMethod?: AgyAuthMethod | null;
 }
 
 /** One allowlisted source entry considered by `account.config.preview`. */

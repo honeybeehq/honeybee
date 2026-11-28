@@ -225,8 +225,11 @@ test("an agy account pinned to a Project or Champion is inherited by its workers
     const accountA = await client.request<AccountGetResult>("account.get", { id: a.id });
     assert.deepEqual(accountA.pins?.map((pin) => `${pin.scope}:${pin.id}`), ["project:p-1"]);
     assert.equal(accountA.rateLimit, null);
+    assert.equal(accountA.agyAuthMethod, "gemini-api-key", "the row names the account's sign-in method, never its key");
+    assert.doesNotMatch(JSON.stringify(accountA), /fake-test-key/);
     const listed = await client.request<AccountListResult>("account.list", { harness: "agy" });
     assert.deepEqual(listed.pins?.map((pin) => pin.account).sort(), [a.id, b.id].sort());
+    assert.deepEqual(listed.agyAuthMethods, { [a.id]: "gemini-api-key", [b.id]: "gemini-api-key" });
 
     assert.deepEqual(await client.request<AccountPinClearResult>("account.pin.clear", { scope: "champion", id: "kal" }), { cleared: true });
     assert.equal((await client.request<AccountPinClearResult>("account.pin.clear", { scope: "champion", id: "kal" })).cleared, false);

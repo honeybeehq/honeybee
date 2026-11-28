@@ -363,6 +363,7 @@ import { BEE_IMPORT_BUNDLE_BYTES_MAX,
   type AccountGetResult,
   type AccountPinClearResult,
   type AccountRateLimit,
+  type AgyAuthMethod,
   type AccountPinListResult,
   type AccountPinSetResult,
   type AccountImportRegistryResult,
@@ -7852,7 +7853,7 @@ export class HiveDaemon {
       accounts: rows.map((a) => accounts.mirrorRow(a)),
       limits: store.listAccountLimits().filter((l) => ids.has(l.account)),
       credentialHealth: Object.fromEntries(rows.map((a) => [a.id, accounts.credentialHealthOf(a)])),
-      ...(agyRows.length > 0 ? { rateLimits: Object.fromEntries(rateLimits), pins } : {}),
+      ...(agyRows.length > 0 ? { rateLimits: Object.fromEntries(rateLimits), pins, agyAuthMethods: Object.fromEntries(agyRows.map((a) => [a.id, this.agyAuthMethodOf(a)])) } : {}),
     };
   }
 
@@ -7896,8 +7897,13 @@ export class HiveDaemon {
       credentialed: this.mustAccounts().credentialed(account),
       credentialHealth: this.mustAccounts().credentialHealthOf(account),
       loginFlow: store.latestLoginFlow(account.id),
-      ...(this.isAgyAgent(account.harness) ? { rateLimit: this.agyRateLimitOf(account), pins: store.listAccountPins().filter((pin) => pin.account === account.id) } : {}),
+      ...(this.isAgyAgent(account.harness) ? { rateLimit: this.agyRateLimitOf(account), pins: store.listAccountPins().filter((pin) => pin.account === account.id), agyAuthMethod: this.agyAuthMethodOf(account) } : {}),
     };
+  }
+
+  private agyAuthMethodOf(account: AccountRow): AgyAuthMethod | null {
+    const accounts = this.mustAccounts();
+    return (accounts.agyAuthDocument(account.homePath) ?? accounts.agyAuthDocument(accounts.vaultDirOf(account)))?.method ?? null;
   }
 
   private agyRateLimitOf(account: AccountRow): AccountRateLimit | null {

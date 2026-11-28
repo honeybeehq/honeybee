@@ -275,9 +275,12 @@ applies to the bee's tags and parents. After an explicit move it can differ
 from `bee.account`.
 
 Accounts: `account.get` adds `rateLimit: {at, resetsAt: number | null, beeId,
-generation} | null` and `pins: AccountPin[]` for agy accounts. `account.list`
-adds `rateLimits: {[accountId]: AccountRateLimit}` and `pins` when it lists agy
-accounts. The limit clears when a turn on the account succeeds.
+generation} | null`, `pins: AccountPin[]` and `agyAuthMethod` (`oauth-personal`,
+`oauth-business`, `gemini-api-key`, `agent-platform` or `null`) for agy
+accounts. `account.list` adds `rateLimits: {[accountId]: AccountRateLimit}`,
+`pins` and `agyAuthMethods: {[accountId]: method | null}` when it lists agy
+accounts. The limit clears when a turn on the account succeeds. The method is
+read from `honeybee-auth.json`; no key or token is returned.
 
 Pins: `account.pin.set {scope, id, account, idempotencyKey?}` returns `{pin}`;
 `account.pin.clear {scope, id, idempotencyKey?}` returns `{cleared}`;
