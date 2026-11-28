@@ -23,7 +23,8 @@ held by the node's daemon:
 
 A bee spawned with `--account <selector>`, `--account auto` or `--account rr`
 (or the `claude-auto` / `codex-rr` shorthand) runs on one account. An account
-selector is the account id or its label.
+selector is the account id or its label. agy accounts are never chosen
+automatically: see [Choosing an agy account](#choosing-an-agy-account).
 
 ## Adding an account and signing in
 
@@ -179,9 +180,112 @@ auth methods:
 key or Agent Platform account reaches agy only as runtime environment
 (`HIVE_AGY_AUTH_METHOD`, `GEMINI_API_KEY`, `GOOGLE_CLOUD_PROJECT`,
 `GOOGLE_CLOUD_LOCATION`, `GOOGLE_APPLICATION_CREDENTIALS`), never through
-`bee.env`. The daemon's own Google keys are blanked for agy bees. The credential
-probe runs `agy models` in the account home, which also lets agy refresh its
-Google token.
+`bee.env`. The daemon's own Google keys are blanked for agy bees.
+
+Every agy bee runs `agy acp` (the Agent Client Protocol), whatever its sign-in
+method. Print-mode flags left in older bees' args are dropped. Session logs
+written in print mode still project.
+
+The background limits sweep only checks that the account's files are present.
+It never runs agy. `hive account verify <selector>` runs one sign-in check
+(`agy models` in the account home), which also lets agy refresh its Google
+token. A signed-out account is otherwise learned from a session's own auth
+error: the bee is flagged `auth_needed` and so is the account. A lease mint
+still refreshes a Google sign-in that is near expiry (see
+[Leasing](#leasing-accounts-to-other-nodes)).
+
+#### Choosing an agy account
+
+Honeybee never picks an agy account by itself. `--account auto`, `--account
+rr`, `agy-auto`, `agy-rr`, automatic admission (`account.admission.acquire`
+without exactly one account in `onlyAccountIds`), rotation after a rate limit
+and weekly-ceiling moves all leave agy out. An agy spawn without an explicit
+account uses the account pinned to its Project or Champion. It is refused with
+`account_unavailable` (`reason: agy_account_required`) when there is no pin and
+the node has agy accounts. With no agy accounts at all, the bee runs unbound, as
+before.
+
+```sh
+hive account pin <project|champion> <id> <agy account>
+hive account unpin <project|champion> <id>
+hive account pins
+```
+
+A pin applies to a spawn by this order: the pin for the bee's
+`apiary:project=<id>` tag, then the pin for its `apiary:champion=<id>` tag, then
+the same lookup up its local parent chain. A Project's workers and a
+Champion's sessions and subagents therefore run on the pinned account. An
+explicit account at spawn wins over a pin. A pin never blocks an explicit move
+of one session.
+
+#### Rate limits and moving a session
+
+agy has no limits source, so Honeybee learns a rate limit only from the end of
+a turn. A prompt that ends with `stopReason: "refusal"`, or with a JSON-RPC error
+that has code 429, a `RESOURCE_EXHAUSTED` status or rate-limit or quota wording,
+ends the turn with `turnStop.reason: "rate_limited"`. Then:
+
+- The bee is flagged `resource_blocked` and the account records the limit.
+- `resetsAt` is set only when agy states an absolute reset time (`resetTime`,
+  `resetsAt` and similar fields in the error). A relative retry delay is
+  reported as `retryAfterSeconds`, as agy said it. Otherwise the reset is
+  unknown (`null`). Honeybee never estimates one.
+- The turn's messages are held. Later mail waits in the mailbox, and the idle
+  runtime is not stopped while the turn is held.
+- If agy stated a reset time, the held turn retries on the same account at that
+  time. Otherwise it waits for an explicit move.
+
+`hive bee swap-account <bee> <agy account>` (`bee.swapAccount`) moves that one
+session. With a held turn, the move claims it and replays the held messages
+first, then the waiting mail. agy keeps its sessions in the account home, so a
+move to another account starts a new agy session there (`transcript: "fresh"`)
+and replays the original messages. Moving to the same account retries in
+place. `account: "auto"` is refused for agy.
+
+A stop reason or error that Honeybee does not recognise ends the turn with
+`turnStop.reason: "unknown_stop_reason"`. It is never treated as a normal turn
+end, and nothing is held.
+
+#### agy RPC shapes
+
+Bee view (`view`, `list`, snapshot), absent when it does not apply:
+
+```ts
+turnStop?: {
+  reason: "rate_limited" | "unknown_stop_reason";
+  stopReason: string | null;
+  errorCode: number | null;
+  detail: string;
+  resetsAt: number | null;
+  retryAfterSeconds: number | null;
+  account: string | null;
+  generation: number;
+  at: number;
+  held: boolean;
+  heldMessageIds: number[];
+  recoveryId: string | null;
+};
+accountPin?: { scope: "project" | "champion"; id: string; account: string };
+```
+
+`turnStop` describes the bee's last ended turn and goes away when the next turn
+starts. The raw stop also rides `runtime.updated` deltas as
+`turnTrigger.stop` (`bee.lastTurnTrigger.stop`). `accountPin` is the pin that
+applies to the bee's tags and parents. After an explicit move it can differ
+from `bee.account`.
+
+Accounts: `account.get` adds `rateLimit: {at, resetsAt: number | null, beeId,
+generation} | null` and `pins: AccountPin[]` for agy accounts. `account.list`
+adds `rateLimits: {[accountId]: AccountRateLimit}` and `pins` when it lists agy
+accounts. The limit clears when a turn on the account succeeds.
+
+Pins: `account.pin.set {scope, id, account, idempotencyKey?}` returns `{pin}`;
+`account.pin.clear {scope, id, idempotencyKey?}` returns `{cleared}`;
+`account.pin.list {scope?, id?}` returns `{pins}`. `AccountPin` is `{scope, id,
+harness: "agy", account, setAt}`. A non-agy account is refused with
+`harness_mismatch`.
+
+Capabilities: `agy.acp.v1`, `agy.turn_stop.v1`, `agy.account_pin.v1`.
 
 Leases of agy accounts are covered under [Leasing](#leasing-accounts-to-other-nodes).
 
