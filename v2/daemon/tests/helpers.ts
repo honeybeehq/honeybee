@@ -10,7 +10,7 @@ import { inspectProcess, exactProcessBirth } from "../../harness/src/processIden
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readLiveEndpointRecord } from "../src/endpointRecord.ts";
-import { socketPathFits } from "../src/socketPath.ts";
+import { RUNNER_SOCKET_SAMPLE, socketPathFits } from "../src/socketPath.ts";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -274,7 +274,8 @@ export interface DaemonConfigOverrides extends NodeConfigFile {
 
 function shortDaemonBase(): string {
   for (const base of [process.env.TMPDIR, "/tmp"]) {
-    if (base && socketPathFits(join(base, "hb-v2-daemon-XXXXXX", "home", ".hive", "v2", "hived.sock"))) return base;
+    const dataDir = base && join(base, "hb-v2-daemon-XXXXXX");
+    if (dataDir && socketPathFits(join(dataDir, "home", ".hive", "v2", "hived.sock")) && socketPathFits(join(dataDir, "run", RUNNER_SOCKET_SAMPLE))) return base;
   }
   return tmpdir();
 }
