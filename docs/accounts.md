@@ -204,8 +204,12 @@ account uses the account pinned to its Project or Champion. When there is no
 pin and the node has agy accounts, it is refused with the typed error
 `agy_account_required`: "pin an agy account to the Project or Champion, or pass
 --account". `account.admission.acquire` for agy returns the same error unless
-`onlyAccountIds` holds exactly one agy account. With no agy accounts at all,
-the bee runs unbound, as before.
+`onlyAccountIds` holds exactly one agy account.
+
+"Never chosen automatically" does not mean an agy bee always needs a named
+account. With `account: null`, or with no account given when the node has no
+agy accounts at all, the bee runs unbound: agy starts on the daemon user's own
+agy sign-in, as before.
 
 ```sh
 hive account pin <project|champion> <id> <agy account>
@@ -218,24 +222,38 @@ A pin applies to a spawn by this order: the pin for the bee's
 the same lookup up its local parent chain. A Project's workers and a
 Champion's sessions and subagents therefore run on the pinned account. An
 explicit account at spawn wins over a pin. A pin never blocks an explicit move
-of one session.
+of one session. `bee.handoff` to agy with no target account resolves the pin
+from the bee's own tags and parents. Removing an account clears its pins; a spawn
+under a pin whose account no longer exists is refused with
+`agy_account_required`, naming the pin.
 
 #### Rate limits and moving a session
 
 agy has no limits source, so Honeybee learns a rate limit only from the end of
 a turn. A prompt that ends with a JSON-RPC error that has code 429, a
 `RESOURCE_EXHAUSTED` status, or rate-limit, quota or "too many requests"
-wording ends the turn with `turnStop.reason: "rate_limited"`. Then:
+wording ends the turn with `turnStop.reason: "rate_limited"`. Only the text of
+an ACP error is matched, never assistant output. `turnStop.detail` starts with
+what matched, such as `matched error code 429:`, `matched error status
+RESOURCE_EXHAUSTED:` or `matched error text "too many requests":`, so a text
+match can be told apart from a status match. Then:
 
 - The bee is flagged `resource_blocked` and the account records the limit.
 - `resetsAt` is set only when agy states an absolute reset time (`resetTime`,
   `resetsAt` and similar fields in the error). A relative retry delay is
   reported as `retryAfterSeconds`, as agy said it. Otherwise the reset is
   unknown (`null`). Honeybee never estimates one.
-- The turn's messages are held. Later mail waits in the mailbox, and the idle
-  runtime is not stopped while the turn is held.
-- The held turn is never resumed by itself, not even after a stated reset. It
-  resumes only on an explicit move or retry (below).
+- The turn's messages are held so that a move or retry can replay them. The
+  hold never gates delivery. A new message to the bee cancels the hold
+  (`superseded_by_message`) and is delivered normally. If agy is still
+  limited, that turn stops and holds the new message instead. That is one
+  attempt per sent message, and never a timer.
+- The held turn is never resumed by itself, not even after a stated reset.
+- While a turn is held, the idle runtime is not stopped. After a machine
+  restart, `turnStop` and its reason still show, with the stopped message in
+  `heldMessageIds`. Sending again revives the bee and runs the new message. The
+  stopped message is not replayed. Its mailbox row shows it was delivered to
+  agy, so show `heldMessageIds` as stopped, not done.
 
 A prompt that ends with `stopReason: "refusal"` ends the turn with
 `turnStop.reason: "refusal"`. Nobody has yet seen agy's real limit signal, and
@@ -243,8 +261,7 @@ a refusal may be a content refusal, so it is not treated as a rate limit: it
 holds the turn the same way, but it sets no flag and no limit on the account.
 
 `hive bee swap-account <bee> <agy account>` (`bee.swapAccount`) moves that one
-session. With a held turn, the move claims it and replays the held messages
-first, then the waiting mail. `bee.swapAccount` to the bee's own account is the
+session. With a held turn, the move claims it and replays the held messages. `bee.swapAccount` to the bee's own account is the
 explicit retry: it resumes the same agy session. `account: "auto"` is refused
 for agy.
 
