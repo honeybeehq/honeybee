@@ -1798,6 +1798,7 @@ export class RuntimeHost implements RuntimeDriver {
           kind: "turn_ended",
           ...(outcome.quiet !== undefined ? { endedQuiet: outcome.quiet } : {}),
           ...(lastMessage === null ? {} : { lastMessage }),
+          ...(signal.stop ? { stop: signal.stop } : {}),
         });
         return;
       }

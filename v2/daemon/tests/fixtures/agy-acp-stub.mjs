@@ -1,4 +1,5 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 const logPath = process.env.AGY_STUB_LOG;
@@ -86,9 +87,40 @@ function configure(message) {
   send({ jsonrpc: "2.0", id: message.id, result: { configOptions: configOptions(state) } });
 }
 
+function stopShape() {
+  try {
+    return JSON.parse(readFileSync(join(process.env.HOME ?? "", "agy-stub-stop.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function stoppedPrompt(message, shape) {
+  const fail = (error) => send({ jsonrpc: "2.0", id: message.id, error });
+  switch (shape.shape) {
+    case "refusal":
+      return send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "refusal" } });
+    case "rate_limit_error":
+      return fail({ code: 429, message: "Resource has been exhausted (e.g. check quota).", data: { status: "RESOURCE_EXHAUSTED", ...(shape.resetTime ? { resetTime: shape.resetTime } : {}), ...(shape.retryDelay ? { details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: shape.retryDelay }] } : {}) } });
+    case "unknown_stop":
+      return send({ jsonrpc: "2.0", id: message.id, result: { stopReason: shape.stopReason ?? "context_exhausted" } });
+    case "unknown_error":
+      return fail({ code: -32603, message: shape.message ?? "Internal error" });
+    case "auth_error":
+      return fail({ code: -32000, message: "Authentication required" });
+    default:
+      return fail({ code: -32603, message: `stub: unknown stop shape ${shape.shape}` });
+  }
+}
+
 function prompt(message) {
   const sessionId = message.params?.sessionId;
   const text = message.params?.prompt?.[0]?.text ?? "";
+  const shape = stopShape();
+  if (shape) {
+    update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
+    return stoppedPrompt(message, shape);
+  }
   activePrompt = { id: message.id, sessionId, text };
   if (text.includes("TOOL-PROBE")) {
     const tool = { toolCallId: "call_1", name: "run_command", kind: "execute", title: "echo stub > stub.txt", rawInput: { CommandLine: "echo stub > stub.txt" } };

@@ -1,10 +1,22 @@
 import type { BeeRow, QuotaRecoveryRow, RuntimeRow } from "./types.ts";
 
 export type QuotaBoundary = {
-  harness: "claude" | "codex";
+  harness: "claude" | "codex" | "agy";
   window: "five_hour" | "weekly" | "other";
   resetsAt: number | null;
-  providerCategory: "rate_limit_event" | "synthetic_limit" | "errored_result_limit" | "rateLimitReachedType" | "usageLimitExceeded" | "text_fallback";
+  providerCategory: "rate_limit_event" | "synthetic_limit" | "errored_result_limit" | "rateLimitReachedType" | "usageLimitExceeded" | "text_fallback" | "acp_refusal" | "acp_rate_limit_error";
+};
+
+export const TURN_STOP_REASONS = ["rate_limited", "unknown_stop_reason"] as const;
+export type TurnStopReason = (typeof TURN_STOP_REASONS)[number];
+
+export type TurnStop = {
+  reason: TurnStopReason;
+  stopReason?: string;
+  errorCode?: number;
+  detail: string;
+  resetsAt?: number;
+  retryAfterSeconds?: number;
 };
 
 export type QuotaObservedEvent = {

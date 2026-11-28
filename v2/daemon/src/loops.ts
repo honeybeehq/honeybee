@@ -873,7 +873,7 @@ export class DaemonCore {
         // persist idle without its corresponding last-output fact. A SYNTHETIC
         // turn_ended (the readyAtSpawn boot-to-ready edge) is a phase fact
         // only: the agent produced nothing, so lastOutputAt must not move.
-        obs.kind === "turn_ended" && obs.synthetic !== true ? { recordOutput: true, endedQuiet: obs.endedQuiet, lastMessage: obs.lastMessage } : this.turnOpenerOf(obs),
+        obs.kind === "turn_ended" && obs.synthetic !== true ? { recordOutput: true, endedQuiet: obs.endedQuiet, lastMessage: obs.lastMessage, stop: obs.stop } : this.turnOpenerOf(obs),
       );
       this.log(`obs.${obs.kind} bee=${obs.beeId} gen=${obs.generation}${obs.synthetic ? " synthetic" : ""}`);
       if ((obs.kind === "turn_ended" && obs.synthetic !== true) || obs.kind === "exited") this.onTranscriptQuiet(obs.beeId, obs.generation, obs.kind);
@@ -1166,6 +1166,7 @@ export class DaemonCore {
       // Pending mail means the delivery loop is about to use this runtime —
       // stopping it now would only bounce through revive-on-message.
       if (pending.length > 0) continue;
+      if (this.store.heldRateLimitedTurn(rt.beeId)) continue;
       if (this.store.hasPendingReconnect(rt.beeId, rt.generation)) continue;
       if (this.store.activeMoveOf(rt.beeId)) continue;
       if (this.store.activeHandoffOf(rt.beeId)) continue;

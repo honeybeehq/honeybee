@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { QuotaBoundary } from "../../core/src/quota.ts";
-export type { QuotaBoundary } from "../../core/src/quota.ts";
+import type { QuotaBoundary, TurnStop } from "../../core/src/quota.ts";
+export type { QuotaBoundary, TurnStop } from "../../core/src/quota.ts";
 /**
  * Harness adapters — the normalization layer (WP3, spec 03).
  *
@@ -46,7 +46,7 @@ export type AdapterSignal =
    * threads on the root bee's stream.
    */
   | { kind: "turn_started"; turnId?: string; threadId?: string }
-  | { kind: "turn_ended"; threadId?: string }
+  | { kind: "turn_ended"; threadId?: string; stop?: TurnStop }
   /**
    * The provider served real work inside the current turn (model output, a
    * tool call). Only adapters with `reportsTurnProgress` emit it; its absence

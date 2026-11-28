@@ -1,5 +1,6 @@
 import type { ExecutionStart } from "../../core/src/executionStart.ts";
 import type { LoginFlowError } from "../../core/src/loginFlow.ts";
+import type { TurnStop } from "../../core/src/quota.ts";
 /**
  * RuntimeDriver — the substrate driver interface.
  *
@@ -80,6 +81,7 @@ export interface DriverObservation {
   messageId?: number;
   endedQuiet?: boolean;
   lastMessage?: string;
+  stop?: TurnStop;
 }
 
 export interface DeliverOutcome {

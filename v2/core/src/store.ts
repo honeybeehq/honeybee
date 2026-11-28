@@ -816,6 +816,10 @@ function beeTokenTotalsOf(raw: unknown): Partial<Pick<BeeRow, "tokens" | "turns"
   return parseBeeTokenTotals(parsed) ?? {};
 }
 
+function heldRateLimitedTurnOf(bee: BeeRow | null, runtime: RuntimeRow | null, recoveries: readonly QuotaRecoveryRow[]): QuotaRecoveryRow | null {
+  return recoveries.find(row => row.trigger === "provider_limit" && row.state === "waiting" && row.quota?.harness === "agy" && quotaRecoveryMatches(row, bee, runtime)) ?? null;
+}
+
 function mapChampion(r: Row): ChampionRow {
   return {
     id: r.id as string,
@@ -2757,7 +2761,7 @@ export class CoreStore {
     });
   }
 
-  claimQuotaRecovery(id: string, selection: { targetAccount: string; claimId?: string; reservationId?: string }): QuotaRecoveryRow | null {
+  claimQuotaRecovery(id: string, selection: { targetAccount: string; claimId?: string; reservationId?: string; freshSession?: boolean }): QuotaRecoveryRow | null {
     return this.tx(() => {
       const row = this.getQuotaRecovery(id);
       if (!row || row.state !== "waiting" || !this.quotaRecoveryValid(row)) return null;
@@ -2766,7 +2770,7 @@ export class CoreStore {
       }
       return this.putQuotaRecovery({ ...row, state: "rotating", attempt: row.attempt + 1,
         targetAccount: selection.targetAccount, accountLabel: this.getAccount(selection.targetAccount)?.label ?? null, claimId: selection.claimId ?? null,
-        reservationId: selection.reservationId ?? null, retryAt: null, reason: null });
+        reservationId: selection.reservationId ?? null, retryAt: null, reason: null, ...(selection.freshSession ? { freshSession: true } : {}) });
     });
   }
 
@@ -2809,6 +2813,10 @@ export class CoreStore {
     });
   }
 
+  heldRateLimitedTurn(beeId: string): QuotaRecoveryRow | null {
+    return heldRateLimitedTurnOf(this.getBee(beeId), this.currentRuntime(beeId), this.liveQuotaRecoveries(beeId));
+  }
+
   quotaDeliveryGate(beeId: string): { held: boolean; messageIds: number[] } {
     const rows = this.listQuotaRecoveries(beeId);
     if (rows.length === 0) return { held: false, messageIds: [] };
@@ -2840,7 +2848,7 @@ export class CoreStore {
       }
       if (!rt || row.successorGeneration === null || rt.generation < row.successorGeneration || !(rt.state === "idle" || rt.state === "running" && rt.bootEvidence === "synthetic") || this.hasPendingStopCommand(row.beeId, rt.generation)) return null;
       const originals = row.messageIds.map(id => this.getMessage(id));
-      const replay = row.progress === "none" && originals.length > 0 && originals.every(message => message?.beeId === row.beeId);
+      const replay = (row.progress === "none" || row.freshSession === true) && originals.length > 0 && originals.every(message => message?.beeId === row.beeId);
       const sent = !row.interrupted ? [] : replay ? originals.map(message => message!.replacesMessageId != null && message!.deliveredAt === null ? { message: message! } : this.send(row.beeId, message!.phoneInput?.originalContent ?? message!.body, {
         sender: message!.sender, urgency: message!.urgency, priority: message!.priority, origin: "quota.resume",
         ...(message!.senderKind === undefined ? {} : { senderKind: message!.senderKind }),
@@ -3683,6 +3691,7 @@ export class CoreStore {
       recordOutput?: boolean;
       endedQuiet?: boolean;
       lastMessage?: string;
+      stop?: import("./quota.ts").TurnStop;
       turnOpener?: TurnTriggerSource & { messageId: number };
     } = {},
   ): { applied: boolean } {
@@ -3746,7 +3755,7 @@ export class CoreStore {
       if (state === "stopped") this.pauseMultilineDeliveryBee(beeId);
       const turnTrigger = current.state === "idle" && state === "running"
         ? this.applyTurnStartTrigger(beeId, current, opts.turnOpener, at)
-        : current.state === "running" && state === "idle" ? this.applyTurnEndTrigger(beeId, generation, at, opts.endedQuiet) : null;
+        : current.state === "running" && state === "idle" ? this.applyTurnEndTrigger(beeId, generation, at, opts.endedQuiet, opts.stop) : null;
       const runtime = this.currentRuntime(beeId);
       this.audit("runtime.updated", beeId, { runtime, ...(turnTrigger ? { turnTrigger } : {}) });
       if (opts.recordOutput === true) this.applyRecordOutput(beeId, at, generation, opts.lastMessage);
@@ -6017,9 +6026,9 @@ export class CoreStore {
     return this.openTurnTrigger(beeId, runtime.generation, { kind: opener.kind, from: opener.from }, opener.messageId, at);
   }
 
-  private applyTurnEndTrigger(beeId: string, generation: number, at: number, endedQuiet?: boolean): TurnTrigger | null {
+  private applyTurnEndTrigger(beeId: string, generation: number, at: number, endedQuiet?: boolean, stop?: import("./quota.ts").TurnStop): TurnTrigger | null {
     const open = this.openTurnOf(beeId, generation);
-    return open === null ? null : this.writeTurnTrigger(beeId, { ...open, endedAt: at, ...(endedQuiet !== undefined ? { endedQuiet } : {}) });
+    return open === null ? null : this.writeTurnTrigger(beeId, { ...open, endedAt: at, ...(endedQuiet !== undefined ? { endedQuiet } : {}), ...(stop ? { stop } : {}) });
   }
 
   // -------------------------------------------------------------------------
@@ -7311,7 +7320,7 @@ export class CoreStore {
       bee,
       runtime,
       flags.map((f) => f.flag),
-      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)) },
+      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)), heldTurn: bee ? this.heldRateLimitedTurn(beeId) : null },
     );
   }
 
@@ -7465,7 +7474,7 @@ export class CoreStore {
       return {
         bee,
         runtime,
-        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []) }),
+        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []), heldTurn: heldRateLimitedTurnOf(bee, runtime, recoveriesByBee.get(bee.id) ?? []) }),
         move: move ? toBeeMoveView(mapBeeMove(move)) : null,
         cell: bee.cellId ? (cellsById.get(bee.cellId) ?? null) : null,
         handoff: handoff ? toBeeHandoffView(handoff) : null,

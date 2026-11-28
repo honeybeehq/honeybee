@@ -667,6 +667,7 @@ export function beeIdentityEnv(
 }
 
 const OP_LOG_TAIL = 40;
+const AGY_HELD_TURN_REASON = "agy_held_turn";
 /** `account.lease` margin requests above a day are a caller bug: no Claude access token lives that long. */
 const MAX_LEASE_MIN_TTL_MS = 24 * 60 * 60_000;
 const MIN_TICK_YIELD_MS = 1;
@@ -3670,6 +3671,10 @@ export class HiveDaemon {
     if (!["spawn", "swap", "fork", "handoff"].includes(operation)) {
       throw new RpcError("invalid_request", "account.admission.acquire: unsupported operation");
     }
+    const onlyAccountIds = this.admissionAccountIdsParam(params, "onlyAccountIds");
+    if (this.isAgyAgent(harness) && onlyAccountIds?.size !== 1) {
+      throw new RpcError("account_unavailable", "account.admission.acquire: agy accounts are chosen explicitly; pass exactly one agy account in onlyAccountIds", { reason: "agy_account_required" });
+    }
     const target = this.admissionTargetParam(params, "account.admission.acquire");
     const context = this.allocationContextParam(params);
     if (!context) throw new RpcError("invalid_request", "account.admission.acquire: allocationContext is required");
@@ -3692,7 +3697,7 @@ export class HiveDaemon {
       excludeRecentlyExhausted: params.allowSourceAccount === true,
       reconcileAfterGeneration: target.expectedGeneration,
       excludeAccountIds: this.admissionAccountIdsParam(params, "excludeAccountIds"),
-      onlyAccountIds: this.admissionAccountIdsParam(params, "onlyAccountIds"),
+      onlyAccountIds,
       reservationId,
       reservationMetadata: {
         authority: { version: 1, owner: authority, target, model: model ?? null },
@@ -4006,6 +4011,10 @@ export class HiveDaemon {
     return { real: provider(adapter) || accounts.some((account) => account !== null && provider(adapterOf(account.harness))), details: { agent: bee.agent, adapter, account: bee.account ?? null } };
   }
 
+  private isAgyAgent(agent: string): boolean {
+    return (this.cfg.agents[agent]?.adapter ?? agent) === "agy";
+  }
+
   /** `inbox` is built in; `stub` aliases it unless a configured agent owns that name. */
   private isMailboxOnlyAgentToken(agent: string): boolean {
     return isInboxAgent(agent) || (agent === "stub" && !this.cfg.agents.stub);
@@ -4114,6 +4123,11 @@ export class HiveDaemon {
   ): { account: AccountRow | null; reason: string | null; allocation?: AccountAllocationReceipt; reservationId?: string; claim?: AccountAdmissionClaim } {
     const store = this.mustStore();
     if (request === null) return { account: null, reason: null };
+    if (this.isAgyAgent(agent) && (request === "auto" || request === "rr") && !this.allocationClaimParam(params)) {
+      if (request === "rr") throw new RpcError("invalid_request", `${operation}: agy accounts are chosen explicitly; 'rr' is not available for agy`);
+      if (store.listAccounts({ harness: agent }).length === 0) return { account: null, reason: null };
+      throw new RpcError("account_unavailable", `${operation}: agy accounts are chosen explicitly; name an agy account or pin one to the Project or Champion`, { reason: "agy_account_required" });
+    }
     const unisolated = this.accounts?.isolationRefusal(agent) ?? null;
     if (unisolated && !this.accounts!.nativeRecipe(agent)) throw new RpcError("account_unavailable", unisolated);
     const onlyAccountIds = this.admissionAccountIdsParam(params, "onlyAccountIds");
@@ -8693,20 +8707,24 @@ export class HiveDaemon {
     const bee = store.getBee(beeId) as BeeRow;
     const selector = this.param(params, "account");
     const onlyAccountIds = this.admissionAccountIdsParam(params, "onlyAccountIds");
-    const recoveryId = typeof params.quotaRecoveryId === "string" ? params.quotaRecoveryId : undefined;
+    if (this.isAgyAgent(bee.agent) && (selector === "auto" || selector === "rr")) {
+      throw new RpcError("invalid_request", "bee.swapAccount: agy accounts are chosen explicitly; name the agy account to move this session to");
+    }
+    const recoveryId = typeof params.quotaRecoveryId === "string" ? params.quotaRecoveryId
+      : this.isAgyAgent(bee.agent) ? store.heldRateLimitedTurn(bee.id)?.id : undefined;
     if (recoveryId) {
       const recovery = store.getQuotaRecovery(recoveryId);
       if (!recovery || recovery.beeId !== bee.id || recovery.state !== "waiting" || !store.quotaRecoveryValid(recovery)) throw new RpcError("invalid_request", "quota recovery is no longer claimable");
       const current = store.currentRuntime(bee.id);
       if (recovery.trigger === "proactive" && current?.state === "running" && current.bootEvidence === "real") throw new RpcError("account_wait", "The accepted provider turn still owns its completion reserve", { retryAt: null });
-      if (autoswapDisabled(bee)) throw new RpcError("account_unavailable", "Automatic quota recovery is disabled");
+      if (autoswapDisabled(bee) && !this.isAgyAgent(bee.agent)) throw new RpcError("account_unavailable", "Automatic quota recovery is disabled");
     }
     if (selector !== "auto") {
       const target = this.resolveAccountSelector(selector, bee.agent);
       if (onlyAccountIds && !onlyAccountIds.has(target.id)) {
         throw new RpcError("account_unavailable", `account ${target.id} is outside the allowed account ids for this swap`, { account: target.id });
       }
-      return this.performSwap(bee, target, "operator", undefined, undefined, undefined, undefined, commit);
+      return this.performSwap(bee, target, "operator", undefined, undefined, undefined, this.isAgyAgent(bee.agent) ? recoveryId : undefined, commit);
     }
     const runtime = store.currentRuntime(bee.id);
     const claim = this.allocationClaimParam(params);
@@ -8800,8 +8818,9 @@ export class HiveDaemon {
     if (breach) throw new RpcError("account_unavailable", describeWeeklyCeilingBreach(target.id, breach));
     // Before any state moves: the destination home must hold the conversation
     // the next generation resumes, or the swap is refused (typed) up front.
+    const freshAgySession = this.isAgyAgent(bee.agent) && from !== target.id && bee.providerSessionId !== null;
     const transcript = bee.agent === "claude" ? this.carryClaudeTranscript(bee, from, target)
-      : bee.agent === "codex" ? this.carryCodexTranscript(bee, target) : "none";
+      : bee.agent === "codex" ? this.carryCodexTranscript(bee, target) : freshAgySession ? "fresh" : "none";
     const rt = store.currentRuntime(bee.id);
     const live = rt != null && rt.state !== "stopped";
     let rekeyed = false;
@@ -8809,7 +8828,7 @@ export class HiveDaemon {
     const apply = () => {
       store.transact(() => {
         if (quotaRecoveryId) {
-          if (!store.claimQuotaRecovery(quotaRecoveryId, { targetAccount: target.id, claimId: claim?.id, reservationId })) throw new RpcError("invalid_request", "quota recovery is no longer claimable");
+          if (!store.claimQuotaRecovery(quotaRecoveryId, { targetAccount: target.id, claimId: claim?.id, reservationId, ...(freshAgySession ? { freshSession: true } : {}) })) throw new RpcError("invalid_request", "quota recovery is no longer claimable");
         } else store.cancelQuotaRecoveries(bee.id, "manual_swap");
         store.setBeeAccount(bee.id, target.id);
         const key = homeEnvFor(bee.agent);
@@ -8822,7 +8841,7 @@ export class HiveDaemon {
         this.authResume?.beeSwapped(bee.id, target);
         // Claude cross-account moves mint a fresh session id (the old
         // copyThread rule): the resume runs as `--resume <seed> --fork-session`.
-        if (bee.agent === "claude" && from !== target.id) rekeyed = store.rekeyBeeSession(bee.id).applied;
+        if ((bee.agent === "claude" && from !== target.id) || freshAgySession) rekeyed = store.rekeyBeeSession(bee.id).applied;
         if (live && rt) {
           commandId = store.enqueueCommand("stop", bee.id, { cause: "stopped_by_system", reason: `swap_account:${by}`, thenRevive: true }).id;
         }
@@ -9019,6 +9038,10 @@ export class HiveDaemon {
       this.quotaRecovery?.reconcile();
       return;
     }
+    if (this.isAgyAgent(bee.agent)) {
+      this.log(`account.rotate bee=${bee.id} account=${account.id} skipped=agy_explicit_only`);
+      return;
+    }
     if (autoswapDisabled(bee)) {
       this.log(`account.rotate bee=${bee.id} account=${account.id} skipped=autoswap_disabled`);
       return;
@@ -9098,6 +9121,7 @@ export class HiveDaemon {
   private admitProviderTurn(beeId: string, generation: number): boolean {
     const store = this.mustStore();
     const bee = store.getBee(beeId);
+    if (bee && this.isAgyAgent(bee.agent)) return store.heldRateLimitedTurn(beeId) === null;
     if (!bee?.account || bee.activeMoveId || bee.activeHandoffId || !this.accounts || autoswapDisabled(bee) || bee.agent !== "claude" && bee.agent !== "codex") return true;
     const recoveries = store.listQuotaRecoveries(beeId);
     const pending = recoveries.find(row => (row.state === "waiting" || row.state === "rotating") && store.quotaRecoveryValid(row));
@@ -9136,12 +9160,33 @@ export class HiveDaemon {
     return false;
   }
 
+  private recoverAgyTurnInPlace(row: import("../../core/src/index.ts").QuotaRecoveryRow, bee: BeeRow): void {
+    const store = this.mustStore();
+    const resetsAt = row.quota?.resetsAt ?? null;
+    if (resetsAt === null || resetsAt > Date.now() || !bee.account) {
+      store.waitQuotaRecovery(row.id, resetsAt, AGY_HELD_TURN_REASON);
+      return;
+    }
+    try {
+      const result = this.rpcSwapAccount({ beeId: bee.id, account: bee.account, quotaRecoveryId: row.id, idempotencyKey: `agy-reset:${row.id}:${row.attempt}` });
+      this.log(`quota.agy_retry recovery=${row.id} account=${bee.account} action=${result.action}`);
+      this.requestTick();
+    } catch (error) {
+      store.waitQuotaRecovery(row.id, null, AGY_HELD_TURN_REASON);
+      this.log(`quota.agy_retry recovery=${row.id} account=${bee.account} refused=${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private async recoverQuota(id: string): Promise<void> {
     const store = this.mustStore();
     const accounts = this.mustAccounts();
     let row = store.getQuotaRecovery(id);
     if (!row || row.state !== "waiting" || !store.quotaRecoveryValid(row)) return;
     let bee = store.getBee(row.beeId)!;
+    if (this.isAgyAgent(bee.agent)) {
+      this.recoverAgyTurnInPlace(row, bee);
+      return;
+    }
     if (row.trigger === "proactive" && accounts.proactiveOwnerWaitExpired(row.createdAt)) {
       store.cancelQuotaRecovery(id, "owner_unavailable");
       this.requestTick();
@@ -9263,6 +9308,10 @@ export class HiveDaemon {
     if (previous?.account === account.id && now - previous.at < WEEKLY_CEILING_RETRY_MS) return false;
     this.weeklyCeilingMoves.set(bee.id, { account: account.id, at: now });
     const why = describeWeeklyCeilingBreach(account.id, breach);
+    if (this.isAgyAgent(bee.agent)) {
+      this.log(`account.ceiling bee=${bee.id} account=${account.id} skipped=agy_explicit_only — ${why}`);
+      return false;
+    }
     if (autoswapDisabled(bee)) {
       this.log(`account.ceiling bee=${bee.id} account=${account.id} skipped=autoswap_disabled — ${why}`);
       return false;

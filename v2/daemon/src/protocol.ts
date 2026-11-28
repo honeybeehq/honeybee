@@ -1734,7 +1734,7 @@ export interface SwapAccountResult extends DedupMarkers {
   action: "stop_then_revive" | "rebind_only" | "noop";
   commandId: number | null;
   rekeyed: boolean;
-  transcript: "copied" | "present" | "none";
+  transcript: "copied" | "present" | "none" | "fresh";
   allocation?: AccountAllocationReceipt;
   allocationClaimId?: string;
 }

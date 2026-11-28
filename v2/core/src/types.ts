@@ -246,6 +246,7 @@ export interface TurnTrigger extends TurnTriggerSource {
   humanAt: number | null;
   endedAt: number | null;
   endedQuiet?: boolean;
+  stop?: import("./quota.ts").TurnStop;
 }
 
 /**
@@ -1053,9 +1054,25 @@ export interface TaskSupplyRow {
 }
 
 /** B8 — the derived read model. Computed, never stored. */
+export interface BeeTurnStop {
+  reason: import("./quota.ts").TurnStopReason;
+  stopReason: string | null;
+  errorCode: number | null;
+  detail: string;
+  resetsAt: number | null;
+  retryAfterSeconds: number | null;
+  account: string | null;
+  generation: number;
+  at: number;
+  held: boolean;
+  heldMessageIds: number[];
+  recoveryId: string | null;
+}
+
 export interface BeeView extends Partial<HumanOutputFacts> {
   deliveryConfirmations?: DeliveryConfirmation[];
   threadWriterLock?: ThreadWriterLockState;
+  turnStop?: BeeTurnStop;
   beeId: string;
   exists: boolean;
   lifecycle: Lifecycle | null;
@@ -2319,6 +2336,7 @@ export interface QuotaRecoveryRow {
   reservationId: string | null;
   commandId: number | null;
   continuationKind: "replay" | "continue" | "none" | null;
+  freshSession?: boolean;
   continuationMessageIds: number[];
   continuationHistory: Array<{ generation: number; messageIds: number[]; kind: "replay" | "continue" }>;
   retryAt: number | null;

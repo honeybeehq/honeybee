@@ -1,5 +1,6 @@
 export { automaticQuotaRecovery, quotaRecoveryMatches, autoswapDisabled } from "./quota.ts";
-export type { QuotaBoundary, QuotaObservedEvent } from "./quota.ts";
+export type { QuotaBoundary, QuotaObservedEvent, TurnStop, TurnStopReason } from "./quota.ts";
+export { TURN_STOP_REASONS } from "./quota.ts";
 /**
  * Honeybee v2 core library (WP1 of the reset).
  * Implements docs/design/specs/reset-01-core.md over docs/design/core-contract.md.

@@ -11,7 +11,9 @@ import {
   type EncodeContext,
   type HarnessAdapter,
   type InterruptContext,
+  type TurnStop,
 } from "./types.ts";
+import type { QuotaBoundary } from "../../core/src/quota.ts";
 import {
   projectorCheckpoint, checkpointRecord, checkpointEntries, checkpointNullable,
   checkpointString, checkpointStrings, checkpointBoolean, checkpointNumber,
@@ -104,6 +106,90 @@ function acpFailure(message: string, startup: boolean): AdapterSignal[] {
   return flag ? [{ kind: "flag", flag, action: "set", detail: message.slice(0, 500) }] : [];
 }
 
+const AGY_KNOWN_STOP_REASONS = new Set(["end_turn", "max_tokens", "max_turn_requests", "cancelled"]);
+const AGY_RATE_LIMIT_STOP_REASONS = new Set(["refusal"]);
+const AGY_RATE_LIMIT_ERROR_CODES = new Set([429]);
+const AGY_RATE_LIMIT_STATUSES = new Set(["RESOURCE_EXHAUSTED", "RATE_LIMIT_EXCEEDED", "QUOTA_EXHAUSTED"]);
+const AGY_RESET_KEYS = ["resetsAt", "resetAt", "resetTime", "reset_time", "resets_at", "quotaResetTime", "quotaResetTimeStamp"];
+const AGY_RETRY_DELAY_KEYS = ["retryDelay", "retry_delay", "retryAfter", "retry_after", "retryAfterSeconds"];
+
+function epochMsOf(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value >= 1e12 ? Math.round(value) : Math.round(value * 1000);
+  if (typeof value !== "string" || value.trim().length === 0) return undefined;
+  if (/^\d+(\.\d+)?$/.test(value.trim())) return epochMsOf(Number(value));
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function secondsOf(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  if (typeof value !== "string") return undefined;
+  const match = /^\s*(\d+(?:\.\d+)?)\s*s?\s*$/.exec(value);
+  return match ? Number(match[1]) : undefined;
+}
+
+function agyStatedLimitTimes(...sources: unknown[]): { resetsAt?: number; retryAfterSeconds?: number } {
+  const objects: Record<string, unknown>[] = [];
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > 3) return;
+    if (Array.isArray(value)) { for (const entry of value) visit(entry, depth + 1); return; }
+    const object = asObject(value);
+    if (!object) return;
+    objects.push(object);
+    for (const key of ["data", "details", "error", "_meta", "metadata", "quota"]) visit(object[key], depth + 1);
+  };
+  for (const source of sources) visit(source, 0);
+  let resetsAt: number | undefined;
+  let retryAfterSeconds: number | undefined;
+  for (const object of objects) {
+    for (const key of AGY_RESET_KEYS) resetsAt ??= epochMsOf(object[key]);
+    for (const key of AGY_RETRY_DELAY_KEYS) retryAfterSeconds ??= secondsOf(object[key]);
+  }
+  return { ...(resetsAt !== undefined ? { resetsAt } : {}), ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) };
+}
+
+function agyErrorIsRateLimit(error: Record<string, unknown>, message: string): boolean {
+  if (typeof error.code === "number" && AGY_RATE_LIMIT_ERROR_CODES.has(error.code)) return true;
+  const data = asObject(error.data);
+  const statuses = [data?.status, data?.code, asObject(data?.error)?.status, data?.httpStatus, data?.statusCode];
+  if (statuses.some((status) => (typeof status === "string" && AGY_RATE_LIMIT_STATUSES.has(status.toUpperCase())) || status === 429)) return true;
+  const m = message.toLowerCase();
+  return !isAuthNeededMessage(message) && (m.includes("rate limit") || m.includes("rate-limit") || m.includes("rate_limit")
+    || m.includes("resource_exhausted") || m.includes("resource exhausted") || m.includes("too many requests") || /\b429\b/.test(m)
+    || (m.includes("quota") && (m.includes("exceeded") || m.includes("exhausted"))) || m.includes("usage limit"));
+}
+
+function agyRateLimited(stop: TurnStop, category: QuotaBoundary["providerCategory"]): AdapterSignal[] {
+  const quota: QuotaBoundary = { harness: "agy", window: "other", resetsAt: stop.resetsAt ?? null, providerCategory: category };
+  return [
+    { kind: "flag", flag: "resource_blocked", action: "set", detail: `agy rate limited: ${stop.detail}`.slice(0, 500), quota, ...(stop.resetsAt !== undefined ? { resetsAt: stop.resetsAt } : {}) },
+    { kind: "turn_ended", stop },
+  ];
+}
+
+export function agyPromptEndSignals(row: Record<string, unknown>): AdapterSignal[] {
+  const error = asObject(row.error) ?? ("error" in row ? { message: String(row.error) } : undefined);
+  if (error) {
+    const message = String(error.message ?? "agy ACP request failed");
+    const errorCode = typeof error.code === "number" ? error.code : undefined;
+    const base = { detail: message.slice(0, 500), ...(errorCode !== undefined ? { errorCode } : {}) };
+    if (isAuthNeededMessage(message)) return [{ kind: "flag", flag: "auth_needed", action: "set", detail: message.slice(0, 500) }, { kind: "turn_ended" }];
+    if (agyErrorIsRateLimit(error, message)) return agyRateLimited({ reason: "rate_limited", ...base, ...agyStatedLimitTimes(error) }, "acp_rate_limit_error");
+    const blocked: AdapterSignal[] = isResourceBlockedMessage(message) ? [{ kind: "flag", flag: "resource_blocked", action: "set", detail: message.slice(0, 500) }] : [];
+    return [...blocked, { kind: "turn_ended", stop: { reason: "unknown_stop_reason", ...base } }];
+  }
+  if (!("result" in row)) return [];
+  const result = asObject(row.result);
+  const stopReason = result?.stopReason;
+  if (stopReason === "end_turn" || stopReason === undefined) return [...successfulTurnClears(), { kind: "turn_ended" }];
+  if (typeof stopReason === "string" && AGY_KNOWN_STOP_REASONS.has(stopReason)) return [{ kind: "turn_ended" }];
+  const named = typeof stopReason === "string" ? stopReason : JSON.stringify(stopReason);
+  if (typeof stopReason === "string" && AGY_RATE_LIMIT_STOP_REASONS.has(stopReason)) {
+    return agyRateLimited({ reason: "rate_limited", stopReason, detail: `agy ended the turn with stopReason ${named}`, ...agyStatedLimitTimes(result) }, "acp_refusal");
+  }
+  return [{ kind: "turn_ended", stop: { reason: "unknown_stop_reason", stopReason: named, detail: `agy ended the turn with an unrecognised stopReason ${named}`.slice(0, 500) } }];
+}
+
 export function agyPermissionAnswer(params: unknown, allow: boolean): Record<string, unknown> {
   const options = asObject(params)?.options;
   const rows = Array.isArray(options) ? options.map(asObject) : [];
@@ -137,14 +223,7 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
 
   function responseSignals(row: Record<string, unknown>): AdapterSignal[] {
     const error = "error" in row ? String(asObject(row.error)?.message ?? "agy ACP request failed") : undefined;
-    if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE) {
-      if (error !== undefined) return [...acpFailure(error, false), { kind: "turn_ended" }];
-      if (!("result" in row)) return [];
-      const stopReason = asObject(row.result)?.stopReason;
-      return stopReason === "end_turn" || stopReason === undefined
-        ? [...successfulTurnClears(), { kind: "turn_ended" }]
-        : [{ kind: "turn_ended" }];
-    }
+    if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE) return agyPromptEndSignals(row);
     if (row.id === AGY_ACP_INITIALIZE_ID) {
       if (error !== undefined) return acpFailure(error, true);
       if (opts.resumeSessionId) {
