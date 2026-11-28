@@ -308,7 +308,10 @@ generation} | null`, `pins: AccountPin[]` and `agyAuthMethod` (`oauth-personal`,
 `oauth-business`, `gemini-api-key`, `agent-platform` or `null`) for agy
 accounts. `account.list` adds `rateLimits: {[accountId]: AccountRateLimit}`,
 `pins` and `agyAuthMethods: {[accountId]: method | null}` when it lists agy
-accounts. The limit clears when a turn on the account succeeds. The method is
+accounts. The limit clears when a turn on the account succeeds. Each change to
+these fields re-publishes the account as `account.put` on the watch stream:
+setting or clearing a pin (the old and the new account on a re-pin), a held rate
+limit, and the limit clearing. The method is
 read from `honeybee-auth.json`; no key or token is returned.
 
 Pins: `account.pin.set {scope, id, account, idempotencyKey?}` returns `{pin}`;

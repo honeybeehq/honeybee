@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_AGENTS } from "../src/config.ts";
-import { RpcError, type SendRpcResult, type SpawnResult, type SwapAccountResult, type ViewResult } from "../src/protocol.ts";
+import { RpcError, type WatchFrame, type SendRpcResult, type SpawnResult, type SwapAccountResult, type ViewResult } from "../src/protocol.ts";
 import type { AccountAddResult, AccountGetResult, AccountListResult, AccountPinClearResult, AccountPinListResult, AccountPinSetResult } from "../src/protocol.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 
@@ -97,6 +97,11 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
     const firstSession = (await view(beeId)).bee?.providerSessionId;
     assert.match(String(firstSession), /^agy-session-/);
 
+    const watch = await daemon.client();
+    const frames: WatchFrame[] = [];
+    watch.onEvent = (frame: WatchFrame) => frames.push(frame);
+    await watch.request("watch");
+    const putsOfA = () => frames.flatMap((frame) => frame.type === "delta" ? frame.events : []).filter((event) => event.kind === "account.put" && (event.payload.account as { id: string }).id === a.id);
     setStop(a.home, { shape: "rate_limit_error" });
     const held = await client.request<SendRpcResult>("send", { beeId, body: "held message one" });
     const stopped = await waitFor(async () => {
@@ -114,6 +119,8 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
     await new Promise((resolve) => setTimeout(resolve, 1500));
     assert.equal(promptTexts(log).filter((text) => text.includes("held message one")).length, 1, "nothing resends the held message by itself");
     assert.equal((await view(beeId)).bee?.account, a.id, "no automatic rotation to account b");
+    await waitFor(() => putsOfA().some((event) => event.payload.reason === "agy rate limit held") ? true : null, "a held rate limit re-publishes the account after the hold (with its reset) exists", 10_000);
+    watch.close();
     const limited = await client.request<AccountGetResult>("account.get", { id: a.id });
     assert.deepEqual(limited.rateLimit && [limited.rateLimit.resetsAt, limited.rateLimit.beeId, limited.rateLimit.generation], [null, beeId, stopped.view.generation], "the account row carries the limit with an unknown reset");
 
@@ -307,7 +314,22 @@ test("an agy account pinned to a Project or Champion is inherited by its workers
     await client.request("account.add", { harness: "stub", label: "not-agy" });
     await rejects(() => client.request("account.pin.set", { scope: "project", id: "p-1", account: "stub-not-agy" }), "harness_mismatch");
 
+    const watch = await daemon.client();
+    const frames: WatchFrame[] = [];
+    watch.onEvent = (frame: WatchFrame) => frames.push(frame);
+    await watch.request("watch");
+    const puts = (id: string) => frames.flatMap((frame) => frame.type === "delta" ? frame.events : []).filter((event) => event.kind === "account.put" && (event.payload.account as { id: string }).id === id).length;
+    const putsBefore = puts(a.id);
     const projectPin = await client.request<AccountPinSetResult>("account.pin.set", { scope: "project", id: "p-1", account: a.id, idempotencyKey: "pin-p1" });
+    await waitFor(() => puts(a.id) > putsBefore ? true : null, "pin set re-publishes the pinned account (account.put)", 10_000);
+    const repinBefore = { a: puts(a.id), b: puts(b.id) };
+    await client.request("account.pin.set", { scope: "project", id: "p-repin", account: a.id });
+    await client.request("account.pin.set", { scope: "project", id: "p-repin", account: b.id });
+    await waitFor(() => puts(a.id) >= repinBefore.a + 2 && puts(b.id) > repinBefore.b ? true : null, "a re-pin re-publishes both the old and the new account", 10_000);
+    const clearBefore = puts(b.id);
+    await client.request("account.pin.clear", { scope: "project", id: "p-repin" });
+    await waitFor(() => puts(b.id) > clearBefore ? true : null, "pin clear re-publishes the account", 10_000);
+    watch.close();
     assert.deepEqual([projectPin.pin.scope, projectPin.pin.id, projectPin.pin.harness, projectPin.pin.account], ["project", "p-1", "agy", a.id]);
     await client.request("account.pin.set", { scope: "champion", id: "kal", account: b.id });
     assert.deepEqual((await client.request<AccountPinListResult>("account.pin.list", {})).pins.map((pin) => `${pin.scope}:${pin.id}=${pin.account}`), [`champion:kal=${b.id}`, `project:p-1=${a.id}`]);

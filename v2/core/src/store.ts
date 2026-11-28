@@ -8428,6 +8428,9 @@ export class CoreStore {
       const stored = { ...pin, setAt: this.now() };
       this.stmt("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(`account_pin:${pin.scope}:${pin.id}`, JSON.stringify(stored));
       this.audit("account.pin", null, { action: "set", pin: stored, previous });
+      for (const account of new Set([stored.account, previous?.account])) {
+        if (account && this.getAccount(account)) this.touchAccount(account, `account pin ${stored.scope} ${stored.id} set`);
+      }
       return stored;
     });
   }
@@ -8438,6 +8441,7 @@ export class CoreStore {
       if (!previous) return false;
       this.stmt("DELETE FROM meta WHERE key = ?").run(`account_pin:${scope}:${id}`);
       this.audit("account.pin", null, { action: "clear", previous });
+      if (this.getAccount(previous.account)) this.touchAccount(previous.account, `account pin ${scope} ${id} cleared`);
       return true;
     });
   }
