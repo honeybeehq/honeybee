@@ -56,6 +56,9 @@ import {
   type LoginFlowRow,
   type AccountRemoveResult,
   type AccountUpdateResult,
+  type AccountPinClearResult,
+  type AccountPinListResult,
+  type AccountPinSetResult,
   type AccountVerifyResult,
   type SwapAccountResult,
   type ChildrenResult,
@@ -914,6 +917,7 @@ const ACCOUNT_USAGE =
   "usage: hive account list [--harness h] | get <selector> | add <harness> <label> [--id id] [--home dir] [--penalty n] [--import-existing] | add <harness> --native [label]\n" +
   "       hive account config preview <selector> | config import <selector> [--idempotency-key key]\n" +
   "       hive account remove <selector> | penalty <selector> <0-100> | ceiling <selector> <1-100|off>\n" +
+  "       hive account pin <project|champion> <id> <agy account> | unpin <project|champion> <id> | pins\n" +
   "       hive account pause|unpause <selector> [--by operator|quota|lease] [--owner <id>] [--force]\n" +
   "       hive account login <selector> [--method <id>] [--remote] [--no-wait] [--replace-account] | login-status <selector> | login-cancel <selector>\n" +
   "       hive account credentials <status|enable|refresh|disable|backup-status|restore-native> <selector>\n" +
@@ -1235,6 +1239,25 @@ async function cmdAccount(ctx: CliContext, parsed: Parsed): Promise<number> {
       const penalty = Number(raw);
       const r = await withClient(ctx, (c) => c.request<AccountUpdateResult>("account.setPenalty", { id, penalty, idempotencyKey: key }));
       emit(ctx, [confirm(r.applied ? "ok" : "info", r.applied ? "set" : "unchanged", `penalty for ${r.account.id}: ${r.account.penalty}`, r.deduped)], r, false);
+      return 0;
+    }
+    case "pin": {
+      const [, , scope, id, account] = parsed.positional;
+      if (!scope || !id || !account) throw new Error(ACCOUNT_USAGE);
+      const r = await withClient(ctx, (c) => c.request<AccountPinSetResult>("account.pin.set", { scope, id, account, idempotencyKey: key }));
+      emit(ctx, [confirm("ok", "pinned", `${r.pin.scope} ${r.pin.id} → ${r.pin.account}`, r.deduped)], r, false);
+      return 0;
+    }
+    case "unpin": {
+      const [, , scope, id] = parsed.positional;
+      if (!scope || !id) throw new Error(ACCOUNT_USAGE);
+      const r = await withClient(ctx, (c) => c.request<AccountPinClearResult>("account.pin.clear", { scope, id, idempotencyKey: key }));
+      emit(ctx, [confirm(r.cleared ? "ok" : "info", r.cleared ? "unpinned" : "unchanged", `${scope} ${id}`, r.deduped)], r, false);
+      return 0;
+    }
+    case "pins": {
+      const r = await withClient(ctx, (c) => c.request<AccountPinListResult>("account.pin.list", {}));
+      emit(ctx, r.pins.length === 0 ? ["no account pins"] : r.pins.map((pin) => `${pin.scope}\t${pin.id}\t${pin.account}`), r, false);
       return 0;
     }
     case "ceiling": {

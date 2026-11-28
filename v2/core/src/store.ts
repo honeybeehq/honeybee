@@ -7320,7 +7320,7 @@ export class CoreStore {
       bee,
       runtime,
       flags.map((f) => f.flag),
-      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)), heldTurn: bee ? this.heldRateLimitedTurn(beeId) : null },
+      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)), heldTurn: bee ? this.heldRateLimitedTurn(beeId) : null, accountPin: bee ? this.accountPinOf(bee) : null },
     );
   }
 
@@ -7467,6 +7467,7 @@ export class CoreStore {
       const handoff = mapBeeHandoff(row);
       latestHandoffByBee.set(handoff.beeId, handoff);
     }
+    const pins = this.listAccountPins();
     return bees.map((bee) => {
       const runtime = runtimeByBee.get(bee.id) ?? null;
       const move = latestMoveByBee.get(bee.id) ?? null;
@@ -7474,7 +7475,7 @@ export class CoreStore {
       return {
         bee,
         runtime,
-        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []), heldTurn: heldRateLimitedTurnOf(bee, runtime, recoveriesByBee.get(bee.id) ?? []) }),
+        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []), heldTurn: heldRateLimitedTurnOf(bee, runtime, recoveriesByBee.get(bee.id) ?? []), accountPin: this.accountPinOf(bee, pins) }),
         move: move ? toBeeMoveView(mapBeeMove(move)) : null,
         cell: bee.cellId ? (cellsById.get(bee.cellId) ?? null) : null,
         handoff: handoff ? toBeeHandoffView(handoff) : null,
@@ -8403,6 +8404,60 @@ export class CoreStore {
       this.audit("bee.session_rekeyed", beeId, { beeId, forkSeed: bee.providerSessionId, previousProviderSessionId: bee.providerSessionId });
       return { bee: this.mustGetBee(beeId), applied: true };
     });
+  }
+
+  listAccountPins(): import("./types.ts").AccountPin[] {
+    return (this.stmt("SELECT value FROM meta WHERE key LIKE 'account_pin:%' ORDER BY key").all() as Row[])
+      .map(row => JSON.parse(String(row.value)) as import("./types.ts").AccountPin);
+  }
+
+  getAccountPin(scope: import("./types.ts").AccountPinScope, id: string): import("./types.ts").AccountPin | null {
+    const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(`account_pin:${scope}:${id}`) as Row | undefined;
+    return row ? JSON.parse(String(row.value)) as import("./types.ts").AccountPin : null;
+  }
+
+  putAccountPin(pin: Omit<import("./types.ts").AccountPin, "setAt">): import("./types.ts").AccountPin {
+    return this.tx(() => {
+      const previous = this.getAccountPin(pin.scope, pin.id);
+      if (previous && previous.account === pin.account && previous.harness === pin.harness) return previous;
+      const stored = { ...pin, setAt: this.now() };
+      this.stmt("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(`account_pin:${pin.scope}:${pin.id}`, JSON.stringify(stored));
+      this.audit("account.pin", null, { action: "set", pin: stored, previous });
+      return stored;
+    });
+  }
+
+  clearAccountPin(scope: import("./types.ts").AccountPinScope, id: string): boolean {
+    return this.tx(() => {
+      const previous = this.getAccountPin(scope, id);
+      if (!previous) return false;
+      this.stmt("DELETE FROM meta WHERE key = ?").run(`account_pin:${scope}:${id}`);
+      this.audit("account.pin", null, { action: "clear", previous });
+      return true;
+    });
+  }
+
+  accountPinOf(start: { agent: string; tags: readonly string[]; parentId: string | null }, pins: readonly import("./types.ts").AccountPin[] = this.listAccountPins()): import("./types.ts").AccountPin | null {
+    const relevant = pins.filter(pin => pin.harness === start.agent);
+    if (relevant.length === 0) return null;
+    const byKey = new Map(relevant.map(pin => [`${pin.scope}:${pin.id}`, pin]));
+    const tagValue = (tags: readonly string[], prefix: string) => tags.find(tag => tag.startsWith(prefix))?.slice(prefix.length);
+    let tags = start.tags;
+    let parentId = start.parentId;
+    const seen = new Set<string>();
+    for (let depth = 0; depth < 16; depth += 1) {
+      const project = tagValue(tags, "apiary:project=");
+      const champion = tagValue(tags, "apiary:champion=");
+      const pin = (project !== undefined ? byKey.get(`project:${project}`) : undefined) ?? (champion !== undefined ? byKey.get(`champion:${champion}`) : undefined);
+      if (pin) return pin;
+      if (!parentId || seen.has(parentId)) return null;
+      seen.add(parentId);
+      const parent = this.getBee(parentId);
+      if (!parent) return null;
+      tags = parent.tags;
+      parentId = parent.parentId;
+    }
+    return null;
   }
 
   getAccountQuotaProbeCadence(account: string): import("./types.ts").AccountQuotaProbeCadence | null {

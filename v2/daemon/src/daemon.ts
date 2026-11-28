@@ -7,6 +7,7 @@ import { admitSecretExecution } from "./secretExecution.ts";
 import type { BeeTellParams, BeeReactParams, HumanOutputMode, BeeTellResult, BeeReactResult, SetHumanOutputModeResult } from "../../core/src/humanOutputTypes.ts";
 import type { AutomationKind, HumanChatAdmission } from "../../core/src/types.ts";
 import { isQuotaTextFallback } from "../../adapters/src/quota.ts";
+import { ACCOUNT_PIN_SCOPES, type AccountPinScope } from "../../core/src/index.ts";
 import { isFableModel, autoswapDisabled, isThreadWriterLockedDetail, beeFlagDetail, renderFlagDetail, startFloorFlagDetail, startFloorOfFlagDetail, START_FLOOR_FLAG_PREFIX } from "../../core/src/index.ts";
 import { StartFloor, hostTmpPath, type StartSubstrate, type StartVolumeRolePath, type StartVolumeStatfs } from "./startFloor.ts";
 import { RUNNER_SOCKET_FILE_NAME, sweepRunnerSockets } from "./runnerSocketSweep.ts";
@@ -360,6 +361,10 @@ import { BEE_IMPORT_BUNDLE_BYTES_MAX,
   type AccountLoginSubmitResult,
   DAEMON_CAPABILITIES,
   type AccountGetResult,
+  type AccountPinClearResult,
+  type AccountRateLimit,
+  type AccountPinListResult,
+  type AccountPinSetResult,
   type AccountImportRegistryResult,
   type AccountLimitsResult,
   type AccountResetLimitsResult,
@@ -2577,6 +2582,12 @@ export class HiveDaemon {
         return { usage: this.mustStore().namingUsageSummary() };
       case "account.list":
         return this.rpcAccountList(params);
+      case "account.pin.list":
+        return this.rpcAccountPinList(params);
+      case "account.pin.set":
+        return this.withIdempotency("account.pin.set", params, () => this.rpcAccountPinSet(params));
+      case "account.pin.clear":
+        return this.withIdempotency("account.pin.clear", params, () => this.rpcAccountPinClear(params));
       case "account.get":
         return this.rpcAccountGet(params);
       case "account.add":
@@ -4123,10 +4134,19 @@ export class HiveDaemon {
   ): { account: AccountRow | null; reason: string | null; allocation?: AccountAllocationReceipt; reservationId?: string; claim?: AccountAdmissionClaim } {
     const store = this.mustStore();
     if (request === null) return { account: null, reason: null };
+    let pinReason: string | null = null;
     if (this.isAgyAgent(agent) && (request === "auto" || request === "rr") && !this.allocationClaimParam(params)) {
       if (request === "rr") throw new RpcError("invalid_request", `${operation}: agy accounts are chosen explicitly; 'rr' is not available for agy`);
-      if (store.listAccounts({ harness: agent }).length === 0) return { account: null, reason: null };
-      throw new RpcError("account_unavailable", `${operation}: agy accounts are chosen explicitly; name an agy account or pin one to the Project or Champion`, { reason: "agy_account_required" });
+      const tags = Array.isArray(params.tags) ? params.tags.filter((tag): tag is string => typeof tag === "string") : [];
+      const pin = store.accountPinOf({ agent, tags, parentId: typeof params.parentId === "string" ? params.parentId : null });
+      if (pin) {
+        request = pin.account;
+        pinReason = `pinned to ${pin.scope} ${pin.id}`;
+      } else if (store.listAccounts({ harness: agent }).length === 0) {
+        return { account: null, reason: null };
+      } else {
+        throw new RpcError("account_unavailable", `${operation}: agy accounts are chosen explicitly; name an agy account or pin one to the Project or Champion`, { reason: "agy_account_required" });
+      }
     }
     const unisolated = this.accounts?.isolationRefusal(agent) ?? null;
     if (unisolated && !this.accounts!.nativeRecipe(agent)) throw new RpcError("account_unavailable", unisolated);
@@ -4150,7 +4170,7 @@ export class HiveDaemon {
       if (breach) {
         throw new RpcError("account_unavailable", `${describeWeeklyCeilingBreach(account.id, breach)}; raise it with: hive account ceiling ${account.id} <percent|off>`);
       }
-      return { account, reason: "explicit" };
+      return { account, reason: pinReason ?? "explicit" };
     }
     const claim = this.allocationClaimParam(params);
     if (claim) {
@@ -7048,7 +7068,7 @@ export class HiveDaemon {
     if (!resume && known.fencedAt != null) throw new RpcError("champion_fenced", `bee.import: bee ${descriptor.id} is fenced here at epoch ${known.epoch}; pass the handover epoch`);
     const substrate = descriptor.cell ? "cell" : "hsr";
     this.assertStartAdmission("bee.import", substrate === "cell" ? "cell" : "hsr");
-    const { account, allocation, reservationId, claim } = this.resolveSpawnAccount("auto", descriptor.agent, params, key, "spawn", 0, null, descriptor.id);
+    const { account, allocation, reservationId, claim } = this.resolveSpawnAccount("auto", descriptor.agent, { ...params, tags: descriptor.tags, parentId: descriptor.parentId }, key, "spawn", 0, null, descriptor.id);
     void allocation;
     const fenceRaw = params.fence;
     if (fenceRaw !== undefined && fenceRaw !== null && (typeof fenceRaw !== "object" || Array.isArray(fenceRaw) || typeof (fenceRaw as { epoch?: unknown }).epoch !== "number")) throw new RpcError("invalid_request", "bee.import: fence must be the bee.fence receipt {epoch, fencedAt} when given");
@@ -7825,11 +7845,45 @@ export class HiveDaemon {
     const harness = typeof params.harness === "string" && params.harness.length > 0 ? params.harness : undefined;
     const rows = store.listAccounts(harness ? { harness } : {});
     const ids = new Set(rows.map((a) => a.id));
+    const agyRows = rows.filter((a) => this.isAgyAgent(a.harness));
+    const rateLimits = agyRows.flatMap((a) => { const limit = this.agyRateLimitOf(a); return limit ? [[a.id, limit] as const] : []; });
+    const pins = agyRows.length > 0 ? store.listAccountPins().filter((pin) => ids.has(pin.account)) : [];
     return {
       accounts: rows.map((a) => accounts.mirrorRow(a)),
       limits: store.listAccountLimits().filter((l) => ids.has(l.account)),
       credentialHealth: Object.fromEntries(rows.map((a) => [a.id, accounts.credentialHealthOf(a)])),
+      ...(agyRows.length > 0 ? { rateLimits: Object.fromEntries(rateLimits), pins } : {}),
     };
+  }
+
+  private accountPinScopeParam(params: Record<string, unknown>, verb: string): { scope: AccountPinScope; id: string } {
+    const scope = params.scope;
+    if (typeof scope !== "string" || !(ACCOUNT_PIN_SCOPES as readonly string[]).includes(scope)) throw new RpcError("invalid_request", `${verb}: scope must be one of ${ACCOUNT_PIN_SCOPES.join(", ")}`);
+    const id = this.param(params, "id");
+    if (id.length > 256) throw new RpcError("invalid_request", `${verb}: id is too long`);
+    return { scope: scope as AccountPinScope, id };
+  }
+
+  private rpcAccountPinList(params: Record<string, unknown>): AccountPinListResult {
+    const scope = typeof params.scope === "string" ? params.scope : undefined;
+    const id = typeof params.id === "string" ? params.id : undefined;
+    return { pins: this.mustStore().listAccountPins().filter((pin) => (scope === undefined || pin.scope === scope) && (id === undefined || pin.id === id)) };
+  }
+
+  private rpcAccountPinSet(params: Record<string, unknown>): AccountPinSetResult {
+    const { scope, id } = this.accountPinScopeParam(params, "account.pin.set");
+    const account = this.resolveAccountSelector(this.param(params, "account"));
+    if (!this.isAgyAgent(account.harness)) throw new RpcError("harness_mismatch", `account.pin.set: only agy accounts are pinned; ${account.id} is a ${account.harness} account`);
+    const pin = this.mustStore().putAccountPin({ scope, id, harness: account.harness, account: account.id });
+    this.log(`account.pin.set scope=${scope} id=${id} account=${account.id}`);
+    return { pin };
+  }
+
+  private rpcAccountPinClear(params: Record<string, unknown>): AccountPinClearResult {
+    const { scope, id } = this.accountPinScopeParam(params, "account.pin.clear");
+    const cleared = this.mustStore().clearAccountPin(scope, id);
+    if (cleared) this.log(`account.pin.clear scope=${scope} id=${id}`);
+    return { cleared };
   }
 
   private rpcAccountGet(params: Record<string, unknown>): AccountGetResult {
@@ -7842,7 +7896,15 @@ export class HiveDaemon {
       credentialed: this.mustAccounts().credentialed(account),
       credentialHealth: this.mustAccounts().credentialHealthOf(account),
       loginFlow: store.latestLoginFlow(account.id),
+      ...(this.isAgyAgent(account.harness) ? { rateLimit: this.agyRateLimitOf(account), pins: store.listAccountPins().filter((pin) => pin.account === account.id) } : {}),
     };
+  }
+
+  private agyRateLimitOf(account: AccountRow): AccountRateLimit | null {
+    if (account.exhaustedAt == null) return null;
+    const recovery = this.mustStore().listQuotaRecoveries().filter((row) => row.sourceAccount === account.id && row.quota?.harness === "agy" && row.createdAt >= account.exhaustedAt! - 60_000)
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+    return { at: account.exhaustedAt, resetsAt: recovery?.quota?.resetsAt ?? null, beeId: recovery?.beeId ?? null, generation: recovery?.sourceGeneration ?? null };
   }
 
   private rpcAccountConfigPreview(params: Record<string, unknown>): AccountConfigPreviewResult {

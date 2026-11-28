@@ -1054,6 +1054,23 @@ export interface TaskSupplyRow {
 }
 
 /** B8 — the derived read model. Computed, never stored. */
+export const ACCOUNT_PIN_SCOPES = ["project", "champion"] as const;
+export type AccountPinScope = (typeof ACCOUNT_PIN_SCOPES)[number];
+
+export interface AccountPin {
+  scope: AccountPinScope;
+  id: string;
+  harness: string;
+  account: string;
+  setAt: number;
+}
+
+export interface BeeAccountPin {
+  scope: AccountPinScope;
+  id: string;
+  account: string;
+}
+
 export interface BeeTurnStop {
   reason: import("./quota.ts").TurnStopReason;
   stopReason: string | null;
@@ -1073,6 +1090,7 @@ export interface BeeView extends Partial<HumanOutputFacts> {
   deliveryConfirmations?: DeliveryConfirmation[];
   threadWriterLock?: ThreadWriterLockState;
   turnStop?: BeeTurnStop;
+  accountPin?: BeeAccountPin;
   beeId: string;
   exists: boolean;
   lifecycle: Lifecycle | null;

@@ -752,6 +752,7 @@ export function replayAudit(rows: AuditRow[]): StateDump {
       case "runtime.identity_unresolved":
       case "legacy_birth_bound":
       case "account.quota_probe":
+      case "account.pin":
         break;
       default:
         if (RETIRED_AUDIT_KINDS.has(row.kind)) break;

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_AGENTS } from "../src/config.ts";
 import { RpcError, type MailboxResult, type SendRpcResult, type SpawnResult, type SwapAccountResult, type ViewResult } from "../src/protocol.ts";
-import type { AccountAddResult, AccountGetResult } from "../src/protocol.ts";
+import type { AccountAddResult, AccountGetResult, AccountListResult, AccountPinClearResult, AccountPinListResult, AccountPinSetResult } from "../src/protocol.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 
 const STUB = fileURLToPath(new URL("./fixtures/agy-acp-stub.mjs", import.meta.url));
@@ -111,6 +111,8 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
     const { messages } = await client.request<MailboxResult>("mailbox", { beeId });
     assert.equal(messages.find((m) => m.id === later.messageId)?.deliveredAt ?? null, null, "and stays in the mailbox");
     assert.equal((await view(beeId)).bee?.account, a.id, "no automatic rotation to account b");
+    const limited = await client.request<AccountGetResult>("account.get", { id: a.id });
+    assert.deepEqual(limited.rateLimit && [limited.rateLimit.resetsAt, limited.rateLimit.beeId, limited.rateLimit.generation], [null, beeId, stopped.view.generation], "the account row carries the limit with an unknown reset");
 
     await rejects(() => client.request("bee.swapAccount", { beeId, account: "auto" }), "invalid_request");
     const moved = await client.request<SwapAccountResult>("bee.swapAccount", { beeId, account: b.id, idempotencyKey: "move-to-b" });
@@ -172,6 +174,63 @@ test("an agy rate limit with a stated reset retries in place at that time; unkno
     await waitFor(async () => (await view(beeId)).view.flags.includes("auth_needed") ? true : null, "session auth error flags the bee", 60_000);
     await waitFor(async () => (await client.request<AccountGetResult>("account.get", { id: a.id })).account.status === "auth_needed" ? true : null, "signed-out is learned from the session's own auth error", 30_000);
     setStop(a.home, null);
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("an agy account pinned to a Project or Champion is inherited by its workers and subagents; a pin never blocks an explicit move", { timeout: 240_000 }, async () => {
+  const { client, daemon, dir, cleanup, account } = await rig();
+  try {
+    const a = await account("a");
+    const b = await account("b");
+    const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
+    await rejects(() => client.request("account.pin.set", { scope: "team", id: "x", account: a.id }), "invalid_request");
+    await client.request("account.add", { harness: "stub", label: "not-agy" });
+    await rejects(() => client.request("account.pin.set", { scope: "project", id: "p-1", account: "stub-not-agy" }), "harness_mismatch");
+
+    const projectPin = await client.request<AccountPinSetResult>("account.pin.set", { scope: "project", id: "p-1", account: a.id, idempotencyKey: "pin-p1" });
+    assert.deepEqual([projectPin.pin.scope, projectPin.pin.id, projectPin.pin.harness, projectPin.pin.account], ["project", "p-1", "agy", a.id]);
+    await client.request("account.pin.set", { scope: "champion", id: "kal", account: b.id });
+    assert.deepEqual((await client.request<AccountPinListResult>("account.pin.list", {})).pins.map((pin) => `${pin.scope}:${pin.id}=${pin.account}`), [`champion:kal=${b.id}`, `project:p-1=${a.id}`]);
+
+    const worker = await client.request<SpawnResult>("spawn", { name: "p1-worker", agent: "agy", cwd: dir, args: ["acp"], tags: ["apiary:project=p-1", "apiary:role=worker"] });
+    assert.equal(worker.account, a.id, "a Project worker runs on the Project's pinned account");
+    assert.deepEqual((await view(worker.beeId)).view.accountPin, { scope: "project", id: "p-1", account: a.id });
+
+    const champion = await client.request<SpawnResult>("spawn", { name: "kal", agent: "agy", cwd: dir, args: ["acp"], tags: ["apiary:champion=kal", "apiary:role=champion"] });
+    assert.equal(champion.account, b.id, "the Champion's session runs on the Champion's pinned account");
+    const subagent = await client.request<SpawnResult>("spawn", { name: "kal-sub", agent: "agy", cwd: dir, args: ["acp"], parentId: champion.beeId });
+    assert.equal(subagent.account, b.id, "a Champion's subagent inherits the pin through its parent");
+    assert.deepEqual((await view(subagent.beeId)).view.accountPin, { scope: "champion", id: "kal", account: b.id });
+    const grandchild = await client.request<SpawnResult>("spawn", { name: "kal-sub-sub", agent: "agy", cwd: dir, args: ["acp"], parentId: subagent.beeId });
+    assert.equal(grandchild.account, b.id, "and so do its own subagents");
+    const champWorker = await client.request<SpawnResult>("spawn", { name: "p1-by-kal", agent: "agy", cwd: dir, args: ["acp"], parentId: champion.beeId, tags: ["apiary:project=p-1"] });
+    assert.equal(champWorker.account, a.id, "a Project pin wins over the spawning Champion's pin");
+
+    const explicit = await client.request<SpawnResult>("spawn", { name: "p1-explicit", agent: "agy", cwd: dir, args: ["acp"], tags: ["apiary:project=p-1"], account: b.id });
+    assert.equal(explicit.account, b.id, "an explicit account at spawn wins over the pin");
+
+    const claude = await client.request<SpawnResult>("spawn", { name: "p1-stub", agent: "stub", cwd: dir, tags: ["apiary:project=p-1"], account: null });
+    assert.equal((await view(claude.beeId)).view.accountPin, undefined, "an agy pin does not show on other harnesses' bees");
+
+    await waitFor(async () => (await view(worker.beeId)).view.runtimeState === "idle" ? true : null, "pinned worker booted", 60_000);
+    const moved = await client.request<SwapAccountResult>("bee.swapAccount", { beeId: worker.beeId, account: b.id });
+    assert.equal(moved.to, b.id, "a pin does not forbid moving one session");
+    assert.equal((await view(worker.beeId)).bee?.account, b.id);
+    assert.equal((await view(champWorker.beeId)).bee?.account, a.id, "the move applies to that session only");
+    assert.deepEqual((await view(worker.beeId)).view.accountPin, { scope: "project", id: "p-1", account: a.id }, "the row still shows the pin it was started under");
+
+    const accountA = await client.request<AccountGetResult>("account.get", { id: a.id });
+    assert.deepEqual(accountA.pins?.map((pin) => `${pin.scope}:${pin.id}`), ["project:p-1"]);
+    assert.equal(accountA.rateLimit, null);
+    const listed = await client.request<AccountListResult>("account.list", { harness: "agy" });
+    assert.deepEqual(listed.pins?.map((pin) => pin.account).sort(), [a.id, b.id].sort());
+
+    assert.deepEqual(await client.request<AccountPinClearResult>("account.pin.clear", { scope: "champion", id: "kal" }), { cleared: true });
+    assert.equal((await client.request<AccountPinClearResult>("account.pin.clear", { scope: "champion", id: "kal" })).cleared, false);
+    await rejects(() => client.request("spawn", { name: "kal-sub-2", agent: "agy", cwd: dir, args: ["acp"], parentId: champion.beeId }), "account_unavailable", { reason: "agy_account_required" });
   } finally {
     await daemon.stop();
     cleanup();

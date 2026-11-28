@@ -5,7 +5,7 @@
  * read-only SQLite fallback calls it against directly-read rows so a stale
  * read still derives through the same logic.
  */
-import type { BeeRow, BeeTurnStop, BeeView, DeliveryConfirmation, Flag, QuotaRecoveryRow, RuntimeRow, ThreadWriterLockState } from "./types.ts";
+import type { AccountPin, BeeRow, BeeTurnStop, BeeView, DeliveryConfirmation, Flag, QuotaRecoveryRow, RuntimeRow, ThreadWriterLockState } from "./types.ts";
 
 function turnStopOf(bee: Partial<Pick<BeeRow, "account" | "lastTurnTrigger">>, heldTurn: QuotaRecoveryRow | null | undefined): BeeTurnStop | undefined {
   const trigger = bee.lastTurnTrigger;
@@ -33,7 +33,7 @@ export function deriveBeeView(
   bee: (Pick<BeeRow, "lifecycle" | "lastOutputAt" | "humanOutputMode" | "humanAcknowledgementTrackingSince" | "lastHumanAcknowledgementAt" | "unansweredHumanMessage"> & Partial<Pick<BeeRow, "account" | "lastTurnTrigger">>) | null,
   runtime: RuntimeRow | null,
   flags: Flag[],
-  opts: { readCursor?: number; automaticQuotaRecovery?: boolean; deliveryConfirmations?: DeliveryConfirmation[]; runtimeStartHeld?: boolean; threadWriterLock?: ThreadWriterLockState | null; heldTurn?: QuotaRecoveryRow | null } = {},
+  opts: { readCursor?: number; automaticQuotaRecovery?: boolean; deliveryConfirmations?: DeliveryConfirmation[]; runtimeStartHeld?: boolean; threadWriterLock?: ThreadWriterLockState | null; heldTurn?: QuotaRecoveryRow | null; accountPin?: AccountPin | null } = {},
 ): BeeView {
   if (!bee) {
     // Deleted (or never-existed) bee: unreachable — the one lifecycle that is.
@@ -64,6 +64,7 @@ export function deriveBeeView(
     ...(opts.deliveryConfirmations?.length ? { deliveryConfirmations: opts.deliveryConfirmations } : {}),
     ...(opts.threadWriterLock ? { threadWriterLock: opts.threadWriterLock } : {}),
     ...(turnStop ? { turnStop } : {}),
+    ...(opts.accountPin ? { accountPin: { scope: opts.accountPin.scope, id: opts.accountPin.id, account: opts.accountPin.account } } : {}),
     humanOutputMode: bee.humanOutputMode ?? "legacy",
     humanAcknowledgementTrackingSince: bee.humanAcknowledgementTrackingSince ?? null,
     lastHumanAcknowledgementAt: bee.lastHumanAcknowledgementAt ?? null,

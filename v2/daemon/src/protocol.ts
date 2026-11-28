@@ -139,6 +139,8 @@ export const DAEMON_CAPABILITIES = [
   /** `node.harnesses` facts carry `nativeLogin`, computed with the check `account.import` uses. */
   "node.harnesses.native_login.v1",
   "agy.acp.v1",
+  "agy.turn_stop.v1",
+  "agy.account_pin.v1",
   "daemon.instance.v1",
   /**
    * v18 (2026-09-02): honest credentials — mirror account rows (snapshot +
@@ -751,6 +753,9 @@ export const RPC_VERBS = [
   "runtime.probe",
   // v18 (additive): run the harness's real credential probe on demand.
   "account.verify",
+  "account.pin.list",
+  "account.pin.set",
+  "account.pin.clear",
   "account.limits",
   "account.limits.observe",
   "account.limits.observation",
@@ -1114,6 +1119,15 @@ export interface AccountListResult {
   limits: MirrorAccountLimitsRow[];
   /** F2: derived credential-validation evidence per account id (see CredentialHealth). */
   credentialHealth: Record<string, CredentialHealth>;
+  rateLimits?: Record<string, AccountRateLimit>;
+  pins?: import("../../core/src/types.ts").AccountPin[];
+}
+
+export interface AccountRateLimit {
+  at: number;
+  resetsAt: number | null;
+  beeId: string | null;
+  generation: number | null;
 }
 
 /** `account.get {id}` — id accepts an exact/unique fuzzy selector; `account_not_found` when absent. */
@@ -1128,6 +1142,8 @@ export interface AccountGetResult {
   credentialHealth: CredentialHealth;
   /** v16: the account's current login flow (active or its latest outcome), if any. */
   loginFlow: MirrorLoginFlowRow | null;
+  rateLimit?: AccountRateLimit | null;
+  pins?: import("../../core/src/types.ts").AccountPin[];
 }
 
 /** One allowlisted source entry considered by `account.config.preview`. */
@@ -1725,6 +1741,18 @@ export interface SwapAccountParams {
   onlyAccountIds?: string[];
   allocationClaim?: AccountAdmissionClaim;
   quotaRecoveryId?: string;
+}
+
+export interface AccountPinListResult {
+  pins: import("../../core/src/types.ts").AccountPin[];
+}
+
+export interface AccountPinSetResult extends DedupMarkers {
+  pin: import("../../core/src/types.ts").AccountPin;
+}
+
+export interface AccountPinClearResult extends DedupMarkers {
+  cleared: boolean;
 }
 
 export interface SwapAccountResult extends DedupMarkers {

@@ -644,7 +644,7 @@ export const MIRROR_PHONE_SOURCE_KEYS = ["ownerStoreId", "admissionId", "content
 export const MIRROR_MULTILINE_OPTIONAL_MESSAGE_KEYS = ["deliveryHold", "deliveryFallback"] as const;
 export const MIRROR_MULTILINE_OPTIONAL_HISTORY_KEYS = ["deliveryHold", "deliveryFallback"] as const;
 
-export const MIRROR_BEE_VIEW_OPTIONAL_KEYS = ["deliveryConfirmations", "threadWriterLock", "turnStop"] as const;
+export const MIRROR_BEE_VIEW_OPTIONAL_KEYS = ["deliveryConfirmations", "threadWriterLock", "turnStop", "accountPin"] as const;
 export const MIRROR_CONFIRMATION_OPTIONAL_MESSAGE_KEYS = ["deliveryConfirmation"] as const;
 export const MIRROR_CONFIRMATION_OPTIONAL_HISTORY_KEYS = ["deliveryConfirmation"] as const;
 export const MIRROR_REPLACEMENT_OPTIONAL_MESSAGE_KEYS = ["queueOrder", "replacesMessageId"] as const;
