@@ -146,15 +146,25 @@ function agyStatedLimitTimes(...sources: unknown[]): { resetsAt?: number; retryA
   return { ...(resetsAt !== undefined ? { resetsAt } : {}), ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) };
 }
 
-function agyErrorIsRateLimit(error: Record<string, unknown>, message: string): boolean {
-  if (typeof error.code === "number" && AGY_RATE_LIMIT_ERROR_CODES.has(error.code)) return true;
+const AGY_RATE_LIMIT_PHRASES: ReadonlyArray<RegExp> = [
+  /rate[ _-]limit/, /resource[ _]exhausted/, /too many requests/, /\b429\b/, /quota[^.]{0,40}(exceeded|exhausted)/, /(exceeded|exhausted)[^.]{0,40}quota/, /usage limit/,
+];
+
+function agyRateLimitMatch(error: Record<string, unknown>, message: string): string | null {
+  if (typeof error.code === "number" && AGY_RATE_LIMIT_ERROR_CODES.has(error.code)) return `error code ${error.code}`;
   const data = asObject(error.data);
   const statuses = [data?.status, data?.code, asObject(data?.error)?.status, data?.httpStatus, data?.statusCode];
-  if (statuses.some((status) => (typeof status === "string" && AGY_RATE_LIMIT_STATUSES.has(status.toUpperCase())) || status === 429)) return true;
+  for (const status of statuses) {
+    if (typeof status === "string" && AGY_RATE_LIMIT_STATUSES.has(status.toUpperCase())) return `error status ${status.toUpperCase()}`;
+    if (status === 429) return "error status 429";
+  }
+  if (isAuthNeededMessage(message)) return null;
   const m = message.toLowerCase();
-  return !isAuthNeededMessage(message) && (m.includes("rate limit") || m.includes("rate-limit") || m.includes("rate_limit")
-    || m.includes("resource_exhausted") || m.includes("resource exhausted") || m.includes("too many requests") || /\b429\b/.test(m)
-    || (m.includes("quota") && (m.includes("exceeded") || m.includes("exhausted"))) || m.includes("usage limit"));
+  for (const phrase of AGY_RATE_LIMIT_PHRASES) {
+    const found = phrase.exec(m);
+    if (found) return `error text "${found[0]}"`;
+  }
+  return null;
 }
 
 function agyRateLimited(stop: TurnStop): AdapterSignal[] {
@@ -171,7 +181,8 @@ export function agyPromptEndSignals(row: Record<string, unknown>): AdapterSignal
     const errorCode = typeof error.code === "number" ? error.code : undefined;
     const base = { detail: message.slice(0, 500), ...(errorCode !== undefined ? { errorCode } : {}) };
     if (isAuthNeededMessage(message)) return [{ kind: "flag", flag: "auth_needed", action: "set", detail: message.slice(0, 500) }, { kind: "turn_ended" }];
-    if (agyErrorIsRateLimit(error, message)) return agyRateLimited({ reason: "rate_limited", ...base, ...agyStatedLimitTimes(error) });
+    const match = agyRateLimitMatch(error, message);
+    if (match) return agyRateLimited({ reason: "rate_limited", ...base, detail: `matched ${match}: ${message}`.slice(0, 500), ...agyStatedLimitTimes(error) });
     const blocked: AdapterSignal[] = isResourceBlockedMessage(message) ? [{ kind: "flag", flag: "resource_blocked", action: "set", detail: message.slice(0, 500) }] : [];
     return [...blocked, { kind: "turn_ended", stop: { reason: "unknown_stop_reason", ...base } }];
   }

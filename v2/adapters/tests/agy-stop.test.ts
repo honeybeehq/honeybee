@@ -24,17 +24,17 @@ test("agy stop: a 429 / RESOURCE_EXHAUSTED error is a rate limit; the reset time
   const stated = end({ error: { code: 429, message: "Resource has been exhausted (e.g. check quota).", data: { status: "RESOURCE_EXHAUSTED", resetTime: "2026-11-28T22:00:00Z" } } });
   const resetsAt = Date.parse("2026-11-28T22:00:00Z");
   assert.deepEqual(stated, [
-    { kind: "flag", flag: "resource_blocked", action: "set", detail: "agy rate limited: Resource has been exhausted (e.g. check quota).", resetsAt },
-    { kind: "turn_ended", stop: { reason: "rate_limited", detail: "Resource has been exhausted (e.g. check quota).", errorCode: 429, resetsAt } },
+    { kind: "flag", flag: "resource_blocked", action: "set", detail: "agy rate limited: matched error code 429: Resource has been exhausted (e.g. check quota).", resetsAt },
+    { kind: "turn_ended", stop: { reason: "rate_limited", detail: "matched error code 429: Resource has been exhausted (e.g. check quota).", errorCode: 429, resetsAt } },
   ]);
 
   const delayed = end({ error: { code: -32603, message: "upstream error", data: { status: "RESOURCE_EXHAUSTED", details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "37s" }] } } });
   const stop = delayed.find((signal) => signal.kind === "turn_ended");
-  assert.deepEqual(stop, { kind: "turn_ended", stop: { reason: "rate_limited", detail: "upstream error", errorCode: -32603, retryAfterSeconds: 37 } }, "a relative delay is reported as agy said it, never turned into a reset time");
+  assert.deepEqual(stop, { kind: "turn_ended", stop: { reason: "rate_limited", detail: "matched error status RESOURCE_EXHAUSTED: upstream error", errorCode: -32603, retryAfterSeconds: 37 } }, "a relative delay is reported as agy said it, never turned into a reset time");
   assert.equal(delayed.some((signal) => signal.kind === "flag" && signal.resetsAt !== undefined), false);
 
-  const text = end({ error: { code: -32603, message: "429 Too Many Requests: rate limit exceeded" } });
-  assert.equal(text.find((signal) => signal.kind === "turn_ended")?.kind === "turn_ended" && (text.at(-1) as { stop?: { reason: string } }).stop?.reason, "rate_limited");
+  const text = end({ error: { code: -32603, message: "upstream says: Too Many Requests, slow down" } });
+  assert.deepEqual((text.at(-1) as { stop?: { reason: string; detail: string } }).stop, { reason: "rate_limited", detail: 'matched error text "too many requests": upstream says: Too Many Requests, slow down', errorCode: -32603 }, "a text match names the phrase, so it can be told apart from a status match");
   const epoch = end({ error: { code: 429, message: "quota exhausted", data: { resetsAt: 1795900000 } } });
   assert.equal((epoch.at(-1) as { stop?: { resetsAt?: number } }).stop?.resetsAt, 1795900000 * 1000, "epoch seconds become epoch ms");
 });
@@ -65,4 +65,11 @@ test("agy stop: the ACP adapter routes prompt responses through the classifier",
   const adapter = agyAcpAdapter({ cwd: "/work", allowPermissions: false });
   assert.deepEqual(adapter.parseLine(JSON.stringify({ jsonrpc: "2.0", id: PROMPT_ID, result: { stopReason: "refusal" } })), end({ result: { stopReason: "refusal" } }));
   assert.deepEqual(adapter.parseLine(JSON.stringify({ jsonrpc: "2.0", id: PROMPT_ID, result: { stopReason: "bogus" } })), end({ result: { stopReason: "bogus" } }));
+});
+
+test("agy stop: limit wording in assistant prose never makes a turn rate limited", () => {
+  const adapter = agyAcpAdapter({ cwd: "/work", allowPermissions: false });
+  const prose = adapter.parseLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "You hit the rate limit: 429 Too Many Requests, quota exceeded." } } } }));
+  assert.deepEqual(prose, [{ kind: "turn_started" }]);
+  assert.deepEqual(adapter.parseLine(JSON.stringify({ jsonrpc: "2.0", id: PROMPT_ID, result: { stopReason: "end_turn" } })).at(-1), { kind: "turn_ended" });
 });
