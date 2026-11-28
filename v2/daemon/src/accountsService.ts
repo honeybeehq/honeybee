@@ -3604,12 +3604,19 @@ export class AccountsService {
     if (missing) return { readable: false, unreadableReason: "auth_failed", error: `${missing} is missing from the account home and vault` };
     const doc = this.agyAuthDocument(dir)!;
     if (!agyAuthUsesOauth(doc) || this.isNative(account)) return { readable: false, unreadableReason: "unsupported", error: "agy has no limits source" };
-    if (dir !== account.homePath) return { readable: false, unreadableReason: "unsupported", error: "agy has no limits source" };
-    const result = await this.agySignInCheck({ ...this.homeEnvOf(account), ...this.credentialEnvOf(account) });
-    if (result === "signed_out") return { readable: false, unreadableReason: "auth_failed", error: "agy reports this account is signed out; sign in again" };
-    if (result === "unavailable") return { readable: false, unreadableReason: "provider_error", error: "agy could not check the sign-in on this node" };
-    this.agyGeneration(account);
     return { readable: false, unreadableReason: "unsupported", error: "agy has no limits source" };
+  }
+
+  private async agyRequestedSignInCheck(account: AccountRow): Promise<AccountRow> {
+    const doc = this.agyAuthDocument(account.homePath);
+    if (!doc || !agyAuthUsesOauth(doc) || this.isNative(account) || account.source !== "local") return account;
+    const result = await this.agySignInCheck({ ...this.homeEnvOf(account), ...this.credentialEnvOf(account) });
+    this.log(`account.agy.sign_in_check account=${account.id} result=${result} by=account_verify`);
+    if (result === "signed_out") {
+      return this.store.setAccountStatus(account.id, account.status === "paused" ? "paused" : "auth_needed", "agy reports this account is signed out; sign in again").account;
+    }
+    if (result === "signed_in") this.agyGeneration(account);
+    return this.store.getAccount(account.id) ?? account;
   }
 
   private async fetchSecondaryProvider(account: AccountRow): Promise<PutAccountLimitsInput> {
@@ -4060,7 +4067,8 @@ export class AccountsService {
       return { account, outcome: this.credentialHealthOf(account) === "verified" ? "verified" : "unverified", probe: "none", limits: this.store.getAccountLimits(account.id) };
     }
     const [limits] = await this.refreshLimits([account.id]);
-    const after = this.store.getAccount(account.id) ?? account;
+    const refreshed = this.store.getAccount(account.id) ?? account;
+    const after = refreshed.harness === "agy" && refreshed.status !== "auth_needed" ? await this.agyRequestedSignInCheck(refreshed) : refreshed;
     const outcome: VerifyOutcome["outcome"] = after.status === "auth_needed"
       ? "auth_needed"
       : this.credentialHealthOf(after) === "verified"

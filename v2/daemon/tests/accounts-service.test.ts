@@ -906,8 +906,8 @@ function agyHome(account: AccountRow, files: Record<string, string>): void {
   }
 }
 
-test("limits.agy: agy's own sign-in check verifies an OAuth account; a signed-out answer sets auth_needed; a missing token is absent", async () => {
-  const r = rig();
+test("limits.agy: background refreshes never run agy; one sign-in check runs on an explicit verify; signed out sets auth_needed; a missing token is absent", async () => {
+  const r = rig({ accounts: { limitsRefreshMs: 1000 } });
   try {
     let answer: "signed_in" | "signed_out" | "unavailable" = "signed_in";
     const checks: Array<Record<string, string>> = [];
@@ -927,16 +927,29 @@ test("limits.agy: agy's own sign-in check verifies an OAuth account; a signed-ou
     assert.equal(r.store.getAccount(account.id)?.status, "ok");
 
     agyHome(account, { [AGY_AUTH]: '{"method":"oauth-personal"}', [AGY_TOKEN]: agyToken(r.now() + 3_600_000) });
-    const [signedIn] = await svc.refreshLimits([account.id]);
-    assert.equal(signedIn?.unreadableReason, "unsupported");
+    const [fileOnly] = await svc.refreshLimits([account.id]);
+    assert.equal(fileOnly?.unreadableReason, "unsupported");
+    for (let sweep = 0; sweep < 3; sweep++) {
+      r.setNow(r.now() + 1001);
+      svc.periodicRefreshTick();
+      await waitFor(() => (r.store.getAccountLimits(account.id)?.fetchedAt ?? 0) >= r.now() ? true : null, `periodic sweep ${sweep}`, 2000);
+    }
+    assert.equal(checks.length, 0, "the periodic limits sweep never runs agy's sign-in check");
+
+    const verified = await svc.verifyCredentials(r.store.getAccount(account.id)!);
+    assert.equal(checks.length, 1, "an explicit verify runs exactly one sign-in check");
     assert.equal(checks.at(-1)?.HOME, account.homePath);
     assert.equal(checks.at(-1)?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
+    assert.equal(verified.account.status, "ok");
 
     answer = "signed_out";
-    const [signedOut] = await svc.refreshLimits([account.id]);
-    assert.equal(signedOut?.unreadableReason, "auth_failed");
+    const signedOut = await svc.verifyCredentials(r.store.getAccount(account.id)!);
+    assert.equal(checks.length, 2);
+    assert.equal(signedOut.outcome, "auth_needed");
     assert.equal(r.store.getAccount(account.id)?.status, "auth_needed");
     assert.match(r.store.getAccount(account.id)?.statusReason ?? "", /signed out/);
+    await svc.refreshLimits([account.id]);
+    assert.equal(checks.length, 2, "a later background refresh still does not run agy");
 
     answer = "signed_in";
     rmSync(join(account.homePath, AGY_TOKEN));
