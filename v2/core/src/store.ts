@@ -7326,6 +7326,12 @@ export class CoreStore {
     return rows.map((row) => Number(row.id));
   }
 
+  private agyAgentNames: ReadonlySet<string> = new Set(["agy"]);
+
+  setAgyAgentNames(names: Iterable<string>): void {
+    this.agyAgentNames = new Set(names);
+  }
+
   liveQuotaRecoveries(beeId?: string): QuotaRecoveryRow[] {
     return (this.stmt("SELECT recovery.payload FROM quota_recoveries AS recovery WHERE recovery.state IN ('waiting','rotating') AND (? IS NULL OR recovery.bee_id = ?) AND NOT EXISTS (SELECT 1 FROM runtimes WHERE bee_id = recovery.bee_id AND generation >= json_extract(recovery.payload, '$.sourceGeneration') AND exit_cause = 'stopped_by_user')").all(beeId ?? null, beeId ?? null) as Row[])
       .map(row => ({ trigger: "provider_limit", ...JSON.parse(String(row.payload)) }) as QuotaRecoveryRow);
@@ -7340,7 +7346,7 @@ export class CoreStore {
       bee,
       runtime,
       flags.map((f) => f.flag),
-      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)), heldTurn: bee ? this.heldRateLimitedTurn(beeId) : null, accountPin: bee ? this.accountPinOf(bee) : null },
+      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)), heldTurn: bee ? this.heldRateLimitedTurn(beeId) : null, accountPin: bee ? this.accountPinOf(bee) : null, agyAgent: bee ? this.agyAgentNames.has(bee.agent) : false },
     );
   }
 
@@ -7495,7 +7501,7 @@ export class CoreStore {
       return {
         bee,
         runtime,
-        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []), heldTurn: heldRateLimitedTurnOf(bee, runtime, recoveriesByBee.get(bee.id) ?? []), accountPin: this.accountPinOf(bee, pins) }),
+        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []), heldTurn: heldRateLimitedTurnOf(bee, runtime, recoveriesByBee.get(bee.id) ?? []), accountPin: this.accountPinOf(bee, pins), agyAgent: this.agyAgentNames.has(bee.agent) }),
         move: move ? toBeeMoveView(mapBeeMove(move)) : null,
         cell: bee.cellId ? (cellsById.get(bee.cellId) ?? null) : null,
         handoff: handoff ? toBeeHandoffView(handoff) : null,

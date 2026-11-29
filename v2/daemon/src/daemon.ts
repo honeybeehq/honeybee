@@ -1118,6 +1118,7 @@ export class HiveDaemon {
       },
     });
     this.store = store;
+    store.setAgyAgentNames(Object.keys(this.cfg.agents).filter((name) => this.isAgyAgent(name)));
     this.bootStatus.reconciling();
     this.log("boot.phase phase=boot_reconcile");
     store.onChange(change => this.noteChange(change));

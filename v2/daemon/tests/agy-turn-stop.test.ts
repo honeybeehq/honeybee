@@ -59,7 +59,8 @@ async function rig(beforeStart?: (dir: string) => void): Promise<{ client: Clien
   writeFileSync(command, `#!/bin/sh\nexec "${process.execPath}" "${STUB}" "$@"\n`);
   chmodSync(command, 0o755);
   const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as { agents?: Record<string, unknown> };
-  writeFileSync(join(dir, "config.json"), JSON.stringify({ ...config, agents: { ...config.agents, agy: { ...BUILTIN_AGENTS.agy!, command, env: { ...BUILTIN_AGENTS.agy!.env, AGY_STUB_LOG: log } } } }));
+  const agySpec = { ...BUILTIN_AGENTS.agy!, command, env: { ...BUILTIN_AGENTS.agy!.env, AGY_STUB_LOG: log } };
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ ...config, agents: { ...config.agents, agy: agySpec, gemini: { ...agySpec, adapter: "agy" } } }));
   beforeStart?.(dir);
   const daemon = await startDaemon(dir, { env: { HIVE_GATEWAYS_DISABLE: "1" } });
   const client = await daemon.client();
@@ -516,4 +517,28 @@ test("the node.harnesses version probe runs agy --version with agy's auto-update
   assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
   assert.equal(env.HOME, "/scratch/home");
   assert.equal(versionProbeEnv(["claude"], {}, "/scratch").AGY_CLI_DISABLE_AUTO_UPDATE, undefined);
+});
+
+test("an agent with another name on the agy adapter is held and refused exactly like agy", { timeout: 180_000 }, async () => {
+  const { client, daemon, dir, cleanup } = await rig((dataDir) => {
+    const store = openCoreStore(join(dataDir, "core.sqlite3"));
+    try {
+      store.createBee({ id: "old-gemini", name: "old-gemini", agent: "gemini", substrate: "hsr", cwd: dataDir, args: ["acp"] });
+      store.createBee({ id: "plain-stub", name: "plain-stub", agent: "stub", substrate: "hsr", cwd: dataDir });
+    } finally {
+      store.close();
+    }
+  });
+  try {
+    await rejects(() => client.request("spawn", { name: "gemini-unbound", agent: "gemini", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
+    await rejects(() => client.request("spawn", { name: "gemini-null", agent: "gemini", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_FIX);
+    const gemini = await client.request<ViewResult>("view", { beeId: "old-gemini" });
+    assert.equal(gemini.view.accountRequired?.code, "agy_account_required", "the view follows the configured adapter, not the agent name");
+    const listed = (await client.request<{ views: ViewResult[] }>("list", {})).views.find((row) => row.bee?.id === "old-gemini");
+    assert.equal(listed?.view.accountRequired?.code, "agy_account_required", "list rows agree with view");
+    assert.equal((await client.request<ViewResult>("view", { beeId: "plain-stub" })).view.accountRequired, undefined, "other adapters never carry it");
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
 });

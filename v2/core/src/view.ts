@@ -33,7 +33,7 @@ export function deriveBeeView(
   bee: (Pick<BeeRow, "lifecycle" | "lastOutputAt" | "humanOutputMode" | "humanAcknowledgementTrackingSince" | "lastHumanAcknowledgementAt" | "unansweredHumanMessage"> & Partial<Pick<BeeRow, "account" | "lastTurnTrigger" | "agent" | "name">>) | null,
   runtime: RuntimeRow | null,
   flags: Flag[],
-  opts: { readCursor?: number; automaticQuotaRecovery?: boolean; deliveryConfirmations?: DeliveryConfirmation[]; runtimeStartHeld?: boolean; threadWriterLock?: ThreadWriterLockState | null; heldTurn?: QuotaRecoveryRow | null; accountPin?: AccountPin | null } = {},
+  opts: { readCursor?: number; automaticQuotaRecovery?: boolean; deliveryConfirmations?: DeliveryConfirmation[]; runtimeStartHeld?: boolean; threadWriterLock?: ThreadWriterLockState | null; heldTurn?: QuotaRecoveryRow | null; accountPin?: AccountPin | null; agyAgent?: boolean } = {},
 ): BeeView {
   if (!bee) {
     // Deleted (or never-existed) bee: unreachable — the one lifecycle that is.
@@ -58,7 +58,7 @@ export function deriveBeeView(
     bee.lastOutputAt != null && (opts.readCursor == null || opts.readCursor < bee.lastOutputAt);
   const stalledQuotaRecovery = opts.automaticQuotaRecovery === true && state === "stopped" && flags.includes("spawn_failed");
   const turnStop = turnStopOf(bee, opts.heldTurn);
-  const accountRequired = bee.agent === "agy" && !bee.account
+  const accountRequired = (opts.agyAgent ?? bee.agent === "agy") && !bee.account
     ? { code: "agy_account_required" as const, message: `this agy session has no agy account; bind one with hive bee swap-account ${bee.name ?? beeId} <agy account>` }
     : undefined;
   const waitingForYou = accountRequired !== undefined && !working || !working && (flags.includes("auth_needed") || opts.runtimeStartHeld === true || opts.threadWriterLock === "retries_stopped") || opts.deliveryConfirmations?.some(row => row.state === "held") === true || stalledQuotaRecovery || !opts.automaticQuotaRecovery && (state === "idle" || (state === "stopped" && unreadOutput));
