@@ -714,6 +714,7 @@ export function replayAudit(rows: AuditRow[]): StateDump {
       case "bee.interrupted":
       case "bee.forked":
       case "runtime.stale_update":
+      case "runtime.idle_kept":
       case "flag.clear_noop":
       case "mail.deliver_noop":
       case "mail.interrupt_requested":

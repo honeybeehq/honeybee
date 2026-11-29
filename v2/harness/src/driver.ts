@@ -155,6 +155,7 @@ export interface RuntimeDriver {
    * existed, `hadProcess` is false and the caller may record the stop itself.
    */
   stop(beeId: string, generation: number, cause: StopCause): { hadProcess: boolean };
+  workChildren?(beeId: string, generation: number, helpers: readonly (readonly string[])[]): Array<{ pid: number; command: string }> | null;
 
   /**
    * v6 — interrupt the CURRENT TURN of (bee, generation) without ending the

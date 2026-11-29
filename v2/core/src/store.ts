@@ -6238,6 +6238,10 @@ export class CoreStore {
     ).get(beeId, generation) !== undefined;
   }
 
+  recordIdleKept(beeId: string, generation: number, children: ReadonlyArray<{ pid: number; command: string }>): void {
+    this.tx(() => this.audit("runtime.idle_kept", beeId, { beeId, generation, children: children.map((child) => ({ pid: child.pid, command: child.command })) }));
+  }
+
   /** Why the system stopped this generation: the reason on its executed stop command, if one exists. */
   private systemStopReason(beeId: string, generation: number): string | undefined {
     const row = this.stmt(

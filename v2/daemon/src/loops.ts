@@ -88,6 +88,7 @@ import { DeadlineHeap } from "./deadlines.ts";
 import type { CaptureReport } from "../../driver-cell/src/index.ts";
 import { deliveryText, isPeerSender, turnTriggerSource } from "./envelope.ts";
 import { MultilineFallback, type MultilineFallbackOptions } from "./multilineFallback.ts";
+import { mcpHelperCommands } from "./mcpHelpers.ts";
 import {
   NOOP_PERFORMANCE,
   type PerformanceRecorder,
@@ -1186,9 +1187,24 @@ export class DaemonCore {
       if (this.store.activeMoveOf(rt.beeId)) continue;
       if (this.store.activeHandoffOf(rt.beeId)) continue;
       if (this.store.hasPendingStopCommand(rt.beeId, rt.generation)) continue;
+      const kept = this.driver.workChildren?.(rt.beeId, rt.generation, mcpHelperCommands(this.store.getBee(rt.beeId)?.args)) ?? null;
+      if (kept && kept.length > 0) {
+        this.noteIdleKept(rt.beeId, rt.generation, kept);
+        this.scheduleBee(rt.beeId, now + window + 1);
+        continue;
+      }
+      this.idleKept.delete(rt.beeId);
       this.store.enqueueCommand("stop", rt.beeId, { cause: "stopped_by_system", reason: "idle_window" });
       this.log(`policy.idle_stop bee=${rt.beeId} gen=${rt.generation} idleFor=${now - rt.updatedAt}`);
     }
+  }
+
+  private noteIdleKept(beeId: string, generation: number, kept: ReadonlyArray<{ pid: number; command: string }>): void {
+    const key = `${generation}:${kept.map((child) => child.pid).sort((a, b) => a - b).join(",")}`;
+    if (this.idleKept.get(beeId) === key) return;
+    this.idleKept.set(beeId, key);
+    this.store.recordIdleKept(beeId, generation, kept);
+    this.log(`policy.idle_kept bee=${beeId} gen=${generation} children=${kept.length} commands=${JSON.stringify(kept.map((child) => child.command))}`);
   }
 
   // -------------------------------------------------------------------------
@@ -1920,6 +1936,7 @@ export class DaemonCore {
   private readonly interruptingGeneration = new Map<string, number>();
   private readonly journalExamined = new Map<number, { beeId: string; key: string }>();
   private readonly refusedHeadRecycles = new Map<number, { beeId: string; generation: number }>();
+  private readonly idleKept = new Map<string, string>();
   private readonly deliveryRetries = new Map<string, { key: string; attempts: number; nextAt: number }>();
   private readonly confirmationReady = new Map<number, string>();
   private readonly confirmationPolls = new Map<number, { beeId: string; generation: number; key: string; attempts: number; nextAt: number; answerConsumed: boolean; parked: boolean }>();

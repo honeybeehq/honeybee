@@ -36,6 +36,7 @@ import type {
 import type { HarnessAdapter } from "../../adapters/src/index.ts";
 import {deliveryIdOf, type ReadinessRecovery} from "../../adapters/src/types.ts";
 import { executableNotFoundDetail, type SpawnCommandResolution } from "../../core/src/executables.ts";
+import { descendantsOf, processKey, readProcessTable, workChildren, type WorkChild } from "./processTree.ts";
 import { inspectProcess, sameProcess, processDisposition, legacyProcessCandidate, ProcessIdentityUnavailableError, verifyProcessIdentity, type ProcessIdentity } from "./psutil.ts";
 import { persistentSocketDir, socketPathFits } from "../../core/src/socketPath.ts";
 
@@ -168,6 +169,7 @@ interface Runtime {
   stdoutRest: Buffer;
   exited: boolean;
   agentPid: number | null;
+  helperBaseline?: Set<string>;
   socket: Socket | null;
   socketRetry: NodeJS.Timeout | null;
   socketPath: string | null;
@@ -1070,6 +1072,24 @@ export class RuntimeHost implements RuntimeDriver {
     } finally { this.reconnecting.delete(`${beeId}:${generation}`); }
   }
 
+  private descendantKeys(p: Runtime): Set<string> | null {
+    const table = readProcessTable();
+    return table ? new Set(descendantsOf(table, p.pid).map(processKey)) : null;
+  }
+
+  workChildren(beeId: string, generation: number, helpers: readonly (readonly string[])[]): WorkChild[] | null {
+    const p = this.procs.get(beeId);
+    if (!p || p.generation !== generation || p.exited || p.pid <= 0) return null;
+    const table = readProcessTable();
+    if (!table) return null;
+    const descendants = descendantsOf(table, p.pid);
+    if (!p.helperBaseline) {
+      p.helperBaseline = new Set(descendants.map(processKey));
+      return [];
+    }
+    return workChildren(descendants, p.helperBaseline, helpers);
+  }
+
   stop(beeId: string, generation: number, cause: StopCause): { hadProcess: boolean } {
     const pending = this.pendingStarts.get(beeId);
     if (pending && pending.generation === generation) {
@@ -1765,6 +1785,7 @@ export class RuntimeHost implements RuntimeDriver {
         if (p.phase !== "booting") return;
         p.phase = "running";
         p.readinessRecovery = undefined;
+        p.helperBaseline = this.descendantKeys(p) ?? undefined;
         this.events.push({
           beeId: p.beeId,
           generation: p.generation,
