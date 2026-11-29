@@ -1148,6 +1148,7 @@ test("unit.1: scale-to-zero — idle past the window stops with stopped_by_syste
     assert.equal(rt?.state, "stopped");
     assert.equal(rt?.exitCause, "stopped_by_system");
     assert.equal(rig.store.getBee("bee-1")?.spawnFailures, 0, "scale-to-zero is not a boot failure");
+    assert.equal(stoppedAudit(rig, "bee-1", 1)?.exitDetail, "idle_window", "the audit names why the system stopped it");
     // Revive-on-message undoes it.
     const res = rig.store.send("bee-1", "wake up");
     assert.ok(res.wakeCommand, "send to a stopped bee must enqueue send_wake");
@@ -1157,6 +1158,37 @@ test("unit.1: scale-to-zero — idle past the window stops with stopped_by_syste
     assert.equal(rig.store.currentRuntime("bee-1")?.generation, 2);
     assert.deepEqual(rig.driver.deliveredIds, [res.message.id]);
     assert.equal(rig.store.undeliveredMessages("bee-1").length, 0);
+  } finally {
+    rig.cleanup();
+  }
+});
+
+function stoppedAudit(rig: ReturnType<typeof makeRig>, beeId: string, generation: number): Record<string, unknown> | undefined {
+  return rig.store.auditTail(0, 10_000, beeId)
+    .filter((row) => row.kind === "runtime.updated")
+    .map((row) => row.payload as Record<string, unknown> & { runtime: { generation: number; state: string } })
+    .find((payload) => payload.runtime.generation === generation && payload.runtime.state === "stopped");
+}
+
+test("unit.1b: a system stop names its reason in the runtime.updated audit; a user stop names none", () => {
+  const rig = makeRig();
+  try {
+    spawnIdleBee(rig);
+    rig.store.enqueueCommand("stop", "bee-1", { cause: "stopped_by_system", reason: "degraded_runtime" });
+    rig.core.step();
+    rig.core.step();
+    assert.equal(rig.store.currentRuntime("bee-1")?.exitCause, "stopped_by_system");
+    assert.equal(stoppedAudit(rig, "bee-1", 1)?.exitDetail, "degraded_runtime");
+    rig.store.send("bee-1", "wake up");
+    rig.core.step();
+    rig.core.step();
+    rig.core.step();
+    assert.equal(rig.store.currentRuntime("bee-1")?.generation, 2);
+    rig.store.enqueueCommand("stop", "bee-1", { cause: "stopped_by_user" });
+    rig.core.step();
+    rig.core.step();
+    assert.equal(rig.store.currentRuntime("bee-1")?.exitCause, "stopped_by_user");
+    assert.equal(Object.hasOwn(stoppedAudit(rig, "bee-1", 2) ?? {}, "exitDetail"), false);
   } finally {
     rig.cleanup();
   }

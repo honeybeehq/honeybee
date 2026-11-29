@@ -34,6 +34,7 @@ test("reconfigure records args at admission, waits for idle, and replaces a queu
     if (low.outcome !== "queued") throw new Error("expected queued change");
     assert.deepEqual(store.getBee(bee.id)?.args, ["--effort", "low"], "args are recorded at admission");
     assert.deepEqual(store.getCommand(low.commandId)?.args.previousArgs, null, "the args the runtime started with");
+    assert.equal(store.getCommand(low.commandId)?.args.reason, "args_change", "the restart names why the system stops the runtime");
     store.updateRuntimeState(bee.id, 1, "running");
     const deferredSeq = store.lastAuditSeq();
     assert.equal(store.claimNextCommand(), null, "the restart waits for idle");

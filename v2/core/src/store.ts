@@ -3757,7 +3757,10 @@ export class CoreStore {
         ? this.applyTurnStartTrigger(beeId, current, opts.turnOpener, at)
         : current.state === "running" && state === "idle" ? this.applyTurnEndTrigger(beeId, generation, at, opts.endedQuiet, opts.stop) : null;
       const runtime = this.currentRuntime(beeId);
-      this.audit("runtime.updated", beeId, { runtime, ...(turnTrigger ? { turnTrigger } : {}) });
+      const exitDetail = state === "stopped" && opts.exitCause === "stopped_by_system"
+        ? this.systemStopReason(beeId, generation) ?? opts.exitDetail
+        : undefined;
+      this.audit("runtime.updated", beeId, { runtime, ...(turnTrigger ? { turnTrigger } : {}), ...(exitDetail ? { exitDetail } : {}) });
       if (opts.recordOutput === true) this.applyRecordOutput(beeId, at, generation, opts.lastMessage);
       // Spawn-failure budget (contract §4.2 spawn_failed, B5 bounded): an
       // unproven runtime either died on its own or exhausted the daemon's boot
@@ -4277,6 +4280,7 @@ export class CoreStore {
       if (pending) this.mootModelChange(pending, "superseded_by_model_change");
       const command = this.enqueueCommand("stop", beeId, {
         cause: "stopped_by_system",
+        reason: envChanged && sameArgs(runningArgs, next) ? "env_change" : "args_change",
         replacementArgs: next,
         previousArgs: runningArgs,
         argsApplied: true,
@@ -6234,6 +6238,18 @@ export class CoreStore {
     ).get(beeId, generation) !== undefined;
   }
 
+  /** Why the system stopped this generation: the reason on its executed stop command, if one exists. */
+  private systemStopReason(beeId: string, generation: number): string | undefined {
+    const row = this.stmt(
+      `SELECT json_extract(args, '$.reason') AS reason FROM commands
+       WHERE bee_id = ? AND status IN ('running','done')
+         AND verb = 'stop' AND target_generation = ?
+         AND json_extract(args, '$.cause') = 'stopped_by_system'
+       ORDER BY id DESC LIMIT 1`,
+    ).get(beeId, generation) as Row | undefined;
+    return typeof row?.reason === "string" ? row.reason : undefined;
+  }
+
   /** Running covers the synchronous hadProcess=false transition; done covers asynchronous exit evidence. */
   private hasExecutedBootHangStopCommand(beeId: string, generation: number): boolean {
     return this.stmt(
@@ -6773,7 +6789,7 @@ export class CoreStore {
           this.db.prepare("UPDATE runtimes SET state = 'stopped', exit_cause = 'stopped_by_system', updated_at = ? WHERE bee_id = ? AND generation = ?").run(this.now(), row.id, rt.generation);
           this.pauseMultilineDeliveryBee(row.id);
           const updated = this.db.prepare("SELECT * FROM runtimes WHERE bee_id = ? AND generation = ?").get(row.id, rt.generation) as Row;
-          this.audit("runtime.updated", row.id, { runtime: mapRuntime(updated) });
+          this.audit("runtime.updated", row.id, { runtime: mapRuntime(updated), exitDetail: "tmux_retired" });
         }
         const before = this.mustGetBee(row.id);
         this.db.prepare("UPDATE bees SET substrate = 'hsr' WHERE id = ?").run(row.id);
@@ -10291,7 +10307,7 @@ export class CoreStore {
       this.mustGetBee(input.sourceBeeId);
       if (successor.id !== input.successorBeeId) throw new CoreError("successor identity mismatch");
       const created = this.createBee(successor);
-      this.updateRuntimeState(input.successorBeeId, created.runtime.generation, "stopped", { exitCause: "stopped_by_system" });
+      this.updateRuntimeState(input.successorBeeId, created.runtime.generation, "stopped", { exitCause: "stopped_by_system", exitDetail: "handoff_successor" });
       this.recordFork(input.successorBeeId, input.sourceBeeId, null);
       this.recordProviderSessionId(input.successorBeeId, input.successorProviderSessionId);
       const command = this.enqueueCommand("spawn", input.successorBeeId, { threadOperationId: input.id });
