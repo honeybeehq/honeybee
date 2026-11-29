@@ -30,7 +30,7 @@ function turnStopOf(bee: Partial<Pick<BeeRow, "account" | "lastTurnTrigger">>, h
 
 export function deriveBeeView(
   beeId: string,
-  bee: (Pick<BeeRow, "lifecycle" | "lastOutputAt" | "humanOutputMode" | "humanAcknowledgementTrackingSince" | "lastHumanAcknowledgementAt" | "unansweredHumanMessage"> & Partial<Pick<BeeRow, "account" | "lastTurnTrigger">>) | null,
+  bee: (Pick<BeeRow, "lifecycle" | "lastOutputAt" | "humanOutputMode" | "humanAcknowledgementTrackingSince" | "lastHumanAcknowledgementAt" | "unansweredHumanMessage"> & Partial<Pick<BeeRow, "account" | "lastTurnTrigger" | "agent" | "name">>) | null,
   runtime: RuntimeRow | null,
   flags: Flag[],
   opts: { readCursor?: number; automaticQuotaRecovery?: boolean; deliveryConfirmations?: DeliveryConfirmation[]; runtimeStartHeld?: boolean; threadWriterLock?: ThreadWriterLockState | null; heldTurn?: QuotaRecoveryRow | null; accountPin?: AccountPin | null } = {},
@@ -58,12 +58,16 @@ export function deriveBeeView(
     bee.lastOutputAt != null && (opts.readCursor == null || opts.readCursor < bee.lastOutputAt);
   const stalledQuotaRecovery = opts.automaticQuotaRecovery === true && state === "stopped" && flags.includes("spawn_failed");
   const turnStop = turnStopOf(bee, opts.heldTurn);
-  const waitingForYou = !working && (flags.includes("auth_needed") || opts.runtimeStartHeld === true || opts.threadWriterLock === "retries_stopped") || opts.deliveryConfirmations?.some(row => row.state === "held") === true || stalledQuotaRecovery || !opts.automaticQuotaRecovery && (state === "idle" || (state === "stopped" && unreadOutput));
+  const accountRequired = bee.agent === "agy" && !bee.account
+    ? { code: "agy_account_required" as const, message: `this agy session has no agy account; bind one with hive bee swap-account ${bee.name ?? beeId} <agy account>` }
+    : undefined;
+  const waitingForYou = accountRequired !== undefined && !working || !working && (flags.includes("auth_needed") || opts.runtimeStartHeld === true || opts.threadWriterLock === "retries_stopped") || opts.deliveryConfirmations?.some(row => row.state === "held") === true || stalledQuotaRecovery || !opts.automaticQuotaRecovery && (state === "idle" || (state === "stopped" && unreadOutput));
   return {
     beeId,
     ...(opts.deliveryConfirmations?.length ? { deliveryConfirmations: opts.deliveryConfirmations } : {}),
     ...(opts.threadWriterLock ? { threadWriterLock: opts.threadWriterLock } : {}),
     ...(turnStop ? { turnStop } : {}),
+    ...(accountRequired ? { accountRequired } : {}),
     ...(opts.accountPin ? { accountPin: { scope: opts.accountPin.scope, id: opts.accountPin.id, account: opts.accountPin.account } } : {}),
     humanOutputMode: bee.humanOutputMode ?? "legacy",
     humanAcknowledgementTrackingSince: bee.humanAcknowledgementTrackingSince ?? null,

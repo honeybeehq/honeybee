@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_AGENTS } from "../src/config.ts";
@@ -423,17 +424,18 @@ test("an agy bee stored without an account is held at start, typed agy_account_r
       beeId = store.createBee({ id: "old-unbound-agy", name: "old-unbound", agent: "agy", substrate: "hsr", cwd: dir, args: ["acp"] }).bee.id;
       store.enqueueCommand("spawn", beeId);
       store.send(beeId, "written before agy needed an account");
+      store.setFlag(beeId, "resource_blocked", "an unrelated resource block already open");
     } finally {
       store.close();
     }
   });
   try {
     const view = async () => client.request<ViewResult & { flagDetails?: Array<{ flag: string; detail: string; code?: string }> }>("view", { beeId });
-    const held = await waitFor(async () => (await view()).flagDetails?.find((row) => row.code === "agy_account_required") ? await view() : null, "the unbound agy bee is held with a typed reason", 30_000);
+    const held = await waitFor(async () => (await view()).view.accountRequired ? await view() : null, "the unbound agy bee is held with a typed reason", 30_000);
     assert.equal(held.bee?.account ?? null, null);
+    assert.deepEqual(held.view.accountRequired, { code: "agy_account_required", message: "this agy session has no agy account; bind one with hive bee swap-account old-unbound <agy account>" }, "the view names the reason even while another resource_blocked flag is open");
     assert.ok(held.view.flags.includes("resource_blocked"));
     assert.equal(held.view.waitingForYou, true, "the hold asks a person to act");
-    assert.match(held.flagDetails!.find((row) => row.code === "agy_account_required")!.detail, /bind one with hive bee swap-account old-unbound <agy account>/);
     await client.request("send", { beeId, body: "sent while held" });
     await new Promise((resolve) => setTimeout(resolve, 1500));
     assert.equal(stubLog(log).some((m) => Array.isArray(m.argv)), false, "no agy process starts while the session has no account");
@@ -444,14 +446,14 @@ test("an agy bee stored without an account is held at start, typed agy_account_r
     assert.equal(bound.to, a.id);
     await waitFor(async () => promptTexts(log).some((text) => text.includes("sent while held")) ? true : null, "once bound, the session starts and delivers its mail in order", 60_000);
     assert.ok(promptTexts(log).findIndex((text) => text.includes("written before")) < promptTexts(log).findIndex((text) => text.includes("sent while held")));
-    await waitFor(async () => (await view()).flagDetails?.some((row) => row.code === "agy_account_required") ? null : true, "binding clears the hold", 30_000);
+    await waitFor(async () => (await view()).view.accountRequired ? null : true, "binding clears the reason", 30_000);
   } finally {
     await daemon.stop();
     cleanup();
   }
 });
 
-test("a native agy account is opt-in only: never adopted or imported, never picked automatically, but named or pinned like any account", { timeout: 180_000 }, async () => {
+test("this computer's own agy sign-in is never used: native add, import and importExisting are refused with the sign-in fix", { timeout: 180_000 }, async () => {
   const { client, daemon, dir, cleanup } = await rig();
   try {
     const home = readdirSync(dir).find((name) => name.startsWith("test-home-"));
@@ -460,20 +462,49 @@ test("a native agy account is opt-in only: never adopted or imported, never pick
     mkdirSync(vendor, { recursive: true });
     writeFileSync(join(vendor, "honeybee-auth.json"), JSON.stringify({ method: "oauth-personal" }));
     writeFileSync(join(vendor, "antigravity-oauth-token"), JSON.stringify({ access_token: "fake-access", refresh_token: "fake-refresh", expiry: new Date(Date.now() + 3_600_000).toISOString() }));
-    await rejects(() => client.request("account.import", { harness: "agy" }), "agy_native_import_refused", /hive account add agy --native/);
-    await rejects(() => client.request("account.add", { harness: "agy", label: "copy-mine", importExisting: true }), "agy_native_import_refused", /hive account add agy --native/);
-    assert.deepEqual((await client.request<AccountListResult>("account.list", { harness: "agy" })).accounts, [], "neither refusal created an account");
-    await rejects(() => client.request("spawn", { name: "agy-before-native", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
+    const SIGNIN = /hive account login <account>, or use Add account in Apiary/;
+    await rejects(() => client.request("account.add", { harness: "agy", native: true }), "agy_native_unsupported", /not supported yet \(HON-54\)/);
+    await rejects(() => client.request("account.add", { harness: "agy", native: true }), "agy_native_unsupported", SIGNIN);
+    await rejects(() => client.request("account.import", { harness: "agy" }), "agy_native_import_refused", SIGNIN);
+    await rejects(() => client.request("account.add", { harness: "agy", label: "copy-mine", importExisting: true }), "agy_native_import_refused", SIGNIN);
+    assert.deepEqual((await client.request<AccountListResult>("account.list", { harness: "agy" })).accounts, [], "no refusal created an account");
+    await rejects(() => client.request("spawn", { name: "agy-own-signin", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
+    await rejects(() => client.request("spawn", { name: "agy-own-auto", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "agy_account_required", AGY_FIX);
+    await rejects(() => client.request("account.admission.acquire", { harness: "agy", operation: "spawn", idempotencyKey: "acq-own", target: { node: "test-node", workId: "w-own", expectedGeneration: 0 }, allocationContext: { source: "test" } }), "agy_account_required");
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
 
-    const native = (await client.request<AccountAddResult>("account.add", { harness: "agy", native: true })).account;
-    assert.ok((native as { nativeLogin?: unknown }).nativeLogin ?? true, "a native account row");
-    await rejects(() => client.request("spawn", { name: "agy-auto-native", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "agy_account_required", AGY_FIX);
-    await rejects(() => client.request("spawn", { name: "agy-rr-native", agent: "agy", cwd: dir, args: ["acp"], account: "rr" }), "invalid_request");
-    await rejects(() => client.request("account.admission.acquire", { harness: "agy", operation: "spawn", idempotencyKey: "acq-native", target: { node: "test-node", workId: "w-native", expectedGeneration: 0 }, allocationContext: { source: "test" } }), "agy_account_required");
-    await rejects(() => client.request("spawn", { name: "agy-named-native", agent: "agy", cwd: dir, args: ["acp"], account: native.id }), "account_auth_needed", new RegExp(native.id));
-    await client.request("account.pin.set", { scope: "project", id: "p-native", account: native.id });
-    await rejects(() => client.request("spawn", { name: "agy-pinned-native", agent: "agy", cwd: dir, args: ["acp"], tags: ["apiary:project=p-native"] }), "account_auth_needed", new RegExp(native.id));
-    assert.deepEqual((await client.request<AccountPinListResult>("account.pin.list", { scope: "project", id: "p-native" })).pins.map((pin) => pin.account), [native.id], "the native account pins like any account");
+test("a live agy runtime whose bee lost its account across a daemon restart gets no turns and is stopped", { timeout: 240_000 }, async () => {
+  const first = await rig();
+  let daemon: DaemonHandle = first.daemon;
+  const { dir, log, cleanup, account } = first;
+  try {
+    const a = await account("a");
+    const { beeId } = await first.client.request<SpawnResult>("spawn", { name: "agy-adopted", agent: "agy", cwd: dir, args: ["acp"], account: a.id });
+    const ready = await waitFor(async () => { const v = await first.client.request<ViewResult>("view", { beeId }); return v.view.runtimeState === "idle" ? v : null; }, "agy booted on its account", 60_000);
+    const generation = ready.view.generation;
+    first.client.close();
+    await daemon.kill();
+    const db = new DatabaseSync(join(dir, "core.sqlite3"));
+    db.prepare("UPDATE bees SET account = NULL WHERE id = ?").run(beeId);
+    db.close();
+    daemon = await startDaemon(dir, { env: { HIVE_GATEWAYS_DISABLE: "1" } });
+    const client = await daemon.client();
+    const adopted = await waitFor(async () => { const v = await client.request<ViewResult>("view", { beeId }); return v.view.runtimeState === "idle" && v.view.generation === generation ? v : null; }, "the new daemon adopts the live runtime", 60_000);
+    assert.equal(adopted.bee?.account ?? null, null);
+    assert.deepEqual(adopted.view.accountRequired?.code, "agy_account_required", "the view names the reason");
+    await client.request("send", { beeId, body: "must not reach an unbound agy" });
+    const stopped = await waitFor(async () => { const v = await client.request<ViewResult>("view", { beeId }); return v.view.runtimeState === "stopped" ? v : null; }, "the unbound live runtime is stopped instead of given a turn", 60_000);
+    assert.equal(stopped.view.exitCause, "stopped_by_system");
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(promptTexts(log).some((text) => text.includes("must not reach an unbound agy")), false, "no prompt reached agy");
+    const mailbox = await client.request<{ messages: Array<{ body: string; deliveredAt: number | null }> }>("mailbox", { beeId });
+    assert.deepEqual(mailbox.messages.filter((m) => m.body === "must not reach an unbound agy").map((m) => m.deliveredAt), [null], "the message stays queued");
+    assert.equal((await client.request<ViewResult>("view", { beeId })).view.runtimeState, "stopped", "and the restart is held");
+    client.close();
   } finally {
     await daemon.stop();
     cleanup();

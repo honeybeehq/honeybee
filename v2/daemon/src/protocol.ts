@@ -486,6 +486,7 @@ export const RPC_ERROR_CODES = [
   "account_unavailable",
   "agy_account_required",
   "agy_native_import_refused",
+  "agy_native_unsupported",
   /** New automatic work is queued until fresh quota/activity facts expose safe capacity. */
   "account_wait",
   /** A portable allocator-owner claim is absent or unknown. */

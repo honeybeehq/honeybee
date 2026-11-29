@@ -4041,21 +4041,28 @@ export class HiveDaemon {
       const bee = store.getBee(command.beeId);
       if (!bee || bee.account || !this.isAgyAgent(bee.agent)) continue;
       held.add(bee.id);
-      if (!this.unboundAgyFlagged.has(bee.id)) {
-        this.unboundAgyFlagged.add(bee.id);
-        this.log(`runtime.start.held bee=${bee.id} command=${command.id} code=agy_account_required — the agy session has no agy account`);
-      }
-      const open = store.activeFlags(bee.id).find((row) => row.flag === "resource_blocked");
-      if (!open) store.setFlag(bee.id, "resource_blocked", `${AGY_UNBOUND_HOLD_PREFIX} this agy session has no agy account; bind one with hive bee swap-account ${bee.name} <agy account>`);
+      this.flagUnboundAgy(bee, `command=${command.id}`);
     }
     for (const beeId of [...this.unboundAgyFlagged]) {
       if (held.has(beeId)) continue;
+      const current = store.getBee(beeId);
+      if (current && !current.account) continue;
       this.unboundAgyFlagged.delete(beeId);
       const open = store.getBee(beeId) ? store.activeFlags(beeId).find((row) => row.flag === "resource_blocked") : undefined;
       if (open?.detail.startsWith(AGY_UNBOUND_HOLD_PREFIX)) store.clearFlag(beeId, "resource_blocked", "agy account bound");
       this.log(`runtime.start.released bee=${beeId} code=agy_account_required`);
     }
     return held;
+  }
+
+  private flagUnboundAgy(bee: BeeRow, where: string): void {
+    const store = this.mustStore();
+    if (!this.unboundAgyFlagged.has(bee.id)) {
+      this.unboundAgyFlagged.add(bee.id);
+      this.log(`runtime.start.held bee=${bee.id} ${where} code=agy_account_required — the agy session has no agy account`);
+    }
+    const open = store.activeFlags(bee.id).find((row) => row.flag === "resource_blocked");
+    if (!open) store.setFlag(bee.id, "resource_blocked", `${AGY_UNBOUND_HOLD_PREFIX} this agy session has no agy account; bind one with hive bee swap-account ${bee.name} <agy account>`);
   }
 
   private isAgyAgent(agent: string): boolean {
@@ -8030,6 +8037,7 @@ export class HiveDaemon {
     const accounts = this.mustAccounts();
     const harness = this.param(params, "harness");
     if (params.native !== undefined && typeof params.native !== "boolean") throw new RpcError("invalid_request", "account.add: native must be a boolean");
+    if (params.native === true && this.isAgyAgent(harness)) throw new RpcError("agy_native_unsupported", "account.add: running agy on this computer's own agy sign-in is not supported yet (HON-54); sign an agy account in with hive account login <account>, or use Add account in Apiary", { harness });
     if (params.native === true) return this.withAsyncIdempotency("account.add", params, async () => this.addNativeAccount(harness, params));
     const label = this.param(params, "label");
     const id = typeof params.id === "string" && params.id.length > 0 ? params.id : accountIdFor(harness, label);
@@ -8140,7 +8148,7 @@ export class HiveDaemon {
     const harness = this.param(params, "harness");
     for (const key of ["label", "id"]) if (params[key] !== undefined && params[key] !== null && (typeof params[key] !== "string" || (params[key] as string).length === 0)) throw new RpcError("invalid_request", `account.import: ${key} must be a non-empty string`);
     if (params.penalty !== undefined && params.penalty !== null && typeof params.penalty !== "number") throw new RpcError("invalid_request", "account.import: penalty must be a number");
-    if (this.isAgyAgent(harness)) throw new RpcError("agy_native_import_refused", "account.import does not adopt this computer's own agy sign-in; a person adds it as a named account with: hive account add agy --native", { harness });
+    if (this.isAgyAgent(harness)) throw new RpcError("agy_native_import_refused", "account.import does not adopt this computer's own agy sign-in; sign an agy account in with hive account login <account>, or use Add account in Apiary", { harness });
     const recipe = recipeFor(harness);
     const native = accounts.nativeRecipe(harness);
     const home = accounts.nativeHomeOf(harness);
@@ -9229,6 +9237,14 @@ export class HiveDaemon {
   private admitProviderTurn(beeId: string, generation: number): boolean {
     const store = this.mustStore();
     const bee = store.getBee(beeId);
+    if (bee && this.isAgyAgent(bee.agent) && !bee.account) {
+      this.flagUnboundAgy(bee, `delivery gen=${generation}`);
+      if (!store.hasPendingStopCommand(beeId, generation)) {
+        store.enqueueCommand("stop", beeId, { cause: "stopped_by_system", reason: "agy_account_required" });
+        this.log(`runtime.stop bee=${beeId} gen=${generation} reason=agy_account_required — a live agy runtime with no agy account gets no turns`);
+      }
+      return false;
+    }
     if (bee && this.isAgyAgent(bee.agent)) {
       const held = store.heldRateLimitedTurn(beeId);
       if (held) {

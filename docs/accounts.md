@@ -212,19 +212,23 @@ agy returns the same error unless `onlyAccountIds` holds exactly one agy
 account. There is no unbound agy and no daemon setting that allows one.
 
 An agy session stored without an account, such as one created by an older
-runtime, is held at start: revive, a wake or a send. The hold sets
-`resource_blocked` with a `flagDetails` row carrying `code:
-"agy_account_required"`, and the bee shows as waiting for you. Its mail stays
-queued, and nothing is dropped. `hive bee swap-account <bee> <agy account>`
-binds it, and the held start and mail then run in order. agy does not support
-`bee.fork`.
+runtime, is held. It cannot start (revive, a wake or a send). If its runtime is
+already alive, for example one adopted by a new daemon, it gets no turns. At
+the next delivery it is stopped (`stopped_by_system`, reason
+`agy_account_required`), and its restart is then held. The bee view
+carries `accountRequired: {code: "agy_account_required", message}` whenever an
+agy bee has no account. While no other `resource_blocked` flag is open, the hold
+also sets one whose `flagDetails` row carries `code: "agy_account_required"`.
+The bee shows as waiting for you. Its mail stays queued, and nothing is
+dropped. `hive bee swap-account <bee> <agy account>` binds it, and the held
+start and mail then run in order. agy does not support `bee.fork`.
 
-The only way to run agy on this computer's own agy sign-in is to add it as a
-named native account: `hive account add agy --native`. It is never created
-implicitly. `account.import` for agy and `account.add --import-existing`
-reading the computer's own agy home are refused with
-`agy_native_import_refused`. A native agy account is then named or pinned like
-any other, and is never picked by auto, rr or admission.
+Running agy on this computer's own agy sign-in is not supported yet (HON-54).
+`account.add --native` for agy is refused with `agy_native_unsupported`.
+`account.import` for agy, and `account.add --import-existing` reading the
+computer's own agy home, are refused with `agy_native_import_refused`. To use
+agy, sign an agy account in with `hive account login <account>`, or use Add
+account in Apiary.
 
 ```sh
 hive account pin <project|champion> <id> <agy account>
@@ -340,7 +344,9 @@ Errors: `agy_account_required` (spawn, `champion.start`, `bee.handoff`,
 held start of an agy bee stored without an account; the message names the
 fix); `agy_native_import_refused` (`account.import` for agy, and
 `account.add --import-existing` that would copy the computer's own agy
-sign-in); `invalid_request` for `rr` or `auto` on an agy spawn or move.
+sign-in); `agy_native_unsupported` (`account.add --native` for agy, until
+HON-54); `invalid_request` for `rr` or `auto` on an agy spawn or move. The bee
+view adds `accountRequired` for an agy bee with no account.
 
 Capabilities: `agy.acp.v1`, `agy.turn_stop.v1`, `agy.account_pin.v1`.
 

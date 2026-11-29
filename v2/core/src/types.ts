@@ -1091,6 +1091,7 @@ export interface BeeView extends Partial<HumanOutputFacts> {
   threadWriterLock?: ThreadWriterLockState;
   turnStop?: BeeTurnStop;
   accountPin?: BeeAccountPin;
+  accountRequired?: { code: "agy_account_required"; message: string };
   beeId: string;
   exists: boolean;
   lifecycle: Lifecycle | null;
