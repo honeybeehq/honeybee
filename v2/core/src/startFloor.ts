@@ -32,7 +32,10 @@ export function renderFlagDetail(detail: string): string {
   return startFloor ? `start_floor: ${describeStartFloor(startFloor)}` : detail;
 }
 
+export const AGY_UNBOUND_HOLD_PREFIX = "runtime_start_held:agy_account_required:";
+
 export function beeFlagDetail(row: FlagRow): BeeFlagDetail {
   const startFloor = startFloorOfFlagDetail(row.detail);
-  return { flag: row.flag, detail: row.detail, setAt: row.setAt, resetsAt: row.resetsAt, ...(startFloor ? { startFloor } : {}) };
+  const agyUnbound = row.flag === "resource_blocked" && row.detail.startsWith(AGY_UNBOUND_HOLD_PREFIX);
+  return { flag: row.flag, detail: row.detail, setAt: row.setAt, resetsAt: row.resetsAt, ...(startFloor ? { startFloor } : {}), ...(agyUnbound ? { code: "agy_account_required" as const } : {}) };
 }

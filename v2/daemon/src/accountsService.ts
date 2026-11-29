@@ -4823,6 +4823,7 @@ export class AccountsService {
       return { ok: true, source: "vault", from: vaultDir, files, checked };
     }
     // 3. The machine's vendor home.
+    if (account.harness === "agy") throw new RpcError("agy_native_import_refused", "account.add importExisting does not copy this computer's own agy sign-in; sign this account in with hive account login, or add the computer's own sign-in as a named account with: hive account add agy --native", { harness: "agy" });
     const vendor = resolveVendorHome(account.harness, opts.env ?? process.env, opts.home ?? homedir());
     if (!vendor) return { ok: false, checked };
     const contents = new Map<string, string>();

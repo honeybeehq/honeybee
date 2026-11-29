@@ -199,17 +199,32 @@ still refreshes a Google sign-in that is near expiry (see
 Honeybee never picks an agy account by itself. `--account auto`, `--account
 rr`, `agy-auto`, `agy-rr`, automatic admission (`account.admission.acquire`
 without exactly one account in `onlyAccountIds`), rotation after a rate limit
-and weekly-ceiling moves all leave agy out. An agy spawn without an explicit
-account uses the account pinned to its Project or Champion. When there is no
-pin and the node has agy accounts, it is refused with the typed error
-`agy_account_required`: "pin an agy account to the Project or Champion, or pass
---account". `account.admission.acquire` for agy returns the same error unless
-`onlyAccountIds` holds exactly one agy account.
+and weekly-ceiling moves all leave agy out.
 
-"Never chosen automatically" does not mean an agy bee always needs a named
-account. With `account: null`, or with no account given when the node has no
-agy accounts at all, the bee runs unbound: agy starts on the daemon user's own
-agy sign-in, as before.
+agy runs only on a named agy account. An agy spawn, `champion.start`,
+`bee.handoff` or `bee.import` without an explicit account uses the account
+pinned to its Project or Champion. Without a pin it is refused with the typed
+error `agy_account_required`: "pin an agy account to the Project or Champion,
+or pass --account <agy account>". This holds on every node, however many agy
+accounts it has. `account: null` (`--account none`) is refused for agy even
+under a pin, because it asks for no account. `account.admission.acquire` for
+agy returns the same error unless `onlyAccountIds` holds exactly one agy
+account. There is no unbound agy and no daemon setting that allows one.
+
+An agy session stored without an account, such as one created by an older
+runtime, is held at start: revive, a wake or a send. The hold sets
+`resource_blocked` with a `flagDetails` row carrying `code:
+"agy_account_required"`, and the bee shows as waiting for you. Its mail stays
+queued, and nothing is dropped. `hive bee swap-account <bee> <agy account>`
+binds it, and the held start and mail then run in order. agy does not support
+`bee.fork`.
+
+The only way to run agy on this computer's own agy sign-in is to add it as a
+named native account: `hive account add agy --native`. It is never created
+implicitly. `account.import` for agy and `account.add --import-existing`
+reading the computer's own agy home are refused with
+`agy_native_import_refused`. A native agy account is then named or pinned like
+any other, and is never picked by auto, rr or admission.
 
 ```sh
 hive account pin <project|champion> <id> <agy account>
@@ -320,9 +335,12 @@ Pins: `account.pin.set {scope, id, account, idempotencyKey?}` returns `{pin}`;
 harness: "agy", account, setAt}`. A non-agy account is refused with
 `harness_mismatch`.
 
-Errors: `agy_account_required` (spawn, `champion.start`, `bee.import` and
-`account.admission.acquire` with no account to use; the message names the
-fix); `invalid_request` for `rr` or `auto` on an agy spawn or move.
+Errors: `agy_account_required` (spawn, `champion.start`, `bee.handoff`,
+`bee.import` and `account.admission.acquire` with no account to use, and a
+held start of an agy bee stored without an account; the message names the
+fix); `agy_native_import_refused` (`account.import` for agy, and
+`account.add --import-existing` that would copy the computer's own agy
+sign-in); `invalid_request` for `rr` or `auto` on an agy spawn or move.
 
 Capabilities: `agy.acp.v1`, `agy.turn_stop.v1`, `agy.account_pin.v1`.
 

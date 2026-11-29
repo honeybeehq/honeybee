@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,8 @@ import { BUILTIN_AGENTS } from "../src/config.ts";
 import { RpcError, type WatchFrame, type SendRpcResult, type SpawnResult, type SwapAccountResult, type ViewResult } from "../src/protocol.ts";
 import type { AccountAddResult, AccountGetResult, AccountListResult, AccountPinClearResult, AccountPinListResult, AccountPinSetResult } from "../src/protocol.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
+import { openCoreStore } from "../../core/src/index.ts";
+import { versionProbeEnv } from "../src/versionProbe.ts";
 
 const STUB = fileURLToPath(new URL("./fixtures/agy-acp-stub.mjs", import.meta.url));
 type Client = Awaited<ReturnType<DaemonHandle["client"]>>;
@@ -46,7 +48,7 @@ function setStop(home: string, shape: Record<string, unknown> | null): void {
   else writeFileSync(path, JSON.stringify(shape));
 }
 
-async function rig(): Promise<{ client: Client; daemon: DaemonHandle; dir: string; log: string; cleanup: () => void; account: (name: string) => Promise<{ id: string; home: string }> }> {
+async function rig(beforeStart?: (dir: string) => void): Promise<{ client: Client; daemon: DaemonHandle; dir: string; log: string; cleanup: () => void; account: (name: string) => Promise<{ id: string; home: string }> }> {
   const extra = mkdtempSync(join(tmpdir(), "hb-agy-champ-"));
   const made = makeDaemonDir({ champions: { homesDir: join(extra, "champion-homes") }, transcripts: { segments: { storeDir: join(extra, "objects") } } });
   const dir = made.dir;
@@ -57,6 +59,7 @@ async function rig(): Promise<{ client: Client; daemon: DaemonHandle; dir: strin
   chmodSync(command, 0o755);
   const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as { agents?: Record<string, unknown> };
   writeFileSync(join(dir, "config.json"), JSON.stringify({ ...config, agents: { ...config.agents, agy: { ...BUILTIN_AGENTS.agy!, command, env: { ...BUILTIN_AGENTS.agy!.env, AGY_STUB_LOG: log } } } }));
+  beforeStart?.(dir);
   const daemon = await startDaemon(dir, { env: { HIVE_GATEWAYS_DISABLE: "1" } });
   const client = await daemon.client();
   const account = async (name: string) => {
@@ -71,10 +74,11 @@ async function rig(): Promise<{ client: Client; daemon: DaemonHandle; dir: strin
 test("agy accounts are never chosen automatically: no auto, no rr, no automatic admission", { timeout: 120_000 }, async () => {
   const { client, daemon, dir, cleanup, account } = await rig();
   try {
-    const unbound = await client.request<SpawnResult>("spawn", { name: "agy-unbound", agent: "agy", cwd: dir, args: ["acp"] });
-    assert.equal(unbound.account ?? null, null, "with no agy account the bee runs unbound, as before");
+    await rejects(() => client.request("spawn", { name: "agy-none-anywhere", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
+    await rejects(() => client.request("spawn", { name: "agy-null-anywhere", agent: "agy", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_FIX);
     await account("a");
     await account("b");
+    await rejects(() => client.request("spawn", { name: "agy-null", agent: "agy", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_FIX);
     await rejects(() => client.request("spawn", { name: "agy-auto", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
     await rejects(() => client.request("spawn", { name: "agy-auto2", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "agy_account_required", AGY_FIX);
     await rejects(() => client.request("spawn", { name: "agy-rr", agent: "agy", cwd: dir, args: ["acp"], account: "rr" }), "invalid_request");
@@ -409,4 +413,76 @@ test("an agy account pinned to a Project or Champion is inherited by its workers
     await daemon.stop();
     cleanup();
   }
+});
+
+test("an agy bee stored without an account is held at start, typed agy_account_required, keeps its mail, and starts once bound", { timeout: 180_000 }, async () => {
+  let beeId = "";
+  const { client, daemon, log, cleanup, account } = await rig((dir) => {
+    const store = openCoreStore(join(dir, "core.sqlite3"));
+    try {
+      beeId = store.createBee({ id: "old-unbound-agy", name: "old-unbound", agent: "agy", substrate: "hsr", cwd: dir, args: ["acp"] }).bee.id;
+      store.enqueueCommand("spawn", beeId);
+      store.send(beeId, "written before agy needed an account");
+    } finally {
+      store.close();
+    }
+  });
+  try {
+    const view = async () => client.request<ViewResult & { flagDetails?: Array<{ flag: string; detail: string; code?: string }> }>("view", { beeId });
+    const held = await waitFor(async () => (await view()).flagDetails?.find((row) => row.code === "agy_account_required") ? await view() : null, "the unbound agy bee is held with a typed reason", 30_000);
+    assert.equal(held.bee?.account ?? null, null);
+    assert.ok(held.view.flags.includes("resource_blocked"));
+    assert.equal(held.view.waitingForYou, true, "the hold asks a person to act");
+    assert.match(held.flagDetails!.find((row) => row.code === "agy_account_required")!.detail, /bind one with hive bee swap-account old-unbound <agy account>/);
+    await client.request("send", { beeId, body: "sent while held" });
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(stubLog(log).some((m) => Array.isArray(m.argv)), false, "no agy process starts while the session has no account");
+    const mailbox = await client.request<{ messages: Array<{ body: string; deliveredAt: number | null }> }>("mailbox", { beeId });
+    assert.deepEqual(mailbox.messages.map((m) => [m.body, m.deliveredAt]), [["written before agy needed an account", null], ["sent while held", null]], "held mail stays queued and visible");
+    const a = await account("a");
+    const bound = await client.request<SwapAccountResult>("bee.swapAccount", { beeId, account: a.id });
+    assert.equal(bound.to, a.id);
+    await waitFor(async () => promptTexts(log).some((text) => text.includes("sent while held")) ? true : null, "once bound, the session starts and delivers its mail in order", 60_000);
+    assert.ok(promptTexts(log).findIndex((text) => text.includes("written before")) < promptTexts(log).findIndex((text) => text.includes("sent while held")));
+    await waitFor(async () => (await view()).flagDetails?.some((row) => row.code === "agy_account_required") ? null : true, "binding clears the hold", 30_000);
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("a native agy account is opt-in only: never adopted or imported, never picked automatically, but named or pinned like any account", { timeout: 180_000 }, async () => {
+  const { client, daemon, dir, cleanup } = await rig();
+  try {
+    const home = readdirSync(dir).find((name) => name.startsWith("test-home-"));
+    assert.ok(home, "the isolated daemon HOME");
+    const vendor = join(dir, home!, ".gemini", "antigravity-cli");
+    mkdirSync(vendor, { recursive: true });
+    writeFileSync(join(vendor, "honeybee-auth.json"), JSON.stringify({ method: "oauth-personal" }));
+    writeFileSync(join(vendor, "antigravity-oauth-token"), JSON.stringify({ access_token: "fake-access", refresh_token: "fake-refresh", expiry: new Date(Date.now() + 3_600_000).toISOString() }));
+    await rejects(() => client.request("account.import", { harness: "agy" }), "agy_native_import_refused", /hive account add agy --native/);
+    await rejects(() => client.request("account.add", { harness: "agy", label: "copy-mine", importExisting: true }), "agy_native_import_refused", /hive account add agy --native/);
+    assert.deepEqual((await client.request<AccountListResult>("account.list", { harness: "agy" })).accounts, [], "neither refusal created an account");
+    await rejects(() => client.request("spawn", { name: "agy-before-native", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
+
+    const native = (await client.request<AccountAddResult>("account.add", { harness: "agy", native: true })).account;
+    assert.ok((native as { nativeLogin?: unknown }).nativeLogin ?? true, "a native account row");
+    await rejects(() => client.request("spawn", { name: "agy-auto-native", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "agy_account_required", AGY_FIX);
+    await rejects(() => client.request("spawn", { name: "agy-rr-native", agent: "agy", cwd: dir, args: ["acp"], account: "rr" }), "invalid_request");
+    await rejects(() => client.request("account.admission.acquire", { harness: "agy", operation: "spawn", idempotencyKey: "acq-native", target: { node: "test-node", workId: "w-native", expectedGeneration: 0 }, allocationContext: { source: "test" } }), "agy_account_required");
+    await rejects(() => client.request("spawn", { name: "agy-named-native", agent: "agy", cwd: dir, args: ["acp"], account: native.id }), "account_auth_needed", new RegExp(native.id));
+    await client.request("account.pin.set", { scope: "project", id: "p-native", account: native.id });
+    await rejects(() => client.request("spawn", { name: "agy-pinned-native", agent: "agy", cwd: dir, args: ["acp"], tags: ["apiary:project=p-native"] }), "account_auth_needed", new RegExp(native.id));
+    assert.deepEqual((await client.request<AccountPinListResult>("account.pin.list", { scope: "project", id: "p-native" })).pins.map((pin) => pin.account), [native.id], "the native account pins like any account");
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("the node.harnesses version probe runs agy --version with agy's auto-update disabled", () => {
+  const env = versionProbeEnv(["agy"], { PATH: "/usr/bin" }, "/scratch");
+  assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+  assert.equal(env.HOME, "/scratch/home");
+  assert.equal(versionProbeEnv(["claude"], {}, "/scratch").AGY_CLI_DISABLE_AUTO_UPDATE, undefined);
 });

@@ -7,7 +7,7 @@ import { admitSecretExecution } from "./secretExecution.ts";
 import type { BeeTellParams, BeeReactParams, HumanOutputMode, BeeTellResult, BeeReactResult, SetHumanOutputModeResult } from "../../core/src/humanOutputTypes.ts";
 import type { AutomationKind, HumanChatAdmission } from "../../core/src/types.ts";
 import { isQuotaTextFallback } from "../../adapters/src/quota.ts";
-import { ACCOUNT_PIN_SCOPES, AGY_HELD_TURN_REASON, HELD_TURN_SUPERSEDED, type AccountPinScope } from "../../core/src/index.ts";
+import { ACCOUNT_PIN_SCOPES, AGY_HELD_TURN_REASON, AGY_UNBOUND_HOLD_PREFIX, HELD_TURN_SUPERSEDED, type AccountPinScope } from "../../core/src/index.ts";
 import { isFableModel, autoswapDisabled, isThreadWriterLockedDetail, beeFlagDetail, renderFlagDetail, startFloorFlagDetail, startFloorOfFlagDetail, START_FLOOR_FLAG_PREFIX } from "../../core/src/index.ts";
 import { StartFloor, hostTmpPath, type StartSubstrate, type StartVolumeRolePath, type StartVolumeStatfs } from "./startFloor.ts";
 import { RUNNER_SOCKET_FILE_NAME, sweepRunnerSockets } from "./runnerSocketSweep.ts";
@@ -921,6 +921,7 @@ export class HiveDaemon {
   private retention: CellRetentionService | null = null;
   private startFloor: StartFloor | null = null;
   private readonly startFloorFlagged = new Set<string>();
+  private readonly unboundAgyFlagged = new Set<string>();
   private segmenter: TranscriptSegmenter | null = null;
   private transcriptObjects: TranscriptObjectStore | null = null;
   /** Tracked filesystem readiness; no lock wait runs inside the core/store writer. */
@@ -1709,7 +1710,7 @@ export class HiveDaemon {
   private prepareRuntimeStartCommands(): ReadonlySet<string> {
     this.authResume?.reconcile();
     this.refreshAccountActivations();
-    const blocked = new Set([...this.blockedRuntimeStartBeeIds(),...this.executionStartHolds,...this.startFloorHolds()]);
+    const blocked = new Set([...this.blockedRuntimeStartBeeIds(),...this.executionStartHolds,...this.startFloorHolds(),...this.unboundAgyHolds()]);
     for (const row of this.mustStore().listLiveAuthInterruptions()) if (this.authResume?.holdsStoppedRuntime(row)) {
       blocked.add(row.beeId);
       if (this.runtimeStartHolds.get(row.beeId) !== "account_auth_needed") {
@@ -4027,6 +4028,36 @@ export class HiveDaemon {
     return { real: provider(adapter) || accounts.some((account) => account !== null && provider(adapterOf(account.harness))), details: { agent: bee.agent, adapter, account: bee.account ?? null } };
   }
 
+  private agyAccountRequired(operation: string): RpcError {
+    return new RpcError("agy_account_required", `${operation}: agy runs only on a named agy account; pin an agy account to the Project or Champion, or pass --account <agy account> (hive account pin <project|champion> <id> <account>)`, { harness: "agy" });
+  }
+
+  private unboundAgyHolds(): ReadonlySet<string> {
+    const store = this.store;
+    if (!store) return new Set();
+    const held = new Set<string>();
+    for (const command of store.listDueRuntimeStartCommands()) {
+      if (held.has(command.beeId)) continue;
+      const bee = store.getBee(command.beeId);
+      if (!bee || bee.account || !this.isAgyAgent(bee.agent)) continue;
+      held.add(bee.id);
+      if (!this.unboundAgyFlagged.has(bee.id)) {
+        this.unboundAgyFlagged.add(bee.id);
+        this.log(`runtime.start.held bee=${bee.id} command=${command.id} code=agy_account_required — the agy session has no agy account`);
+      }
+      const open = store.activeFlags(bee.id).find((row) => row.flag === "resource_blocked");
+      if (!open) store.setFlag(bee.id, "resource_blocked", `${AGY_UNBOUND_HOLD_PREFIX} this agy session has no agy account; bind one with hive bee swap-account ${bee.name} <agy account>`);
+    }
+    for (const beeId of [...this.unboundAgyFlagged]) {
+      if (held.has(beeId)) continue;
+      this.unboundAgyFlagged.delete(beeId);
+      const open = store.getBee(beeId) ? store.activeFlags(beeId).find((row) => row.flag === "resource_blocked") : undefined;
+      if (open?.detail.startsWith(AGY_UNBOUND_HOLD_PREFIX)) store.clearFlag(beeId, "resource_blocked", "agy account bound");
+      this.log(`runtime.start.released bee=${beeId} code=agy_account_required`);
+    }
+    return held;
+  }
+
   private isAgyAgent(agent: string): boolean {
     return (this.cfg.agents[agent]?.adapter ?? agent) === "agy";
   }
@@ -4138,7 +4169,10 @@ export class HiveDaemon {
     targetWorkId?: string,
   ): { account: AccountRow | null; reason: string | null; allocation?: AccountAllocationReceipt; reservationId?: string; claim?: AccountAdmissionClaim } {
     const store = this.mustStore();
-    if (request === null) return { account: null, reason: null };
+    if (request === null) {
+      if (this.isAgyAgent(agent)) throw this.agyAccountRequired(operation);
+      return { account: null, reason: null };
+    }
     let pinReason: string | null = null;
     if (this.isAgyAgent(agent) && (request === "auto" || request === "rr") && !this.allocationClaimParam(params)) {
       if (request === "rr") throw new RpcError("invalid_request", `${operation}: agy accounts are chosen explicitly; 'rr' is not available for agy`);
@@ -4150,10 +4184,8 @@ export class HiveDaemon {
         }
         request = pin.account;
         pinReason = `pinned to ${pin.scope} ${pin.id}`;
-      } else if (store.listAccounts({ harness: agent }).length === 0) {
-        return { account: null, reason: null };
       } else {
-        throw new RpcError("agy_account_required", `${operation}: agy accounts are never chosen automatically; pin an agy account to the Project or Champion, or pass --account (hive account pin <project|champion> <id> <account>)`, { harness: agent });
+        throw this.agyAccountRequired(operation);
       }
     }
     const unisolated = this.accounts?.isolationRefusal(agent) ?? null;
@@ -8108,6 +8140,7 @@ export class HiveDaemon {
     const harness = this.param(params, "harness");
     for (const key of ["label", "id"]) if (params[key] !== undefined && params[key] !== null && (typeof params[key] !== "string" || (params[key] as string).length === 0)) throw new RpcError("invalid_request", `account.import: ${key} must be a non-empty string`);
     if (params.penalty !== undefined && params.penalty !== null && typeof params.penalty !== "number") throw new RpcError("invalid_request", "account.import: penalty must be a number");
+    if (this.isAgyAgent(harness)) throw new RpcError("agy_native_import_refused", "account.import does not adopt this computer's own agy sign-in; a person adds it as a named account with: hive account add agy --native", { harness });
     const recipe = recipeFor(harness);
     const native = accounts.nativeRecipe(harness);
     const home = accounts.nativeHomeOf(harness);

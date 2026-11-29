@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { composeSpawn } from "../src/daemon.ts";
@@ -92,14 +92,19 @@ test("a live agy ACP bee maps tools, permission requests and usage, interrupts, 
     assert.ok((await client.request<DeployInfoResult>("deployInfo")).capabilities.includes("agy.acp.v1"), "clients can tell this daemon runs agy over ACP");
     const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
     const row = async (beeId: string) => (await client.request<ListResult>("list", {})).views.find((entry) => entry.bee?.id === beeId)?.bee;
+    const added = await client.request<{ account: { id: string; homePath: string } }>("account.add", { harness: "agy", label: "stub-signin" });
+    mkdirSync(join(added.account.homePath, ".gemini", "antigravity-cli"), { recursive: true });
+    writeFileSync(join(added.account.homePath, ".gemini", "antigravity-cli", "honeybee-auth.json"), JSON.stringify({ method: "oauth-personal" }));
+    writeFileSync(join(added.account.homePath, ".gemini", "antigravity-cli", "antigravity-oauth-token"), JSON.stringify({ access_token: "fake-access", refresh_token: "fake-refresh", expiry: new Date(Date.now() + 3_600_000).toISOString() }));
+    await client.request("account.capture", { id: added.account.id });
     const { beeId } = await client.request<SpawnResult>("spawn", {
-      name: "agy-acp", agent: "agy", cwd: dir,
+      name: "agy-acp", agent: "agy", cwd: dir, account: added.account.id,
       args: ["--dangerously-skip-permissions", "acp", "--model", "gemini-4-argon", "--effort", "low"],
     });
     await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "agy ACP booted to idle", 60_000);
 
     const boot = stubLog(log);
-    assert.deepEqual(boot[0], { argv: ["acp"], autoUpdateDisabled: "1", authMethodEnv: null });
+    assert.deepEqual(boot[0], { argv: ["acp"], autoUpdateDisabled: "1", authMethodEnv: "" }, "an OAuth agy account names no ACP auth method; the competing env is blanked");
     assert.equal(boot.some((m) => m.method === "authenticate"), false, "stored login: no authenticate");
     assert.deepEqual(boot.filter((m) => m.method === "session/set_config_option").map((m) => [(m.params as Record<string, unknown>).configId, (m.params as Record<string, unknown>).value]), [["model", "gemini-4-argon"], ["thought_level", "low"]]);
     const sessionId = (await view(beeId)).bee?.providerSessionId;

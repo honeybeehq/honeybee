@@ -1430,6 +1430,7 @@ export interface BeeFlagDetail {
   setAt: number;
   resetsAt: number | null;
   startFloor?: StartFloorDetail;
+  code?: "agy_account_required";
 }
 
 export interface NodeCapacity {
