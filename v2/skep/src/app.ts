@@ -16,6 +16,7 @@ import { rowLines } from "./transcriptView.ts";
 import { answerFor, cancelTarget, queueStrip, questionStrip } from "./strips.ts";
 
 const VIEW_COALESCE_MS = 50;
+export const REEXEC_EXIT = 75;
 export const APIARY_DOWN = "Apiary is not running. Messages go straight to Honeybee; Inbox, proofs and landing are unavailable.";
 const RESOLVE_LIMIT = 64;
 
@@ -70,6 +71,7 @@ export interface AppDeps {
   link: (app: App) => HivedLink;
   transcriptRoot: string;
   kernel?: KernelExecution | null;
+  onMismatch?: () => boolean;
 }
 
 export class App {
@@ -91,8 +93,10 @@ export class App {
   private readonly transcriptRoot: string;
   private readonly sender: Sender;
   private readonly kernel: KernelExecution | null;
+  private readonly onMismatch: () => boolean;
 
   constructor(deps: AppDeps) {
+    this.onMismatch = deps.onMismatch ?? (() => false);
     this.screen = deps.screen;
     this.transcriptRoot = deps.transcriptRoot;
     this.link = deps.link(this);
@@ -119,6 +123,7 @@ export class App {
   }
 
   onState(state: LinkState): void {
+    if (state.kind === "mismatch" && this.onMismatch()) return this.done(REEXEC_EXIT);
     this.linkState = state;
     if (state.kind === "live") this.lastLiveAt = Date.now();
     this.draw();
