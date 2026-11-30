@@ -48,6 +48,8 @@ export function deltaVerdict(appliedSeq: number | null, frame: WatchFrame): "app
   return "resync";
 }
 
+export const MISMATCH_RETRY_MS = 5000;
+
 export function retryDelay(attempt: number): number {
   return Math.min(2000, 100 * 2 ** Math.max(0, attempt));
 }
@@ -187,8 +189,8 @@ export class HivedLink {
 
   private retry(state: LinkState): void {
     this.setState(state);
-    if (this.stopped || state.kind === "mismatch") return;
-    const delay = retryDelay(this.attempt);
+    if (this.stopped) return;
+    const delay = state.kind === "mismatch" ? MISMATCH_RETRY_MS : retryDelay(this.attempt);
     this.attempt += 1;
     this.timer = this.schedule(() => {
       this.timer = null;

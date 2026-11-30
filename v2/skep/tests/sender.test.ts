@@ -113,3 +113,9 @@ test("a kernel lost mid-send whose fallback could not reach hived stays not conf
 test("an ambiguous kernel failure is not confirmed, never refused", () => {
   assert.deepEqual(outcomeOf({ type: "outcome", key: "k", phase: "executed", ok: false, code: "unknown", error: "the link dropped mid-send", ambiguous: true }), { unconfirmed: "the link dropped mid-send" });
 });
+
+test("invalid_request on a send is not confirmed, since Honeybee reports an unexpected failure the same way", async () => {
+  const odd = { live: true, async request(): Promise<never> { throw new RpcError("invalid_request", "boom"); } };
+  assert.equal((await new Sender(odd, null).run(keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" }))).status, "unconfirmed");
+  assert.equal((await new Sender(odd, null).run(keyed({ kind: "stop", beeId: "b" }))).status, "refused");
+});

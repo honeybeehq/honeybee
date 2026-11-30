@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DaemonDownError } from "../../cli/src/client.ts";
 import { RpcError, type SnapshotResult, type WatchFrame } from "../../daemon/src/protocol.ts";
-import { HivedLink, classify, deltaVerdict, retryDelay, type HivedClient, type LinkState } from "../src/link.ts";
+import { HivedLink, MISMATCH_RETRY_MS, classify, deltaVerdict, retryDelay, type HivedClient, type LinkState } from "../src/link.ts";
 
 test("deltas apply only when they continue the applied seq", () => {
   assert.equal(deltaVerdict(10, { type: "delta", baseSeq: 10, seq: 12, events: [] }), "apply");
@@ -94,17 +94,18 @@ test("a gap re-snapshots on the same connection", async () => {
   link.stop();
 });
 
-test("a protocol mismatch stops retrying", async () => {
+test("a protocol mismatch keeps retrying slowly, so a reverted daemon is picked up again", async () => {
   const states: LinkState[] = [];
-  let attempts = 0;
+  const delays: number[] = [];
   const link = new HivedLink({ socketPath: "/s", dataDir: "/d" }, { snapshot: () => undefined, events: () => undefined, state: (s) => states.push(s) }, async () => {
-    attempts += 1;
     throw new RpcError("protocol_mismatch", 'client speaks v2/2; server offered "v2/3"');
-  }, () => {
-    throw new Error("must not schedule a retry");
+  }, (_fn, ms) => {
+    delays.push(ms);
+    return setTimeout(() => undefined, 0);
   });
   link.start();
   await new Promise((r) => setImmediate(r));
-  assert.equal(attempts, 1);
   assert.equal(states.at(-1)?.kind, "mismatch");
+  assert.deepEqual(delays, [MISMATCH_RETRY_MS]);
+  link.stop();
 });

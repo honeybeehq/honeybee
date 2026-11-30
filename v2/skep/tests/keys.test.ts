@@ -41,8 +41,29 @@ test("without bracketed paste only a read that is one Enter submits; anything lo
   assert.deepEqual(keys.push("/interrupt\r"), [{ type: "paste", text: "/interrupt\n" }]);
   assert.deepEqual(keys.push("x\x1b\x1by\r/answer yes\r"), [{ type: "paste", text: "x\n/answer yes\n" }]);
   assert.deepEqual(keys.push("a\tb"), [{ type: "paste", text: "a\tb" }]);
-  assert.deepEqual(keys.push("\r"), [{ type: "key", name: "enter" }]);
-  assert.deepEqual(keys.push("\t"), [{ type: "key", name: "tab" }]);
-  assert.deepEqual(keys.push("\x1b\r"), [{ type: "key", name: "newline" }]);
+  assert.deepEqual(keys.push("\r", Date.now() + 1000), [{ type: "key", name: "enter" }]);
+  assert.deepEqual(keys.push("\t", Date.now() + 2000), [{ type: "key", name: "tab" }]);
+  assert.deepEqual(keys.push("\x1b\r", Date.now() + 3000), [{ type: "key", name: "newline" }]);
   assert.equal(isUnbracketedPaste("\r"), false);
+});
+
+test("an Enter arriving just after a paste read belongs to the paste", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("one\rtwo", 1000), [{ type: "paste", text: "one\ntwo" }]);
+  assert.deepEqual(keys.push("\r", 1010), [{ type: "paste", text: "\n" }]);
+  assert.deepEqual(keys.push("\r", 1200), [{ type: "key", name: "enter" }]);
+});
+
+test("a half escape (Alt-[ or Alt-O) times out instead of blocking the paste rule", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("\x1b[", 1000), []);
+  assert.deepEqual(keys.push("a\rb", 1200), [{ type: "paste", text: "a\nb" }]);
+});
+
+test("lines before a bracketed paste marker are a paste too, and Ctrl-C or a stall ends a paste", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("before\r/stop\r\x1b[200~inside", 1000), [{ type: "paste", text: "before\n/stop\n" }]);
+  assert.deepEqual(keys.push("\x03", 1100), [{ type: "paste", text: "inside" }, { type: "key", name: "ctrl-c" }]);
+  assert.deepEqual(keys.push("\x1b[200~stuck", 2000), []);
+  assert.deepEqual(keys.push("x", 5000), [{ type: "paste", text: "stuck" }, { type: "text", text: "x" }]);
 });

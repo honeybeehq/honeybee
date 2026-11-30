@@ -137,7 +137,7 @@ test("2: an unconfirmed send survives leaving and reopening, and is resent only 
   await tick();
   screen.type("hello", ENTER);
   await tick(60);
-  assert.match(screen.text(), /\[1\] \? message “hello” not confirmed/);
+  assert.match(screen.text(), / 1  \? message “hello” not confirmed/);
   screen.type(ENTER);
   await tick(60);
   assert.equal(sends().length, 1, "a bare Enter must not act");
@@ -147,7 +147,7 @@ test("2: an unconfirmed send survives leaving and reopening, and is resent only 
   assert.match(screen.text(), /sessions/);
   screen.type(ENTER);
   await tick();
-  assert.match(screen.text(), /\[1\] \? message “hello” not confirmed/);
+  assert.match(screen.text(), / 1  \? message “hello” not confirmed/);
   fail = false;
   screen.type("/resend 1", ENTER);
   await tick(60);
@@ -260,8 +260,9 @@ test("new: a protocol mismatch waits for the act in flight, then restarts carryi
   release();
   assert.equal(await run, REEXEC_EXIT);
   const carry = app.carry("updated");
-  assert.equal(carry.draft, "draft left");
-  assert.equal(carry.unconfirmed.length, 1);
+  assert.equal(carry.open, "b1");
+  assert.equal(carry.sessions[0]!.draft, "draft left");
+  assert.equal(carry.sessions[0]!.unconfirmed.length, 1);
 });
 
 test("6: an unknown command keeps its text, /stop asks first, the prompt says when a line is a command, and a pasted command never runs", async () => {
@@ -380,4 +381,80 @@ test("3: any crash restores the terminal and prints the unsent draft", async () 
   assert.equal(screen.entered, false);
   assert.equal(await run, 70);
   assert.match(text, /boom[\s\S]*half a thought/);
+});
+
+test("r3-1: a send refused after the person left its session comes back into the composer on reopen", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { screen, app } = boot(async (verb) => {
+    if (verb === "send") {
+      await gate;
+      throw new RpcError("bee_not_found", "gone");
+    }
+    return {};
+  }, [view("b1")], [], null);
+  await tick();
+  screen.type(ENTER);
+  await tick();
+  screen.type("keep me", ENTER);
+  await tick();
+  screen.type("\x03");
+  screen.type("\x03");
+  await tick();
+  release();
+  await tick(60);
+  screen.type(ENTER);
+  await tick();
+  assert.equal(app.draft(), "keep me");
+  assert.match(screen.text(), /back in the composer/);
+  app.crash("end");
+});
+
+test("r3-2: a restart carries every session's unconfirmed acts and the open draft with its command mode", async () => {
+  const { screen, app } = boot((verb) => {
+    if (verb === "send") throw new Error("closed");
+    return {};
+  }, [view("a"), view("b")], [], null);
+  await tick();
+  screen.type(ENTER);
+  await tick();
+  screen.type("to a", ENTER);
+  await tick(60);
+  screen.type("\x03");
+  screen.type("\x03");
+  screen.type("\x1b[B");
+  await tick();
+  screen.type(ENTER);
+  await tick();
+  screen.type("/answer yes");
+  const carry = app.carry("updated");
+  assert.equal(carry.open, "b");
+  assert.deepEqual(carry.sessions.map((entry) => [entry.beeId, entry.unconfirmed.length, entry.draft, entry.command]).sort(), [["a", 1, "", false], ["b", 0, "/answer yes", true]]);
+  assert.ok(app.carryReport(carry).some((text) => text.includes("to a")));
+  app.crash("end");
+});
+
+test("r3-3: the question view says when its question closed, and an /answer typed there binds to the question it shows", async () => {
+  const { screen, calls, app } = boot(() => ({}), [view("b1")], [question("q1", "b1", ["yes", "no"], "Old question?")]);
+  await tick();
+  screen.type("/question", ENTER);
+  await tick();
+  app.onSnapshot([view("b1")], [question("q2", "b1", ["red"], "New question?")]);
+  await tick();
+  assert.match(screen.text(), /This question is no longer open/);
+  screen.type("/answer #1", ENTER);
+  await tick();
+  assert.equal(calls.filter((call) => call.verb === "question.answer").length, 0);
+  assert.match(screen.text(), /written for “Old question\?”/);
+  app.crash("end");
+});
+
+test("r3-6: skep's own act lines start with a mark session text cannot draw", async () => {
+  const { screen, app } = boot(() => ({ messageId: 4 }), [view("b1")]);
+  await tick();
+  screen.type("hi", ENTER);
+  await tick(60);
+  const act = screen.last.lines.find((value) => lineText(value).includes("accepted"));
+  assert.equal(act?.[0]?.style, "inverse");
+  app.crash("end");
 });
