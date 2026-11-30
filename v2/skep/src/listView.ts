@@ -2,6 +2,7 @@ import { bold, cyan, dim, formatRelativeTime, inverse, padCell, red, yellow } fr
 import type { Frame } from "./term.ts";
 import type { Attention, RosterEntry } from "./roster.ts";
 import { CLIENT_NAME } from "./name.ts";
+import { wrapText } from "./transcriptView.ts";
 
 const MARKS: Readonly<Record<Attention, (text: string) => string>> = {
   question: (text) => yellow(bold(text)),
@@ -35,7 +36,7 @@ export function listFrame(model: ListModel, rows: number, columns: number): Fram
   const lines: string[] = [];
   const waiting = model.entries.filter(needsYou).length;
   lines.push(`${bold(CLIENT_NAME)}  ${model.entries.length} sessions${waiting > 0 ? `, ${yellow(`${waiting} need you`)}` : ""}`);
-  for (const banner of model.banners) lines.push(yellow(banner));
+  for (const banner of model.banners) for (const line of wrapText(banner, columns)) lines.push(yellow(line));
   lines.push("");
   const nameWidth = Math.max(8, Math.min(32, Math.max(0, ...model.entries.map((entry) => entry.name.length))));
   const header = `  ${padCell("STATE", 10)} ${padCell("SESSION", nameWidth)} ${padCell("ID", 9)} ${padCell("AGENT", 7)} ${padCell("OUTPUT", 9)} WHY`;

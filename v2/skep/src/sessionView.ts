@@ -1,5 +1,16 @@
 import { bold, cyan, dim, inverse, yellow } from "../../cli/src/style.ts";
 import type { Frame } from "./term.ts";
+import { wrapText } from "./transcriptView.ts";
+
+export function fitHint(parts: readonly string[], width: number): string {
+  let out = "";
+  for (const part of parts) {
+    const next = out === "" ? part : `${out} · ${part}`;
+    if (next.length > width) break;
+    out = next;
+  }
+  return out;
+}
 
 export interface SessionChrome {
   title: string;
@@ -17,8 +28,8 @@ export interface TranscriptWindow {
   more: "older" | "start" | "none";
 }
 
-export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows: number): Frame {
-  const top = [`${bold(chrome.title)}  ${chrome.state}`, ...chrome.banners.map((banner) => yellow(banner))];
+export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows: number, columns = 80): Frame {
+  const top = [`${bold(chrome.title)}  ${chrome.state}`, ...chrome.banners.flatMap((banner) => wrapText(banner, columns).map((line) => yellow(line)))];
   const bottom = [...chrome.strips, dim("─".repeat(3)), ...chrome.composer, dim(chrome.hint)];
   const room = Math.max(1, rows - top.length - bottom.length);
   const end = Math.max(0, body.lines.length - body.scroll);
