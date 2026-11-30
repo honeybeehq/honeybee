@@ -96,7 +96,7 @@ export class TranscriptRenderer {
 
   rows(rows: readonly Row[]): Line[] {
     const out: Line[] = [];
-    for (const row of rows) for (const event of row.events) out.push(...this.safeEvent(event));
+    for (const row of rows) for (const event of row.events) for (const value of this.safeEvent(event)) out.push(value);
     return out;
   }
 
@@ -124,7 +124,11 @@ export class TranscriptRenderer {
     if (all.length === 0) return [];
     const room = Math.max(10, width - gutter.length);
     const styled = (text: string): Line => line(`${gutter}${text}`, styleOf ? styleOf(text) : style);
-    if (this.options.expanded) return all.flatMap((text) => wrapText(text, room).map(styled));
+    if (this.options.expanded) {
+      const out: Line[] = [];
+      for (const text of all) for (const part of wrapText(text, room)) out.push(styled(part));
+      return out;
+    }
     const hidden = all.length - limit;
     const more = (where: string): Line => line(`${gutter}… ${hidden} ${where} line${hidden === 1 ? "" : "s"} · Ctrl-O shows all`, "dim");
     if (end === "tail") {

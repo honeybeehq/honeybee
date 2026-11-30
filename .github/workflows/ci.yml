@@ -141,3 +141,14 @@ jobs:
       - run: npm run build
       - run: npm run release:test
       - run: npm run v2:test && npm run v2:daemon && npm run v2:driver && npm run v2:driver2 && npm run v2:harness
+  skep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+      - run: npm ci
+      - run: npm run skep:check
+      - run: npm run skep:test

@@ -81,6 +81,7 @@ export async function runSkep(argv: string[]): Promise<number> {
       return { restart: true, reason: reexecReason };
     },
     transcriptRoot: target.cfg.transcriptSegments.storeDir,
+    dataDir: target.cfg.dataDir,
     link: (self) => new HivedLink(
       { socketPath: target.cfg.socketPath, dataDir: target.cfg.dataDir, caller: callerHelloFor(target, false) },
       { snapshot: (snapshot) => self.onSnapshot(snapshot.views, snapshot.questions), events: (rows) => self.onEvents(rows), state: (state) => self.onState(state) },
@@ -89,6 +90,7 @@ export async function runSkep(argv: string[]): Promise<number> {
   const crash = (error: unknown): void => app?.crash(error);
   process.on("uncaughtException", crash);
   process.on("unhandledRejection", crash);
+  for (const signal of ["SIGHUP", "SIGTERM"] as const) process.once(signal, () => app?.signalled(signal));
   const code = await app.run(parsed.session);
   kernel.stop();
   if (code === REEXEC_EXIT && reexecTarget !== null) return runReexec(reexecTarget, argv, own, putCarry(app.carry(reexecReason)));

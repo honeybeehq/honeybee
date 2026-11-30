@@ -42,22 +42,27 @@ await build({
   target: "node22",
   logLevel: "silent",
 });
-await build({
-  absWorkingDir: root,
-  entryPoints: [join(root, "v2", "skep", "src", "bin.ts")],
-  outfile: join(root, "dist", "skep.js"),
-  bundle: true,
-  platform: "node",
-  format: "esm",
-  target: "node22",
-  minify: false,
-  preserveSymlinks: true,
-  logLevel: "silent",
-  alias: {
-    "jsonc-parser": join(root, "node_modules", "jsonc-parser", "lib", "esm", "main.js"),
-  },
-  external: ["node-pty"],
-});
+try {
+  await build({
+    absWorkingDir: root,
+    entryPoints: [join(root, "v2", "skep", "src", "bin.ts")],
+    outfile: join(root, "dist", "skep.js"),
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    minify: false,
+    preserveSymlinks: true,
+    logLevel: "silent",
+    alias: {
+      "jsonc-parser": join(root, "node_modules", "jsonc-parser", "lib", "esm", "main.js"),
+    },
+    external: ["node-pty"],
+  });
+} catch (error) {
+  await rm(join(root, "dist", "skep.js"), { force: true });
+  process.stderr.write(`warning: skep was not built and is left out of this artifact: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}\n`);
+}
 for (const stale of (await readdir(outDir)).filter((name) => CLI_CHUNK_RE.test(name))) await rm(join(outDir, stale));
 await build({
   absWorkingDir: root,
