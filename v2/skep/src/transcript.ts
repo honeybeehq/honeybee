@@ -1,4 +1,5 @@
-import { closeSync, openSync, readSync, statSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, openSync, readSync, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
+import { sep } from "node:path";
 import type { TranscriptProjectedEvent, TranscriptProjector } from "../../adapters/src/transcript.ts";
 import { createTranscriptProjector, restoreTranscriptProjector } from "../../adapters/src/transcripts.ts";
 import { decodeProjectedSegment, decompressSegment, scanLogLines } from "../../core/src/transcriptSegment.ts";
@@ -27,10 +28,26 @@ const READ_CHUNK = 4 * 1024 * 1024;
 const FOLLOW_GAP_MS = 33;
 const FOLLOW_POLL_MS = 500;
 
+export const FIELD_MAX_CHARS = 256 * 1024;
+export const MAX_LINE_BYTES = 32 * 1024 * 1024;
+const BOUNDED_FIELDS = ["text", "output", "stdout", "stderr", "command", "detail"] as const;
+
+export function boundText(value: string): string {
+  return value.length <= FIELD_MAX_CHARS ? value : `${value.slice(0, FIELD_MAX_CHARS)}\n… ${value.length - FIELD_MAX_CHARS} more characters not kept by skep`;
+}
+
 export function lightEvents(events: TranscriptProjectedEvent[]): TranscriptProjectedEvent[] {
   return events.map((event) => {
-    if (event.kind !== "tool_result" || !event.images?.length) return event;
-    return { ...event, images: event.images.map((image) => ({ mimeType: image.mimeType, data: `${Math.round((image.data.length * 3) / 4)}` })) };
+    let out = event as Record<string, unknown>;
+    for (const field of BOUNDED_FIELDS) {
+      const value = out[field];
+      if (typeof value === "string" && value.length > FIELD_MAX_CHARS) out = { ...out, [field]: boundText(value) };
+    }
+    if (event.kind === "tool_result" && event.images?.length) out = { ...out, images: event.images.map((image) => ({ mimeType: image.mimeType, data: `${Math.round((image.data.length * 3) / 4)}` })) };
+    if (event.kind === "file_edit" && Array.isArray(event.files) && event.files.some((file) => typeof file.diff === "string" && file.diff.length > FIELD_MAX_CHARS)) {
+      out = { ...out, files: event.files.map((file) => (typeof file.diff === "string" ? { ...file, diff: boundText(file.diff) } : file)) };
+    }
+    return out as TranscriptProjectedEvent;
   });
 }
 
@@ -62,9 +79,12 @@ export function tailStart(harness: string, path: string, cursor: TranscriptSegme
 export class LogTail {
   private offset: number;
   private lineNo: number;
-  private remainder = Buffer.alloc(0);
+  private pieces: Buffer[] = [];
+  private pieceBytes = 0;
+  private skipping: boolean;
+  private readonly identity: string;
   private readonly projector: TranscriptProjector;
-  private alignToLine: boolean;
+  skippedLongLines = 0;
   readonly path: string;
 
   constructor(start: TailStart) {
@@ -72,7 +92,8 @@ export class LogTail {
     this.offset = start.byteOffset;
     this.lineNo = start.lineNo;
     this.projector = start.projector;
-    this.alignToLine = start.skipped;
+    this.skipping = start.skipped;
+    this.identity = fileIdentity(start.path);
   }
 
   get position(): number {
@@ -80,39 +101,71 @@ export class LogTail {
   }
 
   read(): Row[] | "shrunk" {
-    const size = statSync(this.path).size;
-    if (size < this.offset) return "shrunk";
+    const stat = statSync(this.path);
+    if (stat.size < this.offset || `${stat.dev}:${stat.ino}` !== this.identity) return "shrunk";
     const rows: Row[] = [];
-    if (size === this.offset) return rows;
+    if (stat.size === this.offset) return rows;
     const fd = openSync(this.path, "r");
     try {
-      const chunk = Buffer.alloc(Math.min(READ_CHUNK, size - this.offset));
-      while (this.offset < size) {
-        const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - this.offset), this.offset);
+      const chunk = Buffer.alloc(Math.min(READ_CHUNK, stat.size - this.offset));
+      while (this.offset < stat.size) {
+        const count = readSync(fd, chunk, 0, Math.min(chunk.length, stat.size - this.offset), this.offset);
         if (count === 0) break;
         this.offset += count;
-        let data = Buffer.concat([this.remainder, chunk.subarray(0, count)]);
-        if (this.alignToLine) {
-          const newline = data.indexOf(10);
-          if (newline < 0) {
-            this.remainder = Buffer.alloc(0);
-            continue;
+        const piece = chunk.subarray(0, count);
+        let at = 0;
+        for (let newline = piece.indexOf(10, at); newline !== -1; newline = piece.indexOf(10, at)) {
+          const tail = piece.subarray(at, newline);
+          if (this.skipping) {
+            this.skipping = false;
+          } else {
+            const whole = this.pieces.length === 0 ? tail : Buffer.concat([...this.pieces, tail]);
+            this.take(whole, rows);
           }
-          data = data.subarray(newline + 1);
-          this.alignToLine = false;
+          this.pieces = [];
+          this.pieceBytes = 0;
+          at = newline + 1;
         }
-        const scan = scanLogLines(data, Math.max(this.lineNo, 0), 0);
-        this.remainder = Buffer.from(data.subarray(scan.consumedBytes));
-        for (const line of scan.lines) {
-          this.lineNo = line.lineNo;
-          const events = this.projector.pushLine(line.text);
-          if (events.length > 0) rows.push({ line: line.lineNo, events: lightEvents(events) });
+        if (this.skipping || at >= piece.length) continue;
+        const rest = Buffer.from(piece.subarray(at));
+        this.pieceBytes += rest.length;
+        if (this.pieceBytes > MAX_LINE_BYTES) {
+          this.pieces = [];
+          this.pieceBytes = 0;
+          this.skipping = true;
+          this.skippedLongLines += 1;
+          this.lineNo = Math.max(this.lineNo, 0) + 1;
+          continue;
         }
+        this.pieces.push(rest);
       }
     } finally {
       closeSync(fd);
     }
     return rows;
+  }
+
+  private take(raw: Buffer, rows: Row[]): void {
+    const text = raw.toString("utf8").replace(/\r$/, "");
+    if (text.trim().length === 0) return;
+    this.lineNo = Math.max(this.lineNo, 0) + 1;
+    const events = this.projector.pushLine(text);
+    if (events.length > 0) rows.push({ line: this.lineNo, events: lightEvents(events) });
+  }
+}
+
+function fileIdentity(path: string): string {
+  const stat = statSync(path);
+  return `${stat.dev}:${stat.ino}`;
+}
+
+export function insideFolder(path: string, folder: string): boolean {
+  try {
+    const real = realpathSync(path);
+    const root = realpathSync(folder);
+    return real.startsWith(root.endsWith(sep) ? root : root + sep);
+  } catch {
+    return false;
   }
 }
 
@@ -131,8 +184,10 @@ export class TranscriptFeed {
   private readonly link: Requester;
   private readonly listener: FeedListener;
   private readonly fallbackRoot: string;
+  private readonly dataDir: string | null;
 
-  constructor(beeId: string, harness: string, link: Requester, listener: FeedListener, fallbackRoot: string) {
+  constructor(beeId: string, harness: string, link: Requester, listener: FeedListener, fallbackRoot: string, dataDir: string | null = null) {
+    this.dataDir = dataDir;
     this.beeId = beeId;
     this.harness = harness;
     this.link = link;
@@ -150,17 +205,22 @@ export class TranscriptFeed {
     this.storeRoot = page.store?.root ?? this.fallbackRoot;
     this.historyStart = page.historyStartLine;
     this.segments = [...page.segments];
-    const rows = this.readSegments(this.segments);
+    const read = this.readSegments(this.segments);
+    const rows = read.rows;
     this.stopFollow();
     this.tail = null;
-    let note: string | null = null;
-    if (sessionLogPath) {
+    let note: string | null = read.note;
+    if (sessionLogPath && this.dataDir !== null && !insideFolder(sessionLogPath, this.dataDir)) {
+      note = "This session's log is outside Honeybee's data folder, so skep does not read it; showing what Honeybee has cut.";
+    } else if (sessionLogPath) {
       try {
         const start = tailStart(this.harness, sessionLogPath, page.cursor, statSync(sessionLogPath).size);
         if (start.skipped) note = "Honeybee has not cut this session's first turn yet; showing its last 8 MiB.";
         this.tail = new LogTail(start);
         const tailRows = this.tail.read();
-        if (tailRows !== "shrunk") rows.push(...tailRows.filter((row) => row.line > (rows.at(-1)?.line ?? 0)));
+        const last = rows.at(-1)?.line ?? 0;
+        if (tailRows !== "shrunk") for (const row of tailRows) if (row.line > last) rows.push(row);
+        if (this.tail.skippedLongLines > 0) note = `${this.tail.skippedLongLines} log line${this.tail.skippedLongLines === 1 ? " was" : "s were"} over 32 MiB and skipped.`;
       } catch {
         note = "The session log is not readable from here; showing what Honeybee has cut.";
       }
@@ -178,7 +238,9 @@ export class TranscriptFeed {
       const page = await this.link.request<TranscriptSegmentsResult>("transcript.segments", { beeId: this.beeId, last: OLDER_SEGMENTS, beforeOrdinal: first.ordinal });
       if (page.segments.length === 0) return false;
       this.segments = [...page.segments, ...this.segments];
-      this.listener.rows(this.readSegments(page.segments), "prepend");
+      const read = this.readSegments(page.segments);
+      if (read.note) this.listener.note(read.note);
+      this.listener.rows(read.rows, "prepend");
       return true;
     } finally {
       this.olderLoading = false;
@@ -190,15 +252,30 @@ export class TranscriptFeed {
     this.stopFollow();
   }
 
-  private readSegments(segments: TranscriptSegmentObjectRow[]): Row[] {
+  private readSegments(segments: TranscriptSegmentObjectRow[]): { rows: Row[]; note: string | null } {
     const objects = createDirectoryTranscriptObjectStore(this.storeRoot ?? this.fallbackRoot);
     const rows: Row[] = [];
+    let missing = 0;
+    let broken = 0;
     for (const segment of segments) {
-      const blob = objects.read(segment.projectedRef);
-      if (!blob) continue;
-      rows.push(...decodeSegmentRows(blob));
+      let blob: Buffer | null;
+      try {
+        blob = objects.read(segment.projectedRef);
+      } catch {
+        blob = null;
+      }
+      if (!blob) {
+        missing += 1;
+        continue;
+      }
+      try {
+        for (const row of decodeSegmentRows(blob)) rows.push(row);
+      } catch {
+        broken += 1;
+      }
     }
-    return rows;
+    const parts = [missing > 0 ? `${missing} part${missing === 1 ? " is" : "s are"} missing from Honeybee's store` : "", broken > 0 ? `${broken} part${broken === 1 ? " could" : "s could"} not be read` : ""].filter(Boolean);
+    return { rows, note: parts.length > 0 ? `Some history is not shown: ${parts.join(" and ")}.` : null };
   }
 
   private follow(): void {

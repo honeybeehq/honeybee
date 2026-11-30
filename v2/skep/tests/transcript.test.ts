@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createTranscriptProjector } from "../../adapters/src/transcripts.ts";
 import { compressSegment, encodeProjectedSegment, lineDigest } from "../../core/src/transcriptSegment.ts";
 import type { TranscriptSegmentCursorRow } from "../../core/src/types.ts";
-import { LogTail, NO_CURSOR_TAIL_BYTES, decodeSegmentRows, tailStart } from "../src/transcript.ts";
+import { FIELD_MAX_CHARS, LogTail, MAX_LINE_BYTES, NO_CURSOR_TAIL_BYTES, TranscriptFeed, decodeSegmentRows, insideFolder, lightEvents, tailStart, type Row } from "../src/transcript.ts";
+import { createDirectoryTranscriptObjectStore } from "../../daemon/src/transcriptObjectStore.ts";
 import { TranscriptRenderer, clean, eventLines, wrapText } from "../src/transcriptView.ts";
 import { lineText, type Line } from "../src/term.ts";
 
@@ -135,4 +136,64 @@ test("diffs show coloured lines with a way to see all", () => {
   assert.equal(lines[0], "  ✎ x");
   assert.equal(new TranscriptRenderer({ width: 80, expanded: false }).safeEvent(new Proxy({ kind: "tool_call" }, { get: (target, key) => { if (key === "kind") return "tool_call"; throw new Error("bad"); } }) as never).length, 1);
   assert.match(lines.at(-1)!, /6 more lines/);
+});
+
+test("10: long fields are bounded when they enter skep", () => {
+  const huge = "y".repeat(FIELD_MAX_CHARS + 100_000);
+  const [event] = lightEvents([{ kind: "tool_result", ts: "t", callId: "c", isError: false, output: huge }]);
+  assert.ok(event?.kind === "tool_result");
+  assert.ok((event.output ?? "").length < huge.length);
+  assert.match(event.output ?? "", /100000 more characters not kept/);
+});
+
+test("10: a single line over the limit is skipped and counted, and the next line still projects", () => {
+  const dir = mkdtempSync(join(tmpdir(), "skep-tail-"));
+  const path = join(dir, "log.jsonl");
+  writeFileSync(path, "");
+  const tail = new LogTail({ path, byteOffset: 0, lineNo: 0, projector: createTranscriptProjector("claude"), skipped: false });
+  appendFileSync(path, Buffer.alloc(MAX_LINE_BYTES + 1024, 0x61));
+  assert.deepEqual(tail.read(), []);
+  appendFileSync(path, `\n${user("after the giant line")}\n`);
+  const rows = tail.read();
+  assert.ok(Array.isArray(rows));
+  assert.equal(tail.skippedLongLines, 1);
+  assert.deepEqual(rows.flatMap((row) => row.events.flatMap((event) => (event.kind === "message" ? [event.text] : []))), ["after the giant line"]);
+});
+
+test("11: a log replaced by another file of the same size is noticed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "skep-tail-"));
+  const path = join(dir, "log.jsonl");
+  writeFileSync(path, `${user("a")}\n`);
+  const tail = new LogTail({ path, byteOffset: 0, lineNo: 0, projector: createTranscriptProjector("claude"), skipped: false });
+  tail.read();
+  const other = join(dir, "other.jsonl");
+  writeFileSync(other, `${user("b")}\n${user("c")}\n`);
+  renameSync(other, path);
+  assert.equal(tail.read(), "shrunk");
+});
+
+test("11: a session log outside Honeybee's data folder is not read", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "skep-data-"));
+  const outside = mkdtempSync(join(tmpdir(), "skep-elsewhere-"));
+  mkdirSync(join(dataDir, "session-logs"));
+  writeFileSync(join(dataDir, "session-logs", "a.jsonl"), "");
+  writeFileSync(join(outside, "b.jsonl"), "");
+  assert.equal(insideFolder(join(dataDir, "session-logs", "a.jsonl"), dataDir), true);
+  assert.equal(insideFolder(join(outside, "b.jsonl"), dataDir), false);
+  symlinkSync(join(outside, "b.jsonl"), join(dataDir, "session-logs", "link.jsonl"));
+  assert.equal(insideFolder(join(dataDir, "session-logs", "link.jsonl"), dataDir), false);
+});
+
+test("11: missing and unreadable segments are said on screen, and the rest still shows", async () => {
+  const root = mkdtempSync(join(tmpdir(), "skep-store-"));
+  const good = compressSegment(encodeProjectedSegment([{ line_no: 3, byte_offset: 0, raw_bytes: 1, raw_sha256: lineDigest("x"), observed_at: 0, harness: "claude", events: JSON.stringify([{ kind: "message", ts: "t", role: "assistant", text: "kept" }]) }], { beeId: "b", harness: "claude", projectionVersion: 8 }));
+  const store = createDirectoryTranscriptObjectStore(root);
+  const goodRef = store.putBytes(good).ref;
+  const badRef = store.putBytes(Buffer.from("not a segment")).ref;
+  const notes: Array<string | null> = [];
+  let shown: Row[] = [];
+  const feed = new TranscriptFeed("b", "claude", { request: async () => ({ beeId: "b", segments: [{ ordinal: 0, projectedRef: goodRef }, { ordinal: 1, projectedRef: badRef }, { ordinal: 2, projectedRef: "0".repeat(64) }], store: { kind: "directory", root }, cursor: null, historyStartLine: 1 }) } as never, { rows: (rows) => { shown = rows; }, note: (text) => notes.push(text) }, root);
+  await feed.open(null);
+  assert.equal(shown.length, 1);
+  assert.match(notes.at(-1) ?? "", /1 part is missing[\s\S]*1 part could not be read/);
 });

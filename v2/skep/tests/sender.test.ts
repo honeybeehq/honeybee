@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -94,14 +94,23 @@ test("W1 outcomes parse to done, refused, held or unconfirmed", () => {
   assert.equal(outcomeOf({ type: "patch" }), null);
 });
 
-test("an endpoint whose kernel is gone does not count", () => {
+test("the endpoint file must be this user's plain 0600 file naming a running kernel", () => {
   const home = mkdtempSync(join(tmpdir(), "skep-kernel-"));
-  writeFileSync(join(home, "kernel.endpoint.json"), JSON.stringify({ port: 1, token: "t", pid: 4242 }));
-  assert.equal(readEndpoint(home, () => false), null);
-  assert.deepEqual(readEndpoint(home, () => true), { port: 1, token: "t", pid: 4242 });
-  assert.equal(readEndpoint(join(home, "missing")), null);
-  writeFileSync(join(home, "kernel.endpoint.json"), JSON.stringify({ port: 70000, token: "t", pid: 4242 }));
-  assert.equal(readEndpoint(home, () => true), null);
+  const path = join(home, "kernel.endpoint.json");
+  const uid = process.getuid!();
+  writeFileSync(path, JSON.stringify({ port: 1, token: "t", pid: 4242, instanceId: "i" }), { mode: 0o600 });
+  assert.deepEqual(readEndpoint(home, () => true, uid), { port: 1, token: "t", pid: 4242, instanceId: "i" });
+  assert.deepEqual(readEndpoint(home, () => false, uid), { refused: "not_running" });
+  assert.deepEqual(readEndpoint(home, () => true, uid + 1), { refused: "not_yours" });
+  chmodSync(path, 0o644);
+  assert.deepEqual(readEndpoint(home, () => true, uid), { refused: "readable_by_others" });
+  chmodSync(path, 0o600);
+  writeFileSync(path, JSON.stringify({ port: 70000, token: "t", pid: 4242, instanceId: "i" }));
+  assert.deepEqual(readEndpoint(home, () => true, uid), { refused: "malformed" });
+  const linked = mkdtempSync(join(tmpdir(), "skep-kernel-"));
+  symlinkSync(path, join(linked, "kernel.endpoint.json"));
+  assert.deepEqual(readEndpoint(linked, () => true, uid), { refused: "not_a_plain_file" });
+  assert.deepEqual(readEndpoint(join(home, "missing")), { refused: "missing" });
 });
 
 test("a kernel lost mid-send whose fallback could not reach hived stays not confirmed, keeping its key", async () => {

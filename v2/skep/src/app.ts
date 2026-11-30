@@ -21,9 +21,18 @@ export const REEXEC_EXIT = 75;
 export const CRASH_EXIT = 70;
 export const APIARY_DOWN = "Apiary is not running. Messages go straight to Honeybee; Inbox, proofs and landing are unavailable.";
 const RESOLVE_LIMIT = 64;
+const STRAIGHT = "Messages go straight to Honeybee; Inbox, proofs and landing are unavailable.";
+const KERNEL_REFUSALS: Readonly<Record<string, string>> = {
+  not_a_plain_file: `Apiary's endpoint file is a link or not a plain file, so skep does not use it. ${STRAIGHT}`,
+  not_yours: `Apiary's endpoint file belongs to another user, so skep does not use it. ${STRAIGHT}`,
+  readable_by_others: `Apiary's endpoint file can be read by other users, so skep does not use it. ${STRAIGHT}`,
+  wrong_instance: `The program answering on Apiary's port is not the kernel named in its endpoint file, so skep does not use it. ${STRAIGHT}`,
+  unresponsive: `Apiary stopped responding. ${STRAIGHT}`,
+};
 export const ACT_LINES = 4;
 export const LEAVE_AGAIN_MS = 3000;
 export const CONFIRM_MS = 10_000;
+export const MAX_ROWS = 4000;
 
 export type ActState = "sending" | "done" | "refused" | "unsent" | "unconfirmed";
 
@@ -95,21 +104,35 @@ export class SessionState {
     this.lines = this.renderer.rows(this.rows);
   }
 
+  dropped = false;
+
+  get full(): boolean {
+    return this.rows.length >= MAX_ROWS;
+  }
+
   add(rows: Row[], placement: "append" | "prepend" | "reset"): void {
     if (placement === "reset") {
-      this.rows = rows;
+      this.rows = rows.slice(-MAX_ROWS);
+      this.dropped = rows.length > MAX_ROWS;
       this.scroll = 0;
       this.rebuild();
       return;
     }
     if (placement === "prepend") {
-      this.rows = [...rows, ...this.rows];
+      const room = Math.max(0, MAX_ROWS - this.rows.length);
+      this.rows = [...rows.slice(-room), ...this.rows];
       this.rebuild();
       return;
     }
-    this.rows.push(...rows);
+    for (const row of rows) this.rows.push(row);
+    if (this.rows.length > MAX_ROWS) {
+      this.rows = this.rows.slice(-MAX_ROWS);
+      this.dropped = true;
+      this.rebuild();
+      return;
+    }
     const added = this.renderer.rows(rows);
-    this.lines.push(...added);
+    for (const value of added) this.lines.push(value);
     if (this.scroll > 0) this.scroll += added.length;
   }
 }
@@ -118,6 +141,7 @@ export interface AppDeps {
   screen: Screen;
   link: (app: App) => HivedLink;
   transcriptRoot: string;
+  dataDir?: string | null;
   kernel?: KernelExecution | null;
   onMismatch?: () => { restart: boolean; reason: string };
   carry?: Carry | null;
@@ -148,10 +172,12 @@ export class App {
   private restartPending = false;
   private quitWarnedAt = -Infinity;
   private finished = false;
+  private editing = false;
   private done: (code: number) => void = () => undefined;
   readonly link: HivedLink;
   private readonly screen: Screen;
   private readonly transcriptRoot: string;
+  private readonly dataDir: string | null;
   private readonly sender: Sender;
   private readonly kernel: KernelExecution | null;
   private readonly onMismatch: () => { restart: boolean; reason: string };
@@ -161,6 +187,7 @@ export class App {
     this.onMismatch = deps.onMismatch ?? (() => ({ restart: false, reason: "no installed runtime holds another client" }));
     this.screen = deps.screen;
     this.transcriptRoot = deps.transcriptRoot;
+    this.dataDir = deps.dataDir ?? null;
     this.link = deps.link(this);
     this.kernel = deps.kernel ?? null;
     this.sender = new Sender(this.link, this.kernel);
@@ -339,7 +366,7 @@ export class App {
   banners(): string[] {
     const banners: string[] = [];
     if (this.notice) banners.push(this.notice);
-    if (!this.kernel?.answering) banners.push(APIARY_DOWN);
+    if (!this.kernel?.answering) banners.push(KERNEL_REFUSALS[this.kernel?.refusal ?? ""] ?? APIARY_DOWN);
     const state = stateLine(this.linkState);
     if (state === null || this.linkState.kind === "mismatch") return banners;
     const when = this.lastLiveAt === null ? "" : ` Showing what it said at ${new Date(this.lastLiveAt).toLocaleTimeString()}.`;
@@ -408,7 +435,7 @@ export class App {
         session.note = text;
         this.draw();
       },
-    }, this.transcriptRoot);
+    }, this.transcriptRoot, this.dataDir);
     session.feed = feed;
     try {
       await feed.open(session.logPath);
@@ -420,6 +447,10 @@ export class App {
   }
 
   private async older(session: SessionState): Promise<void> {
+    if (session.full) {
+      session.note = `skep keeps the newest ${MAX_ROWS} transcript rows in memory; earlier history is not loaded.`;
+      return this.draw();
+    }
     try {
       await session.feed?.older();
     } catch (error) {
@@ -441,6 +472,15 @@ export class App {
     this.session = null;
     if (!session.fromList) return this.quit();
     this.draw();
+  }
+
+  signalled(signal: string): void {
+    const report = this.unsettledReport();
+    const draft = this.draft();
+    this.done(0);
+    writeErr(`skep closed on ${signal}.`);
+    if (draft) writeErr(`Your unsent text was:\n${draft}`);
+    for (const text of report) writeErr(text);
   }
 
   private quit(): void {
@@ -504,7 +544,7 @@ export class App {
     const lane = this.sender.lane === "apiary" ? " via Apiary" : "";
     const body = session.overlay
       ? { lines: [line(session.overlay.question.id === question?.id ? "The open question" : "This question is no longer open", session.overlay.question.id === question?.id ? "title" : "warn"), ...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
-      : { lines: session.lines, scroll: session.scroll, more: session.feed?.hasOlder ? "older" as const : "start" as const };
+      : { lines: session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };
     return sessionFrame({
       title,
       state: view ? stateWord(view.view, question !== null) : { text: "" },
@@ -516,7 +556,23 @@ export class App {
     }, body, this.screen.rows, width);
   }
 
+  private async edit(session: SessionState, text: string, command: boolean, failed: string): Promise<void> {
+    this.editing = true;
+    try {
+      const edited = await editInEditor(text, this.screen);
+      this.keys.flushPending();
+      if (edited === null) session.status = failed;
+      else session.composer.set(edited, command);
+    } catch (error) {
+      session.status = `${failed} (${error instanceof Error ? error.message : String(error)})`;
+    } finally {
+      this.editing = false;
+      this.draw();
+    }
+  }
+
   private onInput(chunk: string): void {
+    if (this.editing) return;
     for (const event of this.keys.push(chunk)) {
       if (this.session) this.onSessionKey(this.session, event);
       else this.onListKey(event);
@@ -612,14 +668,9 @@ export class App {
       case "interrupt":
         this.perform(session, keyed({ kind: "interrupt", beeId: session.beeId }));
         break;
-      case "editor": {
-        const wasCommand = session.composer.isCommand;
-        const edited = editInEditor(session.composer.text, (fn) => this.screen.suspend(fn));
-        this.keys.flushPending();
-        if (edited === null) session.status = "The editor did not finish; your text is unchanged.";
-        else session.composer.set(edited, wasCommand);
+      case "editor":
+        void this.edit(session, session.composer.text, session.composer.isCommand, "The editor did not finish; your text is unchanged.");
         break;
-      }
       case "send":
         session.scroll = 0;
         session.status = null;
@@ -675,13 +726,10 @@ export class App {
         this.perform(session, record.item);
         return true;
       }
-      case "edit": {
-        const edited = editInEditor(arg, (fn) => this.screen.suspend(fn));
-        this.keys.flushPending();
-        session.composer.set(edited ?? arg);
-        if (edited === null) session.status = "The editor did not finish; your text is back in the composer.";
+      case "edit":
+        session.composer.set(arg);
+        void this.edit(session, arg, false, "The editor did not finish; your text is back in the composer.");
         return false;
-      }
       case "question": {
         const question = this.roster.question(beeId);
         if (!question) {

@@ -7,6 +7,7 @@ const NOT_EXECUTED = new Set(["daemon_starting", "protocol_mismatch", "local_pee
 export interface KernelExecution {
   readonly answering: boolean;
   readonly first?: Promise<void>;
+  readonly refusal?: string | null;
   execute(key: string, type: string, payload: Record<string, unknown>): Promise<{ ok: true; result: unknown } | { ok: false; code: string; error: string } | { unconfirmed: string } | { lost: string }>;
 }
 

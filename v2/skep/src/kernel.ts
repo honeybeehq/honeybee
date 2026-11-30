@@ -1,7 +1,8 @@
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { KernelExecution } from "./sender.ts";
+import { WsClient } from "./ws.ts";
 
 export const W1_PROTOCOL = "w1/1";
 export const W1_PATH = "/w1";
@@ -10,11 +11,14 @@ export const HELLO_DEADLINE_MS = 300;
 export const OUTCOME_DEADLINE_MS = 125_000;
 export const RECONNECT_MS = 2000;
 export const RESUME_WAIT_MS = 3000;
+export const HEARTBEAT_MS = 2000;
+export const HEARTBEAT_DEADLINE_MS = 1500;
 
 export interface KernelEndpoint {
   port: number;
   token: string;
   pid: number;
+  instanceId: string;
 }
 
 type Frame = Record<string, unknown>;
@@ -24,23 +28,35 @@ export function kernelHome(flag: string | undefined, env: Record<string, string 
   return flag ?? env.APIARY_KERNEL_HOME ?? join(homedir(), ".apiary", "kernel");
 }
 
-export function readEndpoint(home: string, alive: (pid: number) => boolean = processAlive): KernelEndpoint | null {
+export type EndpointRefusal = "missing" | "not_a_plain_file" | "not_yours" | "readable_by_others" | "malformed" | "not_running";
+
+export function readEndpoint(home: string, alive: (pid: number) => boolean = processAlive, uid: number = process.getuid?.() ?? -1): KernelEndpoint | { refused: EndpointRefusal } {
+  const path = join(home, ENDPOINT_FILE);
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    return { refused: "missing" };
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) return { refused: "not_a_plain_file" };
+  if (stat.uid !== uid) return { refused: "not_yours" };
+  if ((stat.mode & 0o077) !== 0) return { refused: "readable_by_others" };
   let record: Partial<KernelEndpoint>;
   try {
-    record = JSON.parse(readFileSync(join(home, ENDPOINT_FILE), "utf8")) as Partial<KernelEndpoint>;
+    record = JSON.parse(readFileSync(path, "utf8")) as Partial<KernelEndpoint>;
   } catch {
-    return null;
+    return { refused: "malformed" };
   }
-  if (!Number.isInteger(record.port) || record.port! < 1 || record.port! > 65535 || typeof record.token !== "string" || !Number.isInteger(record.pid) || record.pid! <= 0) return null;
-  return alive(record.pid!) ? { port: record.port!, token: record.token, pid: record.pid! } : null;
+  if (!Number.isInteger(record.port) || record.port! < 1 || record.port! > 65535 || typeof record.token !== "string" || !Number.isInteger(record.pid) || record.pid! <= 0 || typeof record.instanceId !== "string") return { refused: "malformed" };
+  return alive(record.pid!) ? { port: record.port!, token: record.token, pid: record.pid!, instanceId: record.instanceId } : { refused: "not_running" };
 }
 
 function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+  } catch {
+    return false;
   }
 }
 
@@ -63,15 +79,18 @@ interface Pending {
 }
 
 export class KernelLink implements KernelExecution {
-  private socket: WebSocket | null = null;
+  private client: WsClient | null = null;
   private ready = false;
   private stopped = false;
   private timer: NodeJS.Timeout | null = null;
   private resumeTimer: NodeJS.Timeout | null = null;
+  private beat: NodeJS.Timeout | null = null;
+  private awaitingPong: NodeJS.Timeout | null = null;
   private firstSettled!: () => void;
   readonly first: Promise<void> = new Promise((resolve) => {
     this.firstSettled = resolve;
   });
+  refusal: EndpointRefusal | "no_hello" | "wrong_instance" | "unresponsive" | null = null;
   private readonly pending = new Map<string, Pending>();
   private readonly home: string;
   private readonly onChange: () => void;
@@ -90,21 +109,11 @@ export class KernelLink implements KernelExecution {
     void this.connectSafely();
   }
 
-  private async connectSafely(): Promise<void> {
-    try {
-      await this.connect();
-    } catch {
-      this.firstSettled();
-      this.socket = null;
-      this.lost();
-    }
-  }
-
   stop(): void {
     this.stopped = true;
-    if (this.timer) clearTimeout(this.timer);
-    this.socket?.close();
-    this.socket = null;
+    for (const timer of [this.timer, this.resumeTimer, this.beat, this.awaitingPong]) if (timer) clearTimeout(timer);
+    this.client?.close();
+    this.client = null;
     this.ready = false;
   }
 
@@ -119,16 +128,18 @@ export class KernelLink implements KernelExecution {
       };
       deadline = setTimeout(() => settle({ unconfirmed: "Apiary did not answer within two minutes" }), OUTCOME_DEADLINE_MS);
       this.pending.set(key, { key, message, settle });
-      if (this.ready) this.socket?.send(message);
+      if (this.ready) this.client?.sendText(message);
+      else this.armResume();
     });
   }
 
-  dropPending(key: string): void {
-    this.pending.delete(key);
-  }
-
-  hasPending(key: string): boolean {
-    return this.pending.has(key);
+  private async connectSafely(): Promise<void> {
+    try {
+      await this.connect();
+    } catch {
+      this.firstSettled();
+      this.lost();
+    }
   }
 
   private schedule(): void {
@@ -143,52 +154,78 @@ export class KernelLink implements KernelExecution {
   private async connect(): Promise<void> {
     if (this.stopped) return;
     const endpoint = readEndpoint(this.home);
-    if (!endpoint) {
+    if ("refused" in endpoint) {
+      this.refusal = endpoint.refused;
       this.firstSettled();
       return this.lost();
     }
-    const socket = new WebSocket(`ws://127.0.0.1:${endpoint.port}${W1_PATH}`);
-    this.socket = socket;
-    const opened = await new Promise<boolean>((resolve) => {
-      const deadline = setTimeout(() => resolve(false), HELLO_DEADLINE_MS);
-      socket.addEventListener("open", () => socket.send(JSON.stringify({ type: "hello", protocol: W1_PROTOCOL, token: endpoint.token })));
-      socket.addEventListener("error", () => {
-        clearTimeout(deadline);
-        resolve(false);
-      });
-      socket.addEventListener("close", () => {
-        clearTimeout(deadline);
-        resolve(false);
-      });
-      socket.addEventListener("message", (event) => {
+    let hello: (ok: boolean, instanceId: unknown) => void = () => undefined;
+    const answered = new Promise<{ ok: boolean; instanceId: unknown }>((resolve) => {
+      hello = (ok, instanceId) => resolve({ ok, instanceId });
+    });
+    const client: WsClient = new WsClient({
+      text: (text) => {
         let frame: Frame;
         try {
-          frame = JSON.parse(String(event.data)) as Frame;
+          frame = JSON.parse(text) as Frame;
         } catch {
           return;
         }
         if (!this.ready) {
-          clearTimeout(deadline);
-          resolve(frame.type === "hello" && frame.ok === true);
+          hello(frame.type === "hello" && frame.ok === true, frame.instanceId);
           return;
         }
         this.onFrame(frame);
-      });
+      },
+      pong: () => {
+        if (this.awaitingPong) clearTimeout(this.awaitingPong);
+        this.awaitingPong = null;
+      },
+      close: () => {
+        hello(false, null);
+        if (this.client === client) this.lost();
+      },
     });
-    if (this.socket !== socket) return;
-    this.firstSettled();
+    this.client = client;
+    const opened = await client.open(endpoint.port, W1_PATH, HELLO_DEADLINE_MS);
     if (!opened) {
-      socket.close();
-      return this.lost();
+      this.refusal = "no_hello";
+      this.firstSettled();
+      if (this.client === client) this.lost();
+      return;
     }
+    client.sendText(JSON.stringify({ type: "hello", protocol: W1_PROTOCOL, token: endpoint.token }));
+    const deadline = new Promise<{ ok: boolean; instanceId: unknown }>((resolve) => setTimeout(() => resolve({ ok: false, instanceId: null }), HELLO_DEADLINE_MS));
+    const reply = await Promise.race([answered, deadline]);
+    this.firstSettled();
+    if (this.client !== client) return;
+    if (!reply.ok || reply.instanceId !== endpoint.instanceId) {
+      this.refusal = reply.ok ? "wrong_instance" : "no_hello";
+      client.close();
+      return;
+    }
+    this.refusal = null;
     this.ready = true;
     if (this.resumeTimer) clearTimeout(this.resumeTimer);
     this.resumeTimer = null;
-    socket.addEventListener("close", () => {
-      if (this.socket === socket) this.lost();
-    });
-    for (const pending of this.pending.values()) socket.send(pending.message);
+    for (const pending of this.pending.values()) client.sendText(pending.message);
+    this.heartbeat(client);
     this.onChange();
+  }
+
+  private heartbeat(client: WsClient): void {
+    if (this.beat) clearTimeout(this.beat);
+    this.beat = setTimeout(() => {
+      if (this.client !== client || !this.ready) return;
+      client.ping(Buffer.from(String(Date.now())));
+      this.awaitingPong = setTimeout(() => {
+        if (this.client !== client) return;
+        this.refusal = "unresponsive";
+        client.close();
+      }, HEARTBEAT_DEADLINE_MS);
+      this.heartbeat(client);
+    }, HEARTBEAT_MS);
+    this.beat.unref();
   }
 
   private onFrame(frame: Frame): void {
@@ -200,17 +237,24 @@ export class KernelLink implements KernelExecution {
     }
   }
 
+  private armResume(): void {
+    if (this.pending.size === 0 || this.resumeTimer) return;
+    this.resumeTimer = setTimeout(() => {
+      this.resumeTimer = null;
+      if (this.ready) return;
+      for (const pending of [...this.pending.values()]) pending.settle({ lost: this.refusal === "unresponsive" ? "Apiary stopped responding before it confirmed" : "Apiary stopped answering before it confirmed" });
+    }, RESUME_WAIT_MS);
+  }
+
   private lost(): void {
     const was = this.ready;
     this.ready = false;
-    this.socket = null;
-    if (this.pending.size > 0 && !this.resumeTimer) {
-      this.resumeTimer = setTimeout(() => {
-        this.resumeTimer = null;
-        if (this.ready) return;
-        for (const pending of [...this.pending.values()]) pending.settle({ lost: "Apiary stopped answering before it confirmed" });
-      }, RESUME_WAIT_MS);
-    }
+    this.client = null;
+    if (this.beat) clearTimeout(this.beat);
+    if (this.awaitingPong) clearTimeout(this.awaitingPong);
+    this.beat = null;
+    this.awaitingPong = null;
+    this.armResume();
     if (was) this.onChange();
     this.schedule();
   }
