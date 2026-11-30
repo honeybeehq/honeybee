@@ -1,5 +1,5 @@
 import { resolveBeeIn } from "../../cli/src/main.ts";
-import type { AuditRow, QuestionRow } from "../../core/src/types.ts";
+import type { AuditRow, MailPendingMessage, MailPendingResult, QuestionRow } from "../../core/src/types.ts";
 import { RpcError, type ListResult, type ViewResult } from "../../daemon/src/protocol.ts";
 import { actLabel, keyed, type Act, type ActOutcome } from "./acts.ts";
 import { Composer, composerLines, type ComposerAction } from "./composer.ts";
@@ -13,6 +13,7 @@ import { sessionFrame, stateWord } from "./sessionView.ts";
 import type { Screen } from "./term.ts";
 import { TranscriptFeed, type Row } from "./transcript.ts";
 import { rowLines } from "./transcriptView.ts";
+import { answerFor, cancelTarget, queueStrip, questionStrip } from "./strips.ts";
 
 const VIEW_COALESCE_MS = 50;
 export const APIARY_DOWN = "Apiary is not running. Messages go straight to Honeybee; Inbox, proofs and landing are unavailable.";
@@ -29,6 +30,8 @@ export class SessionState {
   feed: TranscriptFeed | null = null;
   readonly composer = new Composer();
   status: string | null = null;
+  pending: MailPendingMessage[] = [];
+  pendingMore = false;
   readonly beeId: string;
   readonly fromList: boolean;
 
@@ -160,6 +163,7 @@ export class App {
       }
     }
     const session = this.session;
+    if (session && beeIds.includes(session.beeId)) void this.refreshPending(session);
     if (session && beeIds.includes(session.beeId)) {
       const path = this.roster.view(session.beeId)?.bee?.sessionLogPath ?? null;
       if (session.opened && path !== session.logPath) void this.openFeed(session);
@@ -195,7 +199,19 @@ export class App {
     this.session?.feed?.close();
     this.session = new SessionState(beeId, fromList);
     void this.openFeed(this.session);
+    void this.refreshPending(this.session);
     this.draw();
+  }
+
+  private async refreshPending(session: SessionState): Promise<void> {
+    try {
+      const pending = await this.link.request<MailPendingResult>("mail.pending", { beeId: session.beeId, limit: 50 });
+      session.pending = pending.messages;
+      session.pendingMore = pending.hasMore;
+      this.draw();
+    } catch {
+      return;
+    }
   }
 
   private async openFeed(session: SessionState): Promise<void> {
@@ -256,6 +272,8 @@ export class App {
     const title = bee ? `${bee.name}  ${bee.handle ?? bee.id.slice(0, 8)}  ${bee.agent}` : session.beeId;
     const strips: string[] = [];
     if (session.note) strips.push(session.note);
+    strips.push(...questionStrip(question, this.screen.columns));
+    strips.push(...queueStrip(session.pending, session.pendingMore, this.screen.columns));
     if (session.status) strips.push(session.status);
     const composer = composerLines(session.composer, this.screen.columns, `message ${bee?.name ?? "this session"} · /now or /queue sets urgency · Alt-Enter new line`);
     const lane = this.sender.lane === "apiary" ? "via Apiary" : "straight to Honeybee";
@@ -356,8 +374,27 @@ export class App {
         if (edited !== null) session.composer.set(edited);
         return;
       }
+      case "answer": {
+        const question = this.roster.question(beeId);
+        const chosen = answerFor(question, arg);
+        if ("error" in chosen) {
+          session.status = chosen.error;
+          return;
+        }
+        void this.perform(session, { kind: "answer", beeId, questionId: question!.id, answer: chosen.answer });
+        return;
+      }
+      case "cancel": {
+        const target = cancelTarget(session.pending, arg);
+        if ("error" in target) {
+          session.status = target.error;
+          return;
+        }
+        void this.perform(session, { kind: "cancel", beeId, messageId: target.messageId });
+        return;
+      }
       case "help":
-        session.status = "/now /queue /next urgency · /interrupt · /stop /revive /archive · /edit · //text sends a literal slash";
+        session.status = "/now /queue /next urgency · /answer · /cancel <#> · /interrupt · /stop /revive /archive · /edit · //text sends a literal slash";
         return;
       default:
         session.status = `Unknown command /${name}. Start with // to send a message that begins with a slash.`;
@@ -372,6 +409,7 @@ export class App {
     const outcome = await this.sender.run(item);
     session.status = outcomeLine(act, outcome);
     if (outcome.status === "refused" && restore !== undefined && session.composer.empty) session.composer.set(restore);
+    if (act.kind === "send" || act.kind === "cancel") void this.refreshPending(session);
     this.draw();
   }
 }
