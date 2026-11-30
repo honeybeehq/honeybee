@@ -103,7 +103,14 @@ accounts under central credential ownership (see
 - One method: `claude-oauth`. Approve access in your browser, then paste the
   code it shows. This works from a browser on another computer.
 - On macOS the credential lives in the Keychain item for the account home. The
-  vault keeps it as `.credentials.json`.
+  vault keeps it as `.credentials.json`. Honeybee names the item's account the
+  way Claude Code does: `$USER`, or `claude-code-user` when that name has
+  characters other than letters, digits, `.`, `_` and `-`.
+- When Claude rejects a refresh token that the daemon sent, the daemon re-reads
+  the Keychain item (the home's `.credentials.json` when there is no Keychain).
+  If the Claude CLI has rotated the chain since, the daemon uses the newer
+  token: as it is while it is still fresh, otherwise for one more refresh. It
+  never sends a rejected token again, and a rejected retry is final.
 - `hive account credentials …` can make Honeybee the sole owner of the
   account's refresh token (see
   [Credential status](#credential-status-and-central-ownership)). A centrally
@@ -437,7 +444,11 @@ at `/login`.
 The same check applies to an explicit `--account`, allocator claims,
 `bee swap-account` and every runtime start (revive, a send to a stopped bee,
 reconfigure). A start whose account has become unusable is held, with its mail
-still queued, until a login or a lease restores the account.
+still queued, until a login or a lease restores the account. While the account
+is `auth_needed`, the daemon checks its credential again at once, then after
+30 seconds, doubling the wait up to every 15 minutes. A sign-in refreshed
+outside Honeybee therefore releases the start without waiting for the limits
+sweep.
 `--only-account <id>` (repeatable) limits `auto` / `rr` to a list of accounts.
 
 ### A bee stopped with "Not logged in · Please run /login"
