@@ -1,0 +1,201 @@
+import { displayWidth } from "../../cli/src/style.ts";
+import type { KeyEvent } from "./keys.ts";
+
+export type Urgency = "now" | "next" | "idle";
+
+export type ComposerAction =
+  | { type: "send"; text: string; urgency: Urgency }
+  | { type: "command"; name: string; arg: string }
+  | { type: "leave" }
+  | { type: "interrupt" }
+  | { type: "editor" }
+  | { type: "changed" }
+  | { type: "ignored" };
+
+export const ESCAPE_PAIR_MS = 600;
+const URGENCY_COMMANDS: Readonly<Record<string, Urgency>> = { "/now": "now", "/next": "next", "/queue": "idle", "/idle": "idle" };
+
+export class Composer {
+  text = "";
+  cursor = 0;
+  urgency: Urgency = "next";
+  private pasted = false;
+  private lastEscapeAt = -Infinity;
+  private ctrlXAt = -Infinity;
+
+  get empty(): boolean {
+    return this.text.length === 0;
+  }
+
+  set(text: string): void {
+    this.text = text;
+    this.cursor = text.length;
+    this.pasted = true;
+  }
+
+  clear(): void {
+    this.text = "";
+    this.cursor = 0;
+    this.pasted = false;
+  }
+
+  key(event: KeyEvent, now: number): ComposerAction {
+    const afterCtrlX = now - this.ctrlXAt < 1500;
+    this.ctrlXAt = -Infinity;
+    if (event.type !== "key" || event.name !== "escape") this.lastEscapeAt = -Infinity;
+    if (event.type === "paste") {
+      this.insert(event.text);
+      this.pasted = true;
+      return { type: "changed" };
+    }
+    if (event.type === "text") {
+      this.insert(event.text);
+      return { type: "changed" };
+    }
+    switch (event.name) {
+      case "enter":
+        return this.submit();
+      case "newline":
+        this.insert("\n");
+        return { type: "changed" };
+      case "ctrl-c":
+        if (this.empty) return { type: "leave" };
+        this.clear();
+        return { type: "changed" };
+      case "escape":
+        if (now - this.lastEscapeAt <= ESCAPE_PAIR_MS) {
+          this.lastEscapeAt = -Infinity;
+          return { type: "interrupt" };
+        }
+        this.lastEscapeAt = now;
+        return { type: "ignored" };
+      case "ctrl-x":
+        this.ctrlXAt = now;
+        return { type: "ignored" };
+      case "ctrl-e":
+        if (afterCtrlX) return { type: "editor" };
+        this.cursor = this.lineEnd();
+        return { type: "changed" };
+      case "ctrl-a":
+      case "home":
+        this.cursor = this.lineStart();
+        return { type: "changed" };
+      case "end":
+        if (this.empty) return { type: "ignored" };
+        this.cursor = this.lineEnd();
+        return { type: "changed" };
+      case "backspace":
+        if (this.cursor === 0) return { type: "ignored" };
+        this.text = this.text.slice(0, this.cursor - 1) + this.text.slice(this.cursor);
+        this.cursor -= 1;
+        if (this.empty) this.pasted = false;
+        return { type: "changed" };
+      case "delete":
+      case "ctrl-d":
+        if (this.cursor >= this.text.length) return { type: "ignored" };
+        this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + 1);
+        return { type: "changed" };
+      case "left":
+        this.cursor = Math.max(0, this.cursor - 1);
+        return { type: "changed" };
+      case "right":
+        this.cursor = Math.min(this.text.length, this.cursor + 1);
+        return { type: "changed" };
+      case "up":
+      case "down":
+        return this.moveLine(event.name === "up" ? -1 : 1);
+      case "ctrl-u": {
+        const start = this.lineStart();
+        this.text = this.text.slice(0, start) + this.text.slice(this.cursor);
+        this.cursor = start;
+        return { type: "changed" };
+      }
+      case "ctrl-k":
+        this.text = this.text.slice(0, this.cursor) + this.text.slice(this.lineEnd());
+        return { type: "changed" };
+      case "ctrl-w": {
+        const before = this.text.slice(0, this.cursor);
+        const cut = before.replace(/\S+\s*$/, "");
+        this.text = cut + this.text.slice(this.cursor);
+        this.cursor = cut.length;
+        return { type: "changed" };
+      }
+      default:
+        return { type: "ignored" };
+    }
+  }
+
+  private submit(): ComposerAction {
+    const text = this.text;
+    if (text.trim().length === 0) return { type: "ignored" };
+    if (!this.pasted && text.startsWith("/") && !text.startsWith("//")) {
+      const match = /^(\/\S+)\s*([\s\S]*)$/.exec(text.trim())!;
+      const name = match[1]!.toLowerCase();
+      const arg = match[2]!.trim();
+      this.clear();
+      const urgency = URGENCY_COMMANDS[name];
+      if (urgency && arg.length === 0) {
+        this.urgency = urgency;
+        return { type: "changed" };
+      }
+      if (urgency) return { type: "send", text: arg, urgency };
+      return { type: "command", name: name.slice(1), arg };
+    }
+    const body = !this.pasted && text.startsWith("//") ? text.slice(1) : text;
+    const urgency = this.urgency;
+    this.clear();
+    this.urgency = "next";
+    return { type: "send", text: body, urgency };
+  }
+
+  private insert(value: string): void {
+    this.text = this.text.slice(0, this.cursor) + value + this.text.slice(this.cursor);
+    this.cursor += value.length;
+  }
+
+  private lineStart(): number {
+    return this.text.lastIndexOf("\n", this.cursor - 1) + 1;
+  }
+
+  private lineEnd(): number {
+    const end = this.text.indexOf("\n", this.cursor);
+    return end === -1 ? this.text.length : end;
+  }
+
+  private moveLine(direction: -1 | 1): ComposerAction {
+    const start = this.lineStart();
+    const column = this.cursor - start;
+    if (direction === -1) {
+      if (start === 0) return { type: "ignored" };
+      const previousStart = this.text.lastIndexOf("\n", start - 2) + 1;
+      this.cursor = Math.min(previousStart + column, start - 1);
+      return { type: "changed" };
+    }
+    const end = this.lineEnd();
+    if (end >= this.text.length) return { type: "ignored" };
+    const nextEnd = this.text.indexOf("\n", end + 1);
+    this.cursor = Math.min(end + 1 + column, nextEnd === -1 ? this.text.length : nextEnd);
+    return { type: "changed" };
+  }
+}
+
+export const COMPOSER_MAX_ROWS = 6;
+
+export function composerLines(composer: Composer, width: number, placeholder: string): { lines: string[]; cursor: { row: number; col: number } } {
+  const prefix = composer.urgency === "next" ? "› " : composer.urgency === "now" ? "now › " : "queue › ";
+  const room = Math.max(4, width - prefix.length - 1);
+  const logical = composer.text.split("\n");
+  const before = composer.text.slice(0, composer.cursor).split("\n");
+  const cursorLine = before.length - 1;
+  const cursorCol = displayWidth(before[before.length - 1] ?? "");
+  const first = Math.max(0, Math.min(cursorLine - COMPOSER_MAX_ROWS + 1, logical.length - COMPOSER_MAX_ROWS));
+  const shown = logical.slice(first, first + COMPOSER_MAX_ROWS);
+  const shift = Math.max(0, cursorCol - room + 1);
+  const lines = shown.map((line, index) => {
+    const lead = index === 0 && first === 0 ? prefix : " ".repeat(prefix.length);
+    const body = first + index === cursorLine ? [...line].slice(shift).join("") : line;
+    return `${lead}${body}`;
+  });
+  if (composer.empty) lines[0] = `${prefix}\x1b[2m${placeholder}\x1b[0m`;
+  return { lines, cursor: { row: cursorLine - first, col: prefix.length + cursorCol - shift } };
+}

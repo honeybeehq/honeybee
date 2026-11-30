@@ -1,8 +1,12 @@
 import { resolveBeeIn } from "../../cli/src/main.ts";
 import type { AuditRow, QuestionRow } from "../../core/src/types.ts";
 import { RpcError, type ListResult, type ViewResult } from "../../daemon/src/protocol.ts";
+import { actLabel, keyed, type Act, type ActOutcome } from "./acts.ts";
+import { Composer, composerLines, type ComposerAction } from "./composer.ts";
+import { editInEditor } from "./editor.ts";
 import { KeyParser, type KeyEvent } from "./keys.ts";
 import { HivedLink, stateLine, type LinkState } from "./link.ts";
+import { Sender, type KernelExecution } from "./sender.ts";
 import { listFrame } from "./listView.ts";
 import { Roster, refreshFor } from "./roster.ts";
 import { sessionFrame, stateWord } from "./sessionView.ts";
@@ -22,6 +26,8 @@ export class SessionState {
   opened = false;
   logPath: string | null = null;
   feed: TranscriptFeed | null = null;
+  readonly composer = new Composer();
+  status: string | null = null;
   readonly beeId: string;
   readonly fromList: boolean;
 
@@ -59,6 +65,7 @@ export interface AppDeps {
   screen: Screen;
   link: (app: App) => HivedLink;
   transcriptRoot: string;
+  kernel?: KernelExecution | null;
 }
 
 export class App {
@@ -78,11 +85,13 @@ export class App {
   readonly link: HivedLink;
   private readonly screen: Screen;
   private readonly transcriptRoot: string;
+  private readonly sender: Sender;
 
   constructor(deps: AppDeps) {
     this.screen = deps.screen;
     this.transcriptRoot = deps.transcriptRoot;
     this.link = deps.link(this);
+    this.sender = new Sender(this.link, deps.kernel ?? null);
   }
 
   run(session?: string): Promise<number> {
@@ -242,14 +251,17 @@ export class App {
     const title = bee ? `${bee.name}  ${bee.handle ?? bee.id.slice(0, 8)}  ${bee.agent}` : session.beeId;
     const strips: string[] = [];
     if (session.note) strips.push(session.note);
+    if (session.status) strips.push(session.status);
+    const composer = composerLines(session.composer, this.screen.columns, `message ${bee?.name ?? "this session"} · /now or /queue sets urgency · Alt-Enter new line`);
+    const lane = this.sender.lane === "apiary" ? "via Apiary" : "straight to Honeybee";
     return sessionFrame({
       title,
       state: view ? stateWord(view.view, question !== null) : "",
       banners: this.banners(),
       strips,
-      composer: [""],
-      composerCursor: null,
-      hint: "PgUp/PgDn scroll · End follow · Ctrl-C back",
+      composer: composer.lines,
+      composerCursor: composer.cursor,
+      hint: `Enter send ${lane} · Esc Esc interrupt · Ctrl-X Ctrl-E editor · Ctrl-C ${session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"} · /help`,
     }, { lines: session.lines, scroll: session.scroll, more: session.feed?.hasOlder ? "older" : "start" }, this.screen.rows);
   }
 
@@ -279,24 +291,93 @@ export class App {
   }
 
   private onSessionKey(session: SessionState, event: KeyEvent): void {
-    if (event.type !== "key") return;
-    const page = Math.max(1, this.screen.rows - 8);
-    switch (event.name) {
-      case "ctrl-c":
-        return this.closeSession();
-      case "pageup":
+    if (event.type === "key") {
+      const page = Math.max(1, this.screen.rows - 10);
+      if (event.name === "pageup") {
         session.scroll = Math.min(session.lines.length, session.scroll + page);
         if (session.scroll + this.screen.rows >= session.lines.length) void session.feed?.older();
-        break;
-      case "pagedown":
+        return this.draw();
+      }
+      if (event.name === "pagedown") {
         session.scroll = Math.max(0, session.scroll - page);
-        break;
-      case "end":
+        return this.draw();
+      }
+      if (event.name === "end" && session.composer.empty) {
         session.scroll = 0;
+        return this.draw();
+      }
+    }
+    this.onComposerAction(session, session.composer.key(event, Date.now()));
+  }
+
+  private onComposerAction(session: SessionState, action: ComposerAction): void {
+    switch (action.type) {
+      case "leave":
+        return this.closeSession();
+      case "interrupt":
+        void this.perform(session, { kind: "interrupt", beeId: session.beeId });
         break;
-      default:
-        return;
+      case "editor": {
+        const edited = editInEditor(session.composer.text, (fn) => this.screen.suspend(fn));
+        this.keys.flushPending();
+        if (edited !== null) session.composer.set(edited);
+        break;
+      }
+      case "send":
+        session.scroll = 0;
+        void this.perform(session, { kind: "send", beeId: session.beeId, body: action.text, urgency: action.urgency }, action.text);
+        break;
+      case "command":
+        this.command(session, action.name, action.arg);
+        break;
+      case "changed":
+      case "ignored":
+        break;
     }
     this.draw();
   }
+
+  private command(session: SessionState, name: string, arg: string): void {
+    const beeId = session.beeId;
+    switch (name) {
+      case "interrupt":
+      case "stop":
+      case "revive":
+      case "archive":
+        void this.perform(session, { kind: name, beeId });
+        return;
+      case "edit": {
+        const edited = editInEditor(arg, (fn) => this.screen.suspend(fn));
+        if (edited !== null) session.composer.set(edited);
+        return;
+      }
+      case "help":
+        session.status = "/now /queue /next urgency · /interrupt · /stop /revive /archive · /edit · //text sends a literal slash";
+        return;
+      default:
+        session.status = `Unknown command /${name}. Start with // to send a message that begins with a slash.`;
+    }
+  }
+
+  private async perform(session: SessionState, act: Act, restore?: string): Promise<void> {
+    const item = keyed(act);
+    const lane = this.sender.lane === "apiary" ? "Apiary" : "Honeybee";
+    session.status = `Sending ${actLabel(act)} through ${lane}…`;
+    this.draw();
+    const outcome = await this.sender.run(item);
+    session.status = outcomeLine(act, outcome);
+    if (outcome.status === "refused" && restore !== undefined && session.composer.empty) session.composer.set(restore);
+    this.draw();
+  }
+}
+
+export function outcomeLine(act: Act, outcome: ActOutcome): string {
+  const through = outcome.lane === "apiary" ? "through Apiary" : "straight to Honeybee (Apiary is not running)";
+  if (outcome.status === "done") {
+    const id = (outcome.result as { messageId?: unknown } | null)?.messageId;
+    const what = act.kind === "send" && typeof id === "number" ? `message #${id}` : actLabel(act);
+    return `✓ ${what} ${outcome.deduped ? "was already accepted" : "accepted"} ${through}`;
+  }
+  if (outcome.status === "unconfirmed") return `? ${actLabel(act)} not confirmed ${through}: ${outcome.message}`;
+  return `✗ ${actLabel(act)} refused ${through}: ${outcome.message}`;
 }

@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Composer, ESCAPE_PAIR_MS, composerLines } from "../src/composer.ts";
+import type { KeyEvent, KeyName } from "../src/keys.ts";
+
+const key = (name: KeyName): KeyEvent => ({ type: "key", name });
+const text = (value: string): KeyEvent => ({ type: "text", text: value });
+
+function typed(composer: Composer, ...events: KeyEvent[]): ReturnType<Composer["key"]>[] {
+  return events.map((event) => composer.key(event, 1000));
+}
+
+test("Enter sends at next; Alt-Enter adds a line", () => {
+  const composer = new Composer();
+  const actions = typed(composer, text("one"), key("newline"), text("two"), key("enter"));
+  assert.deepEqual(actions.at(-1), { type: "send", text: "one\ntwo", urgency: "next" });
+  assert.equal(composer.empty, true);
+});
+
+test("/now and /queue set the urgency of the next send only", () => {
+  const composer = new Composer();
+  typed(composer, text("/now"), key("enter"));
+  assert.equal(composer.urgency, "now");
+  assert.deepEqual(typed(composer, text("stop that"), key("enter")).at(-1), { type: "send", text: "stop that", urgency: "now" });
+  assert.equal(composer.urgency, "next");
+  assert.deepEqual(typed(composer, text("/queue after this"), key("enter")).at(-1), { type: "send", text: "after this", urgency: "idle" });
+});
+
+test("a pasted slash is text, // escapes a typed slash, other slashes are commands", () => {
+  const composer = new Composer();
+  composer.key({ type: "paste", text: "/Users/trmd/file.ts" }, 0);
+  assert.deepEqual(composer.key(key("enter"), 0), { type: "send", text: "/Users/trmd/file.ts", urgency: "next" });
+  assert.deepEqual(typed(composer, text("//compact"), key("enter")).at(-1), { type: "send", text: "/compact", urgency: "next" });
+  assert.deepEqual(typed(composer, text("/answer 2"), key("enter")).at(-1), { type: "command", name: "answer", arg: "2" });
+});
+
+test("Ctrl-C clears a draft, then leaves", () => {
+  const composer = new Composer();
+  assert.deepEqual(typed(composer, text("draft"), key("ctrl-c")).at(-1), { type: "changed" });
+  assert.equal(composer.empty, true);
+  assert.deepEqual(composer.key(key("ctrl-c"), 0), { type: "leave" });
+});
+
+test("interrupt needs two escapes close together", () => {
+  const composer = new Composer();
+  assert.equal(composer.key(key("escape"), 0).type, "ignored");
+  assert.equal(composer.key(key("escape"), ESCAPE_PAIR_MS + 1).type, "ignored");
+  assert.equal(composer.key(key("escape"), ESCAPE_PAIR_MS + 100).type, "interrupt");
+  composer.key(key("escape"), 5000);
+  composer.key(text("x"), 5001);
+  assert.equal(composer.key(key("escape"), 5002).type, "ignored");
+});
+
+test("Ctrl-X Ctrl-E opens the editor; Ctrl-E alone goes to the line end", () => {
+  const composer = new Composer();
+  typed(composer, text("abc"), key("home"));
+  assert.equal(composer.key(key("ctrl-e"), 0).type, "changed");
+  assert.equal(composer.cursor, 3);
+  composer.key(key("ctrl-x"), 10);
+  assert.equal(composer.key(key("ctrl-e"), 20).type, "editor");
+});
+
+test("cursor moves between lines and the view keeps the cursor line", () => {
+  const composer = new Composer();
+  typed(composer, text("abcdef"), key("newline"), text("xy"), key("up"));
+  assert.equal(composer.cursor, 2);
+  typed(composer, key("down"));
+  assert.equal(composer.cursor, 9);
+  const view = composerLines(composer, 40, "hint");
+  assert.deepEqual(view.lines, ["› abcdef", "  xy"]);
+  assert.deepEqual(view.cursor, { row: 1, col: 4 });
+});

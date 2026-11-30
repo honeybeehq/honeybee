@@ -59,7 +59,7 @@ export function stateLine(state: LinkState): string | null {
     case "connecting":
       return "Connecting to Honeybee…";
     case "restarting":
-      return "Honeybee is restarting. Your text is kept; sending waits until it answers.";
+      return "Honeybee is restarting. Your text is kept; send again when it answers.";
     case "down":
       return `Honeybee is not answering (${state.reason}).`;
     case "mismatch":
