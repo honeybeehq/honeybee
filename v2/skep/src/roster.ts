@@ -1,4 +1,4 @@
-import type { QuestionRow, AuditRow } from "../../core/src/types.ts";
+import type { AuditRow, QuestionRow } from "../../core/src/types.ts";
 import type { SnapshotResult, ViewResult } from "../../daemon/src/protocol.ts";
 
 export type Attention = "question" | "blocked" | "waiting" | "working" | "quiet";
@@ -6,6 +6,27 @@ export type Attention = "question" | "blocked" | "waiting" | "working" | "quiet"
 export const ATTENTION_ORDER: readonly Attention[] = ["question", "blocked", "waiting", "working", "quiet"];
 
 const CAPACITY_FLAG = "resource_blocked";
+
+export interface OpenQuestion {
+  id: string;
+  session: string;
+  text: string;
+  options: string[] | null;
+  asked: number;
+}
+
+export interface Change {
+  kind: string;
+  session: string | null;
+}
+
+export function changes(rows: readonly AuditRow[]): Change[] {
+  return rows.map((row) => ({ kind: row.kind, session: row.beeId }));
+}
+
+export function openQuestions(rows: readonly QuestionRow[]): OpenQuestion[] {
+  return rows.filter((row) => row.status === "open").map((row) => ({ id: row.id, session: row.beeId, text: row.text, options: row.options, asked: row.askedAt }));
+}
 
 export interface RosterEntry {
   beeId: string;
@@ -15,11 +36,11 @@ export interface RosterEntry {
   attention: Attention;
   reason: string | null;
   lastOutputAt: number | null;
-  question: QuestionRow | null;
+  question: OpenQuestion | null;
   view: ViewResult;
 }
 
-export function attentionOf(view: ViewResult, question: QuestionRow | null): { attention: Attention; reason: string | null } {
+export function attentionOf(view: ViewResult, question: OpenQuestion | null): { attention: Attention; reason: string | null } {
   const facts = view.view;
   if (question) return { attention: "question", reason: "asked a question" };
   const flag = facts.flags.find((entry) => entry !== CAPACITY_FLAG);
@@ -47,21 +68,21 @@ export interface RosterRefresh {
   questions: boolean;
 }
 
-export function refreshFor(rows: readonly AuditRow[]): RosterRefresh {
+export function refreshFor(rows: readonly Change[]): RosterRefresh {
   const views = new Set<string>();
   let questions = false;
   for (const row of rows) {
     if (QUESTION_KINDS.test(row.kind)) questions = true;
-    if (row.beeId) views.add(row.beeId);
+    if (row.session) views.add(row.session);
   }
   return { views: [...views], questions };
 }
 
 export class Roster {
   private readonly views = new Map<string, ViewResult>();
-  private readonly openQuestions = new Map<string, QuestionRow>();
+  private readonly questions = new Map<string, OpenQuestion>();
 
-  load(snapshot: Pick<SnapshotResult, "views" | "questions">): void {
+  load(snapshot: { views: SnapshotResult["views"]; questions: readonly OpenQuestion[] }): void {
     this.views.clear();
     for (const view of snapshot.views) if (view.bee && view.bee.lifecycle === "active") this.views.set(view.bee.id, view);
     this.setQuestions(snapshot.questions);
@@ -72,12 +93,11 @@ export class Roster {
     else this.views.set(beeId, view);
   }
 
-  setQuestions(questions: readonly QuestionRow[]): void {
-    this.openQuestions.clear();
+  setQuestions(questions: readonly OpenQuestion[]): void {
+    this.questions.clear();
     for (const question of questions) {
-      if (question.status !== "open") continue;
-      const held = this.openQuestions.get(question.beeId);
-      if (!held || held.askedAt > question.askedAt) this.openQuestions.set(question.beeId, question);
+      const held = this.questions.get(question.session);
+      if (!held || held.asked > question.asked) this.questions.set(question.session, question);
     }
   }
 
@@ -85,8 +105,8 @@ export class Roster {
     return this.views.get(beeId);
   }
 
-  question(beeId: string): QuestionRow | null {
-    return this.openQuestions.get(beeId) ?? null;
+  question(beeId: string): OpenQuestion | null {
+    return this.questions.get(beeId) ?? null;
   }
 
   allViews(): ViewResult[] {

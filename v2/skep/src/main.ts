@@ -4,6 +4,7 @@ import { REEXEC_ENV, currentClient, ownPath, putCarry, reexecDecision, runReexec
 import { writeErr, writeOut } from "./text.ts";
 import { KernelLink, kernelHome } from "./kernel.ts";
 import { HivedLink } from "./link.ts";
+import { changes, openQuestions } from "./roster.ts";
 import { CLIENT_NAME } from "./name.ts";
 import { TtyScreen } from "./term.ts";
 
@@ -84,7 +85,7 @@ export async function runSkep(argv: string[]): Promise<number> {
     dataDir: target.cfg.dataDir,
     link: (self) => new HivedLink(
       { socketPath: target.cfg.socketPath, dataDir: target.cfg.dataDir, caller: callerHelloFor(target, false) },
-      { snapshot: (snapshot) => self.onSnapshot(snapshot.views, snapshot.questions), events: (rows) => self.onEvents(rows), state: (state) => self.onState(state) },
+      { snapshot: (snapshot) => self.onSnapshot(snapshot.views, openQuestions(snapshot.questions)), events: (rows) => self.onEvents(changes(rows)), state: (state) => self.onState(state) },
     ),
   });
   const crash = (error: unknown): void => app?.crash(error);

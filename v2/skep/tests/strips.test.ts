@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { MailPendingMessage, QuestionRow } from "../../core/src/types.ts";
+import type { MailPendingMessage } from "../../core/src/types.ts";
+import type { OpenQuestion } from "../src/roster.ts";
 import { answerFor, cancelTarget, queueStrip, questionStrip } from "../src/strips.ts";
 import { lineText, type Line } from "../src/term.ts";
 
-const question = (options: string[] | null, text = "Ship it?"): QuestionRow => ({ id: "q1", beeId: "b", text, options, status: "open" }) as unknown as QuestionRow;
+const question = (options: string[] | null, text = "Ship it?"): OpenQuestion => ({ id: "q1", session: "b", text, options, asked: 1 });
 const pending = (id: number, urgency = "idle"): MailPendingMessage => ({ id, beeId: "b", body: `note ${id}`, urgency }) as unknown as MailPendingMessage;
 const plain = (lines: Line[]): string[] => lines.map(lineText);
 
