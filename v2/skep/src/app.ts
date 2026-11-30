@@ -1,5 +1,5 @@
 import { resolveBeeIn } from "../../cli/src/main.ts";
-import type { AuditRow, MailPendingMessage, MailPendingResult, QuestionRow } from "../../core/src/types.ts";
+import type { MailPendingMessage, MailPendingResult, QuestionRow } from "../../core/src/types.ts";
 import { RpcError, type ListResult, type ViewResult } from "../../daemon/src/protocol.ts";
 import { actLabel, keyed, type Act, type ActOutcome, type KeyedAct } from "./acts.ts";
 import { Composer, URGENCY_COMMANDS, composerLines, type ComposerAction, type Urgency } from "./composer.ts";
@@ -8,7 +8,7 @@ import { KeyParser, type KeyEvent } from "./keys.ts";
 import { HivedLink, stateLine, type LinkState } from "./link.ts";
 import { Sender, type KernelExecution } from "./sender.ts";
 import { listFrame } from "./listView.ts";
-import { Roster, refreshFor } from "./roster.ts";
+import { Roster, openQuestions, refreshFor, type Change, type OpenQuestion } from "./roster.ts";
 import { fitHint, sessionFrame, stateWord } from "./sessionView.ts";
 import { line, lines, span, type Line, type Screen, type Style } from "./term.ts";
 import { writeErr } from "./text.ts";
@@ -71,8 +71,8 @@ export class SessionState {
   status: string | null = null;
   pending: MailPendingMessage[] = [];
   pendingMore = false;
-  answerBinding: QuestionRow | "none" | null = null;
-  overlay: { question: QuestionRow; lines: Line[]; scroll: number } | null = null;
+  answerBinding: OpenQuestion | "none" | null = null;
+  overlay: { question: OpenQuestion; lines: Line[]; scroll: number } | null = null;
   confirm: { name: string; until: number } | null = null;
   leaveWarnedAt = -Infinity;
   heldReturns: string[] = [];
@@ -321,7 +321,7 @@ export class App {
     this.done(REEXEC_EXIT);
   }
 
-  onSnapshot(views: ViewResult[], questions: QuestionRow[]): void {
+  onSnapshot(views: ViewResult[], questions: OpenQuestion[]): void {
     this.roster.load({ views, questions });
     this.lastLiveAt = Date.now();
     if (this.pendingSession !== null) void this.openNamed(this.pendingSession);
@@ -329,7 +329,7 @@ export class App {
     this.draw();
   }
 
-  onEvents(rows: AuditRow[]): void {
+  onEvents(rows: Change[]): void {
     const refresh = refreshFor(rows);
     for (const beeId of refresh.views) this.dirtyViews.add(beeId);
     if (refresh.questions) this.questionsDirty = true;
@@ -354,7 +354,7 @@ export class App {
     }));
     if (questions) {
       try {
-        this.roster.setQuestions((await this.link.request<{ questions: QuestionRow[] }>("question.list", { open: true })).questions);
+        this.roster.setQuestions(openQuestions((await this.link.request<{ questions: QuestionRow[] }>("question.list", { open: true })).questions));
       } catch {
         this.questionsDirty = true;
       }

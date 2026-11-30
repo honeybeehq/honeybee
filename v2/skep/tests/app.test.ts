@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { QuestionRow } from "../../core/src/types.ts";
+import type { OpenQuestion } from "../src/roster.ts";
 import { RpcError, type ViewResult } from "../../daemon/src/protocol.ts";
 import { App, REEXEC_EXIT } from "../src/app.ts";
 import type { HivedLink } from "../src/link.ts";
@@ -47,13 +47,13 @@ function view(id: string, name = id, facts: Partial<ViewResult["view"]> = {}): V
   } as unknown as ViewResult;
 }
 
-function question(id: string, beeId: string, options: string[] | null = ["yes", "no"], text = `Question ${id}?`): QuestionRow {
-  return { id, beeId, text, options, status: "open", askedAt: 1 } as unknown as QuestionRow;
+function question(id: string, beeId: string, options: string[] | null = ["yes", "no"], text = `Question ${id}?`): OpenQuestion {
+  return { id, session: beeId, text, options, asked: 1 };
 }
 
 type Handler = (verb: string, params: Record<string, unknown>) => unknown;
 
-function boot(handler: Handler, views: ViewResult[], questions: QuestionRow[] = [], session: string | null = views[0]!.bee!.id, extra: Partial<ConstructorParameters<typeof App>[0]> = {}) {
+function boot(handler: Handler, views: ViewResult[], questions: OpenQuestion[] = [], session: string | null = views[0]!.bee!.id, extra: Partial<ConstructorParameters<typeof App>[0]> = {}) {
   const screen = new FakeScreen();
   const calls: Array<{ verb: string; params: Record<string, unknown> }> = [];
   const link = {

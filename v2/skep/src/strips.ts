@@ -1,4 +1,5 @@
-import type { MailPendingMessage, QuestionRow } from "../../core/src/types.ts";
+import type { MailPendingMessage } from "../../core/src/types.ts";
+import type { OpenQuestion } from "./roster.ts";
 import { line, type Line } from "./term.ts";
 import { clipCells } from "./text.ts";
 import { clean, wrapText } from "./transcriptView.ts";
@@ -22,7 +23,7 @@ export function queueStrip(messages: readonly MailPendingMessage[], hasMore: boo
   return out;
 }
 
-export function questionLines(question: QuestionRow, width: number): string[] {
+export function questionLines(question: OpenQuestion, width: number): string[] {
   const room = Math.max(20, width - 2);
   return [
     ...wrapText(question.text, room),
@@ -30,7 +31,7 @@ export function questionLines(question: QuestionRow, width: number): string[] {
   ];
 }
 
-export function questionStrip(question: QuestionRow | null, width: number, maxLines: number): Line[] {
+export function questionStrip(question: OpenQuestion | null, width: number, maxLines: number): Line[] {
   if (!question) return [];
   const room = Math.max(20, width - 2);
   const text = wrapText(question.text, room);
@@ -41,7 +42,7 @@ export function questionStrip(question: QuestionRow | null, width: number, maxLi
   return [...shown.map((text, index) => line(`${index === 0 ? "? " : "  "}${text}`, "yellow")), ...options.map((text) => line(`  ${text}`, "yellow")), line(`  ${hint}`, "dim")];
 }
 
-export function answerFor(question: QuestionRow | null, arg: string): { answer: string } | { error: string } {
+export function answerFor(question: OpenQuestion | null, arg: string): { answer: string } | { error: string } {
   if (!question) return { error: "This session has no open question." };
   const text = arg.trim();
   if (text.length === 0) return { error: "Say what to answer: /answer #<n> or /answer <words>." };
