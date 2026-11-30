@@ -1,5 +1,6 @@
 import { callerHelloFor, resolveDaemonTarget } from "../../cli/src/target.ts";
-import { App } from "./app.ts";
+import { App, REEXEC_EXIT } from "./app.ts";
+import { REEXEC_ENV, currentClient, ownPath, reexecDecision, runReexec } from "./reexec.ts";
 import { KernelLink, kernelHome } from "./kernel.ts";
 import { HivedLink } from "./link.ts";
 import { CLIENT_NAME } from "./name.ts";
@@ -61,12 +62,20 @@ export async function runSkep(argv: string[]): Promise<number> {
     return 2;
   }
   const target = resolveDaemonTarget({ ...(parsed.dataDir ? { dataDirFlag: parsed.dataDir } : {}), ...(parsed.socket ? { socketFlag: parsed.socket } : {}) });
+  const own = ownPath();
+  let reexecTarget: string | null = null;
   let app: App | null = null;
   const kernel = new KernelLink(kernelHome(parsed.kernelHome), () => app?.draw());
   kernel.start();
   app = new App({
     screen: new TtyScreen(),
     kernel,
+    onMismatch: () => {
+      const decision = reexecDecision(currentClient(target.cfg.dataDir), own, process.env[REEXEC_ENV]);
+      if (decision.action === "stay") return false;
+      reexecTarget = decision.target;
+      return true;
+    },
     transcriptRoot: target.cfg.transcriptSegments.storeDir,
     link: (self) => new HivedLink(
       { socketPath: target.cfg.socketPath, dataDir: target.cfg.dataDir, caller: callerHelloFor(target, false) },
@@ -75,5 +84,6 @@ export async function runSkep(argv: string[]): Promise<number> {
   });
   const code = await app.run(parsed.session);
   kernel.stop();
+  if (code === REEXEC_EXIT && reexecTarget !== null) return runReexec(reexecTarget, argv, own);
   return code;
 }
