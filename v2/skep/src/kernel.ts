@@ -48,6 +48,7 @@ export function outcomeOf(frame: Frame): Outcome | null {
   if (frame.type !== "outcome") return null;
   if (frame.phase === "held") return { unconfirmed: `held by Apiary (${String(frame.reason)})` };
   if (frame.phase !== "executed" && frame.phase !== "recorded") return null;
+  if (frame.ok !== true && frame.ambiguous === true) return { unconfirmed: typeof frame.error === "string" ? frame.error : "Apiary could not say whether it happened" };
   if (frame.ok === true) {
     if (typeof frame.unconfirmed === "string") return { unconfirmed: frame.unconfirmed };
     return { ok: true, result: frame.result };

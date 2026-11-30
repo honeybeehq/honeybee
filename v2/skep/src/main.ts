@@ -1,6 +1,7 @@
 import { callerHelloFor, resolveDaemonTarget } from "../../cli/src/target.ts";
 import { App, REEXEC_EXIT } from "./app.ts";
-import { REEXEC_ENV, currentClient, ownPath, reexecDecision, runReexec } from "./reexec.ts";
+import { REEXEC_ENV, currentClient, ownPath, putCarry, reexecDecision, runReexec, takeCarry } from "./reexec.ts";
+import { writeErr, writeOut } from "./text.ts";
 import { KernelLink, kernelHome } from "./kernel.ts";
 import { HivedLink } from "./link.ts";
 import { CLIENT_NAME } from "./name.ts";
@@ -46,35 +47,38 @@ export async function runSkep(argv: string[]): Promise<number> {
   try {
     parsed = parseArgs(argv);
   } catch (error) {
-    process.stderr.write(`${CLIENT_NAME}: ${error instanceof Error ? error.message : String(error)}\n${USAGE}\n`);
+    writeErr(`${CLIENT_NAME}: ${error instanceof Error ? error.message : String(error)}\n${USAGE}`);
     return 2;
   }
   if ("help" in parsed) {
-    process.stdout.write(`${USAGE}\n`);
+    writeOut(USAGE);
     return 0;
   }
   if ("version" in parsed) {
-    process.stdout.write(`${CLIENT_NAME} 0.0.1\n`);
+    writeOut(`${CLIENT_NAME} 0.0.1`);
     return 0;
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    process.stderr.write(`${CLIENT_NAME}: needs a terminal; use hive for scripts\n`);
+    writeErr(`${CLIENT_NAME}: needs a terminal; use hive for scripts`);
     return 2;
   }
   const target = resolveDaemonTarget({ ...(parsed.dataDir ? { dataDirFlag: parsed.dataDir } : {}), ...(parsed.socket ? { socketFlag: parsed.socket } : {}) });
   const own = ownPath();
   let reexecTarget: string | null = null;
+  let reexecReason = "";
   let app: App | null = null;
   const kernel = new KernelLink(kernelHome(parsed.kernelHome), () => app?.draw());
   kernel.start();
   app = new App({
     screen: new TtyScreen(),
     kernel,
+    carry: takeCarry(process.env),
     onMismatch: () => {
       const decision = reexecDecision(currentClient(target.cfg.dataDir), own, process.env[REEXEC_ENV]);
-      if (decision.action === "stay") return false;
+      if (decision.action === "stay") return { restart: false, reason: `skep stays on this client: ${decision.reason}` };
       reexecTarget = decision.target;
-      return true;
+      reexecReason = "Honeybee was updated, so skep restarted into the client that came with it.";
+      return { restart: true, reason: reexecReason };
     },
     transcriptRoot: target.cfg.transcriptSegments.storeDir,
     link: (self) => new HivedLink(
@@ -87,6 +91,6 @@ export async function runSkep(argv: string[]): Promise<number> {
   process.on("unhandledRejection", crash);
   const code = await app.run(parsed.session);
   kernel.stop();
-  if (code === REEXEC_EXIT && reexecTarget !== null) return runReexec(reexecTarget, argv, own);
+  if (code === REEXEC_EXIT && reexecTarget !== null) return runReexec(reexecTarget, argv, own, putCarry(app.carry(reexecReason)));
   return code;
 }

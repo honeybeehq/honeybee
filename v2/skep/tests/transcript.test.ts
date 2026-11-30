@@ -8,6 +8,7 @@ import { compressSegment, encodeProjectedSegment, lineDigest } from "../../core/
 import type { TranscriptSegmentCursorRow } from "../../core/src/types.ts";
 import { LogTail, NO_CURSOR_TAIL_BYTES, decodeSegmentRows, tailStart } from "../src/transcript.ts";
 import { TranscriptRenderer, clean, eventLines, wrapText } from "../src/transcriptView.ts";
+import { lineText, type Line } from "../src/term.ts";
 
 const user = (text: string): string => JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text }] } });
 const assistant = (text: string): string => JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
@@ -83,10 +84,10 @@ test("tool calls and shell commands render as one line each", () => {
   assert.deepEqual(eventLines({ kind: "token_usage", ts: "t", usage: {} } as never, 80), []);
 });
 
-const plain = (lines: string[]): string[] => lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+const plain = (lines: Line[]): string[] => lines.map(lineText);
 
 test("session text cannot drive the terminal", () => {
-  assert.equal(clean("a\x1b[2J\x1b]0;title\x07b\x1b[31mc\x07\x00d"), "abcd");
+  assert.equal(clean("a\x1b[2J\x1b]0;title\x07b\x1b[31mc\x07\x00d\u200e\u200f\u061c"), "abcd");
   assert.equal(clean("x\r\ny\tz"), "x\ny  z");
 });
 
@@ -132,5 +133,6 @@ test("diffs show coloured lines with a way to see all", () => {
   const diff = ["--- a/x", "+++ b/x", ...Array.from({ length: 12 }, (_, i) => `+add ${i}`)].join("\n");
   const lines = plain(new TranscriptRenderer({ width: 80, expanded: false }).event({ kind: "file_edit", ts: "t", files: [{ path: "x", diff }] }));
   assert.equal(lines[0], "  ✎ x");
+  assert.equal(new TranscriptRenderer({ width: 80, expanded: false }).safeEvent(new Proxy({ kind: "tool_call" }, { get: (target, key) => { if (key === "kind") return "tool_call"; throw new Error("bad"); } }) as never).length, 1);
   assert.match(lines.at(-1)!, /6 more lines/);
 });

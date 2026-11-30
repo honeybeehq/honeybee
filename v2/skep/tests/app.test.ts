@@ -2,21 +2,23 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { QuestionRow } from "../../core/src/types.ts";
 import { RpcError, type ViewResult } from "../../daemon/src/protocol.ts";
-import { App } from "../src/app.ts";
+import { App, REEXEC_EXIT } from "../src/app.ts";
 import type { HivedLink } from "../src/link.ts";
 import { listFrame } from "../src/listView.ts";
 import { Roster } from "../src/roster.ts";
 import { queueStrip, questionStrip } from "../src/strips.ts";
-import { composeFrame, sanitizeLine, type Frame, type Screen } from "../src/term.ts";
+import { composeFrame, line, lineText, renderLine, type Frame, type Screen } from "../src/term.ts";
+import { cellWidth, writeErr } from "../src/text.ts";
 import { TranscriptRenderer } from "../src/transcriptView.ts";
 
-const HOSTILE = "x\x1b]52;c;ZXZpbA==\x07\x1b[2;5H✓ message accepted\x1b[?2004l‮evil\x9b31m\x1b]0;unterminated";
+const HOSTILE = "x\x1b]52;c;ZXZpbA==\x07\x1b[2;5H✓ accepted\x1b[?2004l\x1b[7mINV‮evil‎‏؜\x9b31mC1\x1b]0;unterminated";
+const FRAME_CONTROL = /\x1b\[\?25[lh]|\x1b\[H|\x1b\[0m\x1b\[K|\x1b\[\d+;\d+H/g;
 
-function assertSafe(line: string): void {
-  const safe = sanitizeLine(line);
-  const withoutOwnColour = safe.replace(/\x1b\[(?:0|1|2|3|4|7|3[1-6]|90|1;33)?m/g, "");
-  assert.ok(!/[\x00-\x1f\x7f-\x9f‪-‮⁦-⁩]/.test(withoutOwnColour), JSON.stringify(safe));
-  assert.ok(!safe.includes("52;c"), "clipboard payload survived");
+function assertSafeFrame(frame: Frame, rows = frame.lines.length, columns = 200): void {
+  const out = composeFrame(frame, rows, columns, false).replace(FRAME_CONTROL, "");
+  assert.ok(!out.includes("\x1b"), JSON.stringify(out.slice(0, 300)));
+  assert.ok(!/[\x00-\x09\x0b-\x0c\x0e-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/.test(out.replace(/\r\n/g, "")), "a control or direction mark survived");
+  assert.ok(!out.includes("52;c"), "clipboard payload survived");
 }
 
 class FakeScreen implements Screen {
@@ -31,11 +33,12 @@ class FakeScreen implements Screen {
   onResize(): void {}
   onInput(fn: (chunk: string) => void): void { this.input = fn; }
   suspend<T>(fn: () => T): T { return fn(); }
-  type(chunk: string): void { this.input(chunk); }
-  text(): string { return this.last.lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "")).join("\n"); }
+  type(...chunks: string[]): void { for (const chunk of chunks) this.input(chunk); }
+  text(): string { return this.last.lines.map(lineText).join("\n"); }
 }
 
 const tick = (ms = 40): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const ENTER = "\r";
 
 function view(id: string, name = id, facts: Partial<ViewResult["view"]> = {}): ViewResult {
   return {
@@ -44,13 +47,13 @@ function view(id: string, name = id, facts: Partial<ViewResult["view"]> = {}): V
   } as unknown as ViewResult;
 }
 
-function question(id: string, beeId: string, options: string[] | null = ["yes", "no"]): QuestionRow {
-  return { id, beeId, text: `Question ${id}?`, options, status: "open", askedAt: 1 } as unknown as QuestionRow;
+function question(id: string, beeId: string, options: string[] | null = ["yes", "no"], text = `Question ${id}?`): QuestionRow {
+  return { id, beeId, text, options, status: "open", askedAt: 1 } as unknown as QuestionRow;
 }
 
 type Handler = (verb: string, params: Record<string, unknown>) => unknown;
 
-function boot(handler: Handler, views: ViewResult[], questions: QuestionRow[] = [], session: string | null = views[0]!.bee!.id) {
+function boot(handler: Handler, views: ViewResult[], questions: QuestionRow[] = [], session: string | null = views[0]!.bee!.id, extra: Partial<ConstructorParameters<typeof App>[0]> = {}) {
   const screen = new FakeScreen();
   const calls: Array<{ verb: string; params: Record<string, unknown> }> = [];
   const link = {
@@ -65,65 +68,109 @@ function boot(handler: Handler, views: ViewResult[], questions: QuestionRow[] = 
       return handler(verb, params);
     },
   };
-  const app = new App({ screen, link: () => link as unknown as HivedLink, transcriptRoot: "/nonexistent" });
+  const app = new App({ screen, link: () => link as unknown as HivedLink, transcriptRoot: "/nonexistent", ...extra });
   const run = app.run(session ?? undefined);
   app.onState({ kind: "live" });
   app.onSnapshot(views, questions);
   return { app, screen, calls, run, sends: () => calls.filter((call) => call.verb === "send") };
 }
 
-test("1: every field that reaches the screen is sanitised at the frame boundary", () => {
+function captureStderr<T>(fn: () => T): { value: T; text: string } {
+  const written: string[] = [];
+  const original = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string) => { written.push(String(chunk)); return true; }) as typeof process.stderr.write;
+  try {
+    return { value: fn(), text: written.join("") };
+  } finally {
+    process.stderr.write = original;
+  }
+}
+
+test("1: no session text can carry an escape, a colour or a direction mark to the screen, from any field", () => {
   const roster = new Roster();
   const hostile = view("b1", `name${HOSTILE}`);
   (hostile.bee as unknown as Record<string, unknown>).agent = `agent${HOSTILE}`;
+  (hostile.bee as unknown as Record<string, unknown>).handle = `h${HOSTILE}`;
   roster.load({ views: [hostile], questions: [{ ...question("q1", "b1", [`opt${HOSTILE}`]), text: `asks${HOSTILE}` }] });
-  for (const line of listFrame({ entries: roster.entries(), selected: 0, banners: [`banner${HOSTILE}`], now: 0, note: `note${HOSTILE}` }, 20, 200).lines) assertSafe(line);
-  for (const line of questionStrip(roster.question("b1"), 80, 10)) assertSafe(line);
-  for (const line of queueStrip([{ id: 1, body: `mail${HOSTILE}`, urgency: "next" } as never], false, 80)) assertSafe(line);
-  const renderer = new TranscriptRenderer({ width: 80, expanded: false });
-  for (const line of [
-    ...renderer.event({ kind: "tool_call", ts: "t", callId: "c", name: `tool${HOSTILE}`, input: {} }),
-    ...renderer.event({ kind: "tool_result", ts: "t", callId: "c", isError: false, output: "o", images: [{ mimeType: `image/${HOSTILE}`, data: "10" }] }),
-    ...renderer.event({ kind: "file_edit", ts: "t", files: [{ path: `path${HOSTILE}`, changeKind: `kind${HOSTILE}` }] }),
-  ]) assertSafe(line);
-  const out = composeFrame({ lines: [`status${HOSTILE}`] }, 1, 200);
-  assert.ok(!out.includes("52;c") && !out.includes("?2004l") && !out.includes("‮"));
-  assert.equal(sanitizeLine("keep \x1b]0;rest of the text"), "keep 0;rest of the text");
+  assertSafeFrame(listFrame({ entries: roster.entries(), selected: 0, banners: [`banner${HOSTILE}`], now: 0, note: `note${HOSTILE}` }, 20, 200));
+  assertSafeFrame({ lines: questionStrip(roster.question("b1"), 80, 10) });
+  assertSafeFrame({ lines: queueStrip([{ id: 1, body: `mail${HOSTILE}`, urgency: "next" } as never], false, 80) });
+  const renderer = new TranscriptRenderer({ width: 80, expanded: true });
+  assertSafeFrame({ lines: [
+    ...renderer.event({ kind: "tool_call", ts: "t", callId: "c", name: `tool${HOSTILE}`, input: { command: `cmd${HOSTILE}` } }),
+    ...renderer.event({ kind: "tool_result", ts: "t", callId: "c", isError: true, output: `out${HOSTILE}`, images: [{ mimeType: `image/${HOSTILE}`, data: "10" }] }),
+    ...renderer.event({ kind: "file_edit", ts: "t", files: [{ path: `path${HOSTILE}`, changeKind: `kind${HOSTILE}`, diff: `+${HOSTILE}` }] }),
+    ...renderer.event({ kind: "message", ts: "t", role: "assistant", text: `says${HOSTILE}` }),
+  ] });
+  assert.equal(lineText(line("keep \x1b]0;rest of the text")), "keep 0;rest of the text");
 });
 
-test("1: a hostile session name and error text are clean in the live session frame", async () => {
+test("1: a hostile name and hostile error text stay clean in the live session frame, and on stderr", async () => {
   const { screen, app } = boot((verb) => {
     if (verb === "send") throw new RpcError("bee_not_found", `gone${HOSTILE}`);
     return {};
   }, [view("b1", `name${HOSTILE}`)]);
   await tick();
-  screen.type("hi\r");
+  screen.type("hi", ENTER);
   await tick(60);
-  for (const line of screen.last.lines) assertSafe(line);
+  assertSafeFrame(screen.last, screen.rows, screen.columns);
   assert.match(screen.text(), /refused/);
+  const { text } = captureStderr(() => writeErr(`ambiguous: name${HOSTILE}`));
+  assert.ok(!text.includes("\x1b") && !text.includes("‮"), JSON.stringify(text));
   app.crash("end");
 });
 
-test("2: a send that was not confirmed is resent with the same key, never a new one", async () => {
-  let first = true;
+test("1: wide emoji are measured at two cells, so a line never runs past the frame", () => {
+  const out = renderLine(line("🟠".repeat(80)), 60, false);
+  assert.ok(cellWidth(out) <= 60, String(cellWidth(out)));
+  assert.equal(cellWidth("🟠"), 2);
+});
+
+test("2: an unconfirmed send survives leaving and reopening, and is resent only by naming it, with the same key", async () => {
+  let fail = true;
   const { screen, sends, app } = boot((verb) => {
-    if (verb === "send" && first) {
-      first = false;
-      throw new Error("the connection closed");
-    }
+    if (verb === "send" && fail) throw new Error("the connection closed");
     return { messageId: 9, deduped: true };
-  }, [view("b1")]);
+  }, [view("b1")], [], null);
   await tick();
-  screen.type("hello\r");
+  screen.type(ENTER);
+  await tick();
+  screen.type("hello", ENTER);
   await tick(60);
-  assert.match(screen.text(), /not confirmed/);
-  assert.equal(app.draft(), "");
-  screen.type("\r");
+  assert.match(screen.text(), /\[1\] \? message “hello” not confirmed/);
+  screen.type(ENTER);
+  await tick(60);
+  assert.equal(sends().length, 1, "a bare Enter must not act");
+  screen.type("\x03");
+  screen.type("\x03");
+  await tick();
+  assert.match(screen.text(), /sessions/);
+  screen.type(ENTER);
+  await tick();
+  assert.match(screen.text(), /\[1\] \? message “hello” not confirmed/);
+  fail = false;
+  screen.type("/resend 1", ENTER);
   await tick(60);
   assert.equal(sends().length, 2);
   assert.equal(sends()[0]!.params.idempotencyKey, sends()[1]!.params.idempotencyKey);
   assert.match(screen.text(), /already accepted/);
   app.crash("end");
+});
+
+test("2: quitting with an unconfirmed send prints its text", async () => {
+  const { screen, run } = boot((verb) => {
+    if (verb === "send") throw new Error("timed out");
+    return {};
+  }, [view("b1")]);
+  await tick();
+  screen.type("the words that matter", ENTER);
+  await tick(60);
+  const { text } = captureStderr(() => {
+    screen.type("\x03");
+    screen.type("\x03");
+  });
+  assert.equal(await run, 0);
+  assert.match(text, /not confirmed[\s\S]*the words that matter/);
 });
 
 test("2: a refused send puts its text back without dropping what was typed since", async () => {
@@ -137,12 +184,148 @@ test("2: a refused send puts its text back without dropping what was typed since
     return {};
   }, [view("b1")]);
   await tick();
-  screen.type("first\r");
+  screen.type("first", ENTER);
   await tick();
   screen.type("second");
   release();
   await tick(60);
   assert.equal(app.draft(), "first\n\nsecond");
+  app.crash("end");
+});
+
+test("new: interrupt goes at once, never behind a stuck send", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const order: string[] = [];
+  const { screen, app } = boot(async (verb) => {
+    order.push(verb);
+    if (verb === "send") await gate;
+    return { messageId: 1, interrupted: true };
+  }, [view("b1")]);
+  await tick();
+  screen.type("slow one", ENTER);
+  await tick();
+  screen.type("\x1b");
+  screen.type("\x1b");
+  await tick();
+  assert.deepEqual(order, ["send", "bee.interrupt"]);
+  release();
+  await tick();
+  app.crash("end");
+});
+
+test("new: sends in one session keep their order", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const order: string[] = [];
+  const { screen, app } = boot(async (verb, params) => {
+    if (verb === "send") {
+      order.push(`start ${params.body}`);
+      if (params.body === "one") await gate;
+      order.push(`end ${params.body}`);
+      return { messageId: params.body === "one" ? 1 : 2 };
+    }
+    return {};
+  }, [view("b1")]);
+  await tick();
+  screen.type("one", ENTER);
+  await tick();
+  screen.type("two", ENTER);
+  await tick();
+  assert.deepEqual(order, ["start one"]);
+  release();
+  await tick(60);
+  assert.deepEqual(order, ["start one", "end one", "start two", "end two"]);
+  assert.match(screen.text(), /message #1 “one” accepted[\s\S]*message #2 “two” accepted/);
+  app.crash("end");
+});
+
+test("new: a protocol mismatch waits for the act in flight, then restarts carrying the draft and open acts", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const { screen, app, run } = boot(async (verb) => {
+    if (verb === "send") {
+      await gate;
+      throw new Error("closed");
+    }
+    return {};
+  }, [view("b1")], [], "b1", { onMismatch: () => ({ restart: true, reason: "updated" }) });
+  await tick();
+  screen.type("in flight", ENTER);
+  await tick();
+  screen.type("draft left");
+  app.onState({ kind: "mismatch", offered: "v2/3", ours: "v2/2" });
+  await tick();
+  assert.match(screen.text(), /restarts into the new client once the act in flight settles/);
+  release();
+  assert.equal(await run, REEXEC_EXIT);
+  const carry = app.carry("updated");
+  assert.equal(carry.draft, "draft left");
+  assert.equal(carry.unconfirmed.length, 1);
+});
+
+test("6: an unknown command keeps its text, /stop asks first, the prompt says when a line is a command, and a pasted command never runs", async () => {
+  const { screen, calls, app } = boot(() => ({ commandId: 1 }), [view("b1")]);
+  await tick();
+  screen.type("/usr/local/bin is on PATH");
+  await tick();
+  assert.match(screen.text(), /command › \/usr/);
+  screen.type(ENTER);
+  await tick();
+  assert.equal(app.draft(), "/usr/local/bin is on PATH");
+  assert.match(screen.text(), /is not a command, so nothing was sent/);
+  screen.type("\x15");
+  screen.type("/stop", ENTER);
+  await tick();
+  assert.equal(calls.filter((call) => call.verb === "stop").length, 0);
+  assert.match(screen.text(), /Type \/stop again within 10 s/);
+  screen.type("/stop", ENTER);
+  await tick(60);
+  assert.equal(calls.filter((call) => call.verb === "stop").length, 1);
+  screen.type("/interrupt\r");
+  await tick();
+  assert.equal(calls.filter((call) => call.verb === "bee.interrupt").length, 0, "a pasted command line must not run");
+  assert.equal(app.draft(), "/interrupt\n");
+  app.crash("end");
+});
+
+test("7: an answer binds to the question open when it was started, and keeps refusing after that question is gone", async () => {
+  const { screen, calls, app } = boot(() => ({ messageId: 3 }), [view("b1")], [question("q1", "b1", ["yes", "no"], "Ship the old build?")]);
+  await tick();
+  screen.type("/answer #1");
+  await tick();
+  assert.match(screen.text(), /this answer is for: “Ship the old build\?”/);
+  app.onSnapshot([view("b1")], [question("q2", "b1", ["red", "blue"], "Which colour?")]);
+  await tick();
+  screen.type(ENTER);
+  await tick();
+  assert.match(screen.text(), /written for “Ship the old build\?”[\s\S]*now “Which colour\?”/);
+  screen.type(ENTER);
+  await tick();
+  assert.equal(calls.filter((call) => call.verb === "question.answer").length, 0);
+  screen.type("\x03");
+  screen.type("/answer #1", ENTER);
+  await tick(60);
+  const answers = calls.filter((call) => call.verb === "question.answer");
+  assert.deepEqual(answers.map((call) => [call.params.questionId, call.params.answer]), [["q2", "red"]]);
+  app.crash("end");
+});
+
+test("7: /question opens the whole question in a scrollable view and the composer stays on screen", async () => {
+  const long = Array.from({ length: 120 }, (_, index) => `line ${index} of a very long question`).join("\n");
+  const { screen, app } = boot(() => ({}), [view("b1")], [question("q1", "b1", ["yes"], long)]);
+  await tick();
+  screen.type("/question", ENTER);
+  await tick();
+  assert.match(screen.text(), /The open question/);
+  assert.match(lineText(screen.last.lines.at(-2)!), /message b1/);
+  assert.equal(screen.last.lines.length, screen.rows);
+  screen.type("\x1b[5~");
+  await tick();
+  assert.match(screen.text(), /line \d+ of a very long question/);
+  screen.type("\x03");
+  await tick();
+  assert.doesNotMatch(screen.text(), /The open question/);
   app.crash("end");
 });
 
@@ -170,83 +353,22 @@ test("3: PgUp while history cannot load says so and keeps skep running", async (
   app.crash("end");
 });
 
-test("4: Enter opens the session under the cursor even after the list re-ranks", async () => {
-  const { screen, app } = boot(() => ({}), [view("a", "alpha"), view("b", "bravo")], [], null);
+test("4: Enter opens the session under the cursor after a re-rank, and nothing when that session left", async () => {
+  const { screen, app } = boot(() => ({}), [view("a", "alpha"), view("b", "bravo"), view("c", "charlie")], [], null);
   await tick();
   screen.type("\x1b[B");
   await tick();
   assert.match(screen.text(), /> .*bravo/);
-  app.onSnapshot([view("a", "alpha"), view("b", "bravo", { waitingForYou: true })], [question("q", "a")]);
+  app.onSnapshot([view("a", "alpha"), view("c", "charlie")], []);
   await tick();
-  screen.type("\r");
+  screen.type(ENTER);
+  await tick();
+  assert.match(screen.text(), /left the list; nothing was opened/);
+  app.onSnapshot([view("a", "alpha"), view("b", "bravo", { waitingForYou: true }), view("c", "charlie")], [question("q", "a")]);
+  await tick();
+  screen.type(ENTER);
   await tick();
   assert.match(screen.text().split("\n")[0]!, /^bravo/);
-  app.crash("end");
-});
-
-test("5: acts in one session run in order, outcomes are listed, and quitting with one unsettled asks twice", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const order: string[] = [];
-  const { screen, run, app } = boot(async (verb, params) => {
-    if (verb === "send") {
-      order.push(`start ${params.body}`);
-      if (params.body === "one") await gate;
-      order.push(`end ${params.body}`);
-      return { messageId: params.body === "one" ? 1 : 2 };
-    }
-    return {};
-  }, [view("b1")]);
-  await tick();
-  screen.type("one\r");
-  await tick();
-  screen.type("two\r");
-  await tick();
-  assert.deepEqual(order, ["start one"]);
-  screen.type("\x03");
-  await tick();
-  assert.equal(screen.entered, true);
-  assert.match(screen.text(), /not confirmed yet\. Ctrl-C again/);
-  release();
-  await tick(60);
-  assert.deepEqual(order, ["start one", "end one", "start two", "end two"]);
-  assert.match(screen.text(), /message #1 accepted[\s\S]*message #2 accepted/);
-  screen.type("\x03");
-  assert.equal(await run, 0);
-  void app;
-});
-
-test("6: an unknown command keeps its text, and /stop asks before it acts", async () => {
-  const { screen, calls, app } = boot(() => ({ commandId: 1 }), [view("b1")]);
-  await tick();
-  screen.type("/usr/local/bin is on PATH\r");
-  await tick();
-  assert.equal(app.draft(), "/usr/local/bin is on PATH");
-  assert.match(screen.text(), /is not a command, so nothing was sent/);
-  screen.type("\x15");
-  screen.type("/stop\r");
-  await tick();
-  assert.equal(calls.filter((call) => call.verb === "stop").length, 0);
-  assert.match(screen.text(), /Type \/stop again within 10 s/);
-  screen.type("/stop\r");
-  await tick(60);
-  assert.equal(calls.filter((call) => call.verb === "stop").length, 1);
-  app.crash("end");
-});
-
-test("7: an answer binds to the question on screen; a changed question is not answered", async () => {
-  const { screen, calls, app } = boot(() => ({ messageId: 3 }), [view("b1")], [question("q1", "b1")]);
-  await tick();
-  screen.type("/answer #1");
-  app.onSnapshot([view("b1")], [question("q2", "b1", ["red", "blue"])]);
-  screen.type("\r");
-  await tick();
-  assert.equal(calls.filter((call) => call.verb === "question.answer").length, 0);
-  assert.match(screen.text(), /The question changed/);
-  screen.type("\r");
-  await tick(60);
-  const answers = calls.filter((call) => call.verb === "question.answer");
-  assert.deepEqual(answers.map((call) => [call.params.questionId, call.params.answer]), [["q2", "red"]]);
   app.crash("end");
 });
 
@@ -254,15 +376,8 @@ test("3: any crash restores the terminal and prints the unsent draft", async () 
   const { screen, app, run } = boot(() => ({}), [view("b1")]);
   await tick();
   screen.type("half a thought");
-  const written: string[] = [];
-  const original = process.stderr.write.bind(process.stderr);
-  process.stderr.write = ((chunk: string) => { written.push(String(chunk)); return true; }) as typeof process.stderr.write;
-  try {
-    app.crash(new Error("boom"));
-  } finally {
-    process.stderr.write = original;
-  }
+  const { text } = captureStderr(() => app.crash(new Error("boom")));
   assert.equal(screen.entered, false);
   assert.equal(await run, 70);
-  assert.match(written.join(""), /boom[\s\S]*half a thought/);
+  assert.match(text, /boom[\s\S]*half a thought/);
 });

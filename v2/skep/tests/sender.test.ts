@@ -103,3 +103,13 @@ test("an endpoint whose kernel is gone does not count", () => {
   writeFileSync(join(home, "kernel.endpoint.json"), JSON.stringify({ port: 70000, token: "t", pid: 4242 }));
   assert.equal(readEndpoint(home, () => true), null);
 });
+
+test("a kernel lost mid-send whose fallback could not reach hived stays not confirmed, keeping its key", async () => {
+  const down = { live: false, async request(): Promise<never> { throw new LinkUnavailableError({ kind: "down", reason: "ECONNREFUSED" }); } };
+  const outcome = await new Sender(down, fakeKernel(true, { lost: "Apiary stopped answering before it confirmed" })).run(keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" }));
+  assert.equal(outcome.status, "unconfirmed");
+});
+
+test("an ambiguous kernel failure is not confirmed, never refused", () => {
+  assert.deepEqual(outcomeOf({ type: "outcome", key: "k", phase: "executed", ok: false, code: "unknown", error: "the link dropped mid-send", ambiguous: true }), { unconfirmed: "the link dropped mid-send" });
+});

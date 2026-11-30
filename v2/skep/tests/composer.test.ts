@@ -43,6 +43,9 @@ test("a command is only what was typed at the start of an empty composer", () =>
   assert.deepEqual(typed(composer, key("enter")).at(-1), { type: "send", text: "x /stop", urgency: "next" });
   composer.set("/stop");
   assert.equal(typed(composer, key("enter")).at(-1)?.type, "send");
+  composer.set("/stop", true);
+  assert.equal(composer.isCommand, true);
+  assert.equal(typed(composer, key("enter")).at(-1)?.type, "command");
 });
 
 test("a typed command keeps a paste as its argument", () => {
@@ -85,6 +88,6 @@ test("cursor moves between lines and the view keeps the cursor line", () => {
   typed(composer, key("down"));
   assert.equal(composer.cursor, 9);
   const view = composerLines(composer, 40, "hint");
-  assert.deepEqual(view.lines, ["› abcdef", "  xy"]);
+  assert.deepEqual(view.lines.map((value) => value.map((part) => part.text).join("")), ["› abcdef", "  xy"]);
   assert.deepEqual(view.cursor, { row: 1, col: 4 });
 });
