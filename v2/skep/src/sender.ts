@@ -26,10 +26,14 @@ export class Sender {
     return this.kernel?.answering ? "apiary" : "honeybee";
   }
 
+  private readonly handed = new Set<string>();
+
   async run(keyedAct: KeyedAct): Promise<ActOutcome> {
     if (this.kernel?.first) await this.kernel.first;
-    if (this.kernel?.answering) return this.viaKernel(this.kernel, keyedAct);
-    return this.viaHived(keyedAct);
+    const before = this.handed.has(keyedAct.key);
+    this.handed.add(keyedAct.key);
+    const outcome = this.kernel?.answering ? await this.viaKernel(this.kernel, keyedAct) : await this.viaHived(keyedAct);
+    return settleAcrossLanes(outcome, before);
   }
 
   private async viaKernel(kernel: KernelExecution, keyedAct: KeyedAct): Promise<ActOutcome> {
@@ -38,6 +42,7 @@ export class Sender {
     if ("lost" in outcome) {
       const finished = await this.viaHived(keyedAct);
       if (finished.status === "unsent") return { status: "unconfirmed", lane: "apiary", message: `${outcome.lost}, and Honeybee could not be asked yet` };
+      if (finished.status === "refused" && finished.code !== "idempotency_conflict") return { status: "unconfirmed", lane: "apiary", message: `${outcome.lost}; Honeybee then answered ${finished.code}, which cannot prove the act was not saved` };
       return finished.status === "done" ? { ...finished, resumed: outcome.lost } : finished;
     }
     if ("unconfirmed" in outcome) return { status: "unconfirmed", lane: "apiary", message: outcome.unconfirmed };
@@ -63,4 +68,11 @@ export class Sender {
 
 function deduped(result: unknown): boolean {
   return typeof result === "object" && result !== null && (result as { deduped?: unknown }).deduped === true;
+}
+
+export function settleAcrossLanes(outcome: ActOutcome, handedBefore: boolean): ActOutcome {
+  if (outcome.status !== "refused") return outcome;
+  if (outcome.code === "idempotency_conflict") return { status: "done", lane: outcome.lane, result: null, deduped: true, resumed: "this key already holds a saved act from the other lane" };
+  if (handedBefore) return { status: "unconfirmed", lane: outcome.lane, message: `${outcome.message} (this act was handed over before, so a refusal now cannot prove it was not saved)` };
+  return outcome;
 }

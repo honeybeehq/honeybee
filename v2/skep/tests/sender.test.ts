@@ -128,3 +128,25 @@ test("invalid_request on a send is not confirmed, since Honeybee reports an unex
   assert.equal((await new Sender(odd, null).run(keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" }))).status, "unconfirmed");
   assert.equal((await new Sender(odd, null).run(keyed({ kind: "stop", beeId: "b" }))).status, "refused");
 });
+
+test("after the kernel was lost, a refusal from hived cannot make the act refused", async () => {
+  const conflict = { live: true, async request(): Promise<never> { throw new RpcError("idempotency_conflict", "Key belongs to authenticated human chat"); } };
+  const saved = await new Sender(conflict, fakeKernel(true, { lost: "Apiary stopped answering" })).run(keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" }));
+  assert.ok(saved.status === "done" && saved.deduped);
+  const gone = { live: true, async request(): Promise<never> { throw new RpcError("bee_not_found", "gone"); } };
+  const outcome = await new Sender(gone, fakeKernel(true, { lost: "Apiary stopped answering" })).run(keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" }));
+  assert.equal(outcome.status, "unconfirmed");
+});
+
+test("a key conflict means the other lane already saved the act; a refusal on a resend is never final", async () => {
+  const conflict = { live: true, async request(): Promise<never> { throw new RpcError("idempotency_conflict", "Key belongs to authenticated human chat"); } };
+  const sender = new Sender(conflict, null);
+  const outcome = await sender.run(keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" }));
+  assert.ok(outcome.status === "done" && outcome.deduped);
+  let first = true;
+  const flaky = { live: true, async request(): Promise<never> { if (first) { first = false; throw new Error("closed"); } throw new RpcError("bee_not_found", "gone"); } };
+  const again = new Sender(flaky, null);
+  const act = keyed({ kind: "send", beeId: "b", body: "y", urgency: "next" });
+  assert.equal((await again.run(act)).status, "unconfirmed");
+  assert.equal((await again.run(act)).status, "unconfirmed");
+});

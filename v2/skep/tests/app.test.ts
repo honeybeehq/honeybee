@@ -458,3 +458,38 @@ test("r3-6: skep's own act lines start with a mark session text cannot draw", as
   assert.equal(act?.[0]?.style, "inverse");
   app.crash("end");
 });
+
+test("r4-1: text refused while the editor is open is merged with the edit, and a restart waits for the editor", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const previous = process.env.VISUAL;
+  process.env.VISUAL = "sleep 0.4; printf ' (edited)' >>";
+  try {
+    const { screen, app, run } = boot(async (verb) => {
+      if (verb === "send") {
+        await gate;
+        throw new RpcError("bee_not_found", "gone");
+      }
+      return {};
+    }, [view("b1")], [], "b1", { onMismatch: () => ({ restart: true, reason: "updated" }) });
+    await tick();
+    screen.type("first", ENTER);
+    await tick();
+    screen.type("draft");
+    screen.type("\x18");
+    screen.type("\x05");
+    await tick(50);
+    release();
+    app.onState({ kind: "mismatch", offered: "v2/3", ours: "v2/2" });
+    let restarted = false;
+    void run.then(() => { restarted = true; });
+    await tick(100);
+    assert.equal(restarted, false, "no restart while the editor owns the terminal");
+    await tick(500);
+    assert.equal(restarted, true);
+    assert.equal(app.carry("x").sessions.find((entry) => entry.beeId === "b1")?.draft, "first\n\ndraft (edited)");
+  } finally {
+    if (previous === undefined) delete process.env.VISUAL;
+    else process.env.VISUAL = previous;
+  }
+});

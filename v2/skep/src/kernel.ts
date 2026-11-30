@@ -51,6 +51,15 @@ export function readEndpoint(home: string, alive: (pid: number) => boolean = pro
   return alive(record.pid!) ? { port: record.port!, token: record.token, pid: record.pid!, instanceId: record.instanceId } : { refused: "not_running" };
 }
 
+export function endpointSignature(home: string): string | null {
+  try {
+    const stat = lstatSync(join(home, ENDPOINT_FILE));
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
 function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -91,6 +100,7 @@ export class KernelLink implements KernelExecution {
     this.firstSettled = resolve;
   });
   refusal: EndpointRefusal | "no_hello" | "wrong_instance" | "unresponsive" | null = null;
+  private distrusted: string | null = null;
   private readonly pending = new Map<string, Pending>();
   private readonly home: string;
   private readonly onChange: () => void;
@@ -153,6 +163,12 @@ export class KernelLink implements KernelExecution {
 
   private async connect(): Promise<void> {
     if (this.stopped) return;
+    const signature = endpointSignature(this.home);
+    if (signature !== null && signature === this.distrusted) {
+      this.refusal = "wrong_instance";
+      this.firstSettled();
+      return this.lost();
+    }
     const endpoint = readEndpoint(this.home);
     if ("refused" in endpoint) {
       this.refusal = endpoint.refused;
@@ -201,6 +217,7 @@ export class KernelLink implements KernelExecution {
     if (this.client !== client) return;
     if (!reply.ok || reply.instanceId !== endpoint.instanceId) {
       this.refusal = reply.ok ? "wrong_instance" : "no_hello";
+      if (reply.ok) this.distrusted = signature;
       client.close();
       return;
     }
