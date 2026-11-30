@@ -75,6 +75,7 @@ export class SessionState {
   overlay: { question: QuestionRow; lines: Line[]; scroll: number } | null = null;
   confirm: { name: string; until: number } | null = null;
   leaveWarnedAt = -Infinity;
+  heldReturns: string[] = [];
   readonly beeId: string;
   readonly fromList: boolean;
   readonly acts: ActRecord[];
@@ -309,6 +310,10 @@ export class App {
 
   private maybeRestart(): void {
     if (!this.restartPending) return;
+    if (this.editing) {
+      this.notice = "Honeybee was updated; skep restarts into the new client when you leave the editor.";
+      return;
+    }
     if (this.allUnsettled().some((record) => record.state === "sending")) {
       this.notice = "Honeybee was updated; skep restarts into the new client once the act in flight settles.";
       return;
@@ -558,15 +563,23 @@ export class App {
 
   private async edit(session: SessionState, text: string, command: boolean, failed: string): Promise<void> {
     this.editing = true;
+    session.heldReturns = [];
+    let edited: string | null = null;
     try {
-      const edited = await editInEditor(text, this.screen);
+      edited = await editInEditor(text, this.screen);
       this.keys.flushPending();
       if (edited === null) session.status = failed;
-      else session.composer.set(edited, command);
     } catch (error) {
       session.status = `${failed} (${error instanceof Error ? error.message : String(error)})`;
     } finally {
       this.editing = false;
+      const held = session.heldReturns;
+      session.heldReturns = [];
+      const kept = edited ?? session.composer.text;
+      const merged = [...held, kept].filter((part) => part.length > 0).join("\n\n");
+      session.composer.set(merged, held.length === 0 && (edited === null ? session.composer.isCommand : command));
+      if (held.length > 0) session.status = "Text that came back while the editor was open is above your edit.";
+      this.maybeRestart();
       this.draw();
     }
   }
@@ -813,7 +826,8 @@ export class App {
       record.text = outcomeLine(item.act, outcome);
       if (item.act.kind === "send" && (outcome.status === "refused" || outcome.status === "unsent")) {
         const target = this.session?.beeId === beeId ? this.session : null;
-        if (target) restoreText(target.composer, item.act.body);
+        if (target && this.editing) target.heldReturns.push(item.act.body);
+        else if (target) restoreText(target.composer, item.act.body);
         else {
           this.returned.set(beeId, [...(this.returned.get(beeId) ?? []), item.act.body]);
           record.text += " (its text goes back into the composer when you open this session)";
@@ -852,6 +866,7 @@ export function outcomeLine(act: Act, outcome: ActOutcome): string {
     const id = (outcome.result as { messageId?: unknown } | null)?.messageId;
     const what = act.kind === "send" && typeof id === "number" ? `message #${id} “${flat(act.body, 40)}”` : label;
     const accepted = `✓ ${what} ${outcome.deduped ? "was already accepted" : "accepted"}`;
+    if (outcome.resumed?.startsWith("this key already holds")) return `${accepted}: ${outcome.resumed}`;
     if (outcome.resumed) return `${accepted}: ${flat(outcome.resumed, 80)}, so it was finished straight to Honeybee with the same key`;
     return `${accepted} ${through}`;
   }
