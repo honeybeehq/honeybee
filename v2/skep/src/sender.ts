@@ -53,6 +53,7 @@ export class Sender {
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof LinkUnavailableError) return { status: "unsent", lane: "honeybee", message };
       if (error instanceof RpcError && NOT_EXECUTED.has(error.code)) return { status: "unsent", lane: "honeybee", message };
+      if (error instanceof RpcError && error.code === "invalid_request" && keyedAct.act.kind === "send") return { status: "unconfirmed", lane: "honeybee", message: `${message} (Honeybee answers an unexpected failure this way too, so this send may have been saved)` };
       if (error instanceof RpcError) return { status: "refused", lane: "honeybee", code: error.code, message };
       return { status: "unconfirmed", lane: "honeybee", message };
     }

@@ -26,14 +26,47 @@ const CONTROL: Readonly<Record<string, KeyName>> = {
   "\x0c": "ctrl-l", "\x0f": "ctrl-o", "\x15": "ctrl-u", "\x17": "ctrl-w", "\x18": "ctrl-x",
 };
 
+export const PASTE_QUIET_MS = 40;
+export const PENDING_MS = 60;
+export const PASTE_STALL_MS = 2000;
+
 export class KeyParser {
   private pending = "";
   private paste: string | null = null;
+  private lastAt = -Infinity;
+  private lastPasteAt = -Infinity;
 
-  push(chunk: string): KeyEvent[] {
-    if (this.paste === null && this.pending === "" && isUnbracketedPaste(chunk)) return [{ type: "paste", text: pastedText(chunk) }];
-    const alone = this.pending === "" && chunk === "\x1b";
+  push(chunk: string, now = Date.now()): KeyEvent[] {
     const events: KeyEvent[] = [];
+    if (this.paste !== null && (chunk === "\x03" || now - this.lastAt > PASTE_STALL_MS)) {
+      events.push({ type: "paste", text: this.paste.replace(/\r\n?/g, "\n") });
+      this.paste = null;
+      this.pending = "";
+      this.lastPasteAt = now;
+      if (chunk === "\x03") {
+        this.lastAt = now;
+        events.push({ type: "key", name: "ctrl-c" });
+        return events;
+      }
+    }
+    if (this.pending !== "" && this.paste === null && now - this.lastAt > PENDING_MS) this.pending = "";
+    this.lastAt = now;
+    if (this.paste === null && this.pending === "") {
+      if ((chunk === "\r" || chunk === "\n") && now - this.lastPasteAt <= PASTE_QUIET_MS) {
+        this.lastPasteAt = now;
+        events.push({ type: "paste", text: "\n" });
+        return events;
+      }
+      const start = chunk.indexOf(PASTE_START);
+      const head = start === -1 ? chunk : chunk.slice(0, start);
+      if (isUnbracketedPaste(head)) {
+        this.lastPasteAt = now;
+        events.push({ type: "paste", text: pastedText(head) });
+        if (start === -1) return events;
+        chunk = chunk.slice(start);
+      }
+    }
+    const alone = this.pending === "" && chunk === "\x1b";
     let input = this.pending + chunk;
     this.pending = "";
     let text = "";
@@ -52,6 +85,7 @@ export class KeyParser {
         }
         events.push({ type: "paste", text: (this.paste + input.slice(0, end)).replace(/\r\n?/g, "\n") });
         this.paste = null;
+        this.lastPasteAt = now;
         input = input.slice(end + PASTE_END.length);
         continue;
       }
@@ -125,7 +159,7 @@ function partialSuffix(input: string, marker: string): number {
 const SINGLE_KEYS = new Set(["\x1b\r", "\x1b\n"]);
 
 export function isUnbracketedPaste(chunk: string): boolean {
-  return chunk.length > 1 && !SINGLE_KEYS.has(chunk) && !chunk.includes("\x1b[200~") && /[\r\n\t]/.test(chunk);
+  return chunk.length > 1 && !SINGLE_KEYS.has(chunk) && /[\r\n\t]/.test(chunk);
 }
 
 function pastedText(chunk: string): string {
