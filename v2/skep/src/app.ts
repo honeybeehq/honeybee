@@ -2,7 +2,7 @@ import { resolveBeeIn } from "../../cli/src/main.ts";
 import type { AuditRow, MailPendingMessage, MailPendingResult, QuestionRow } from "../../core/src/types.ts";
 import { RpcError, type ListResult, type ViewResult } from "../../daemon/src/protocol.ts";
 import { actLabel, keyed, type Act, type ActOutcome, type KeyedAct } from "./acts.ts";
-import { Composer, URGENCY_COMMANDS, composerLines, type ComposerAction } from "./composer.ts";
+import { Composer, URGENCY_COMMANDS, composerLines, type ComposerAction, type Urgency } from "./composer.ts";
 import { editInEditor } from "./editor.ts";
 import { KeyParser, type KeyEvent } from "./keys.ts";
 import { HivedLink, stateLine, type LinkState } from "./link.ts";
@@ -10,10 +10,11 @@ import { Sender, type KernelExecution } from "./sender.ts";
 import { listFrame } from "./listView.ts";
 import { Roster, refreshFor } from "./roster.ts";
 import { fitHint, sessionFrame, stateWord } from "./sessionView.ts";
-import type { Screen } from "./term.ts";
+import { line, lines, type Line, type Screen, type Style } from "./term.ts";
+import { writeErr } from "./text.ts";
 import { TranscriptFeed, type Row } from "./transcript.ts";
 import { TranscriptRenderer, wrapText } from "./transcriptView.ts";
-import { answerFor, cancelTarget, queueStrip, questionStrip } from "./strips.ts";
+import { answerFor, cancelTarget, flat, queueStrip, questionLines, questionStrip } from "./strips.ts";
 
 const VIEW_COALESCE_MS = 50;
 export const REEXEC_EXIT = 75;
@@ -23,19 +24,27 @@ const RESOLVE_LIMIT = 64;
 export const ACT_LINES = 4;
 export const LEAVE_AGAIN_MS = 3000;
 export const CONFIRM_MS = 10_000;
-const CONFIRMED_COMMANDS = new Set(["stop", "archive"]);
 
 export type ActState = "sending" | "done" | "refused" | "unsent" | "unconfirmed";
 
 export interface ActRecord {
+  number: number;
   item: KeyedAct;
   state: ActState;
-  line: string;
+  text: string;
+}
+
+export interface Carry {
+  session: string | null;
+  draft: string;
+  urgency: Urgency;
+  unconfirmed: KeyedAct[];
+  reason: string;
 }
 
 export class SessionState {
   rows: Row[] = [];
-  lines: string[] = [];
+  lines: Line[] = [];
   width = 0;
   scroll = 0;
   note: string | null = null;
@@ -44,21 +53,22 @@ export class SessionState {
   feed: TranscriptFeed | null = null;
   readonly composer = new Composer();
   status: string | null = null;
-  acts: ActRecord[] = [];
-  chain: Promise<void> = Promise.resolve();
   pending: MailPendingMessage[] = [];
   pendingMore = false;
-  shownQuestionId: string | null = null;
+  answerBinding: QuestionRow | "none" | null = null;
+  overlay: { title: string; lines: Line[]; scroll: number } | null = null;
   confirm: { name: string; until: number } | null = null;
   leaveWarnedAt = -Infinity;
   readonly beeId: string;
   readonly fromList: boolean;
+  readonly acts: ActRecord[];
   expanded = false;
   private renderer = new TranscriptRenderer({ width: 80, expanded: false });
 
-  constructor(beeId: string, fromList: boolean) {
+  constructor(beeId: string, fromList: boolean, acts: ActRecord[]) {
     this.beeId = beeId;
     this.fromList = fromList;
+    this.acts = acts;
   }
 
   layout(width: number): void {
@@ -95,14 +105,6 @@ export class SessionState {
     this.lines.push(...added);
     if (this.scroll > 0) this.scroll += added.length;
   }
-
-  get unsettled(): ActRecord[] {
-    return this.acts.filter((record) => record.state === "sending" || record.state === "unconfirmed");
-  }
-
-  get retryable(): ActRecord | undefined {
-    return this.acts.find((record) => record.state === "unconfirmed");
-  }
 }
 
 export interface AppDeps {
@@ -110,14 +112,21 @@ export interface AppDeps {
   link: (app: App) => HivedLink;
   transcriptRoot: string;
   kernel?: KernelExecution | null;
-  onMismatch?: () => boolean;
+  onMismatch?: () => { restart: boolean; reason: string };
+  carry?: Carry | null;
 }
+
+const ACT_STYLE: Readonly<Record<ActState, Style | undefined>> = { sending: "dim", done: undefined, refused: "red", unsent: "red", unconfirmed: "yellow" };
 
 export class App {
   private readonly roster = new Roster();
   private readonly keys = new KeyParser();
+  private readonly acts = new Map<string, ActRecord[]>();
+  private readonly sendChains = new Map<string, Promise<void>>();
+  private actNumber = 0;
   private selectedId: string | null = null;
   private selectedIndex = 0;
+  private selectionLost = false;
   private linkState: LinkState = { kind: "connecting" };
   private lastLiveAt: number | null = null;
   private dirtyViews = new Set<string>();
@@ -125,8 +134,11 @@ export class App {
   private refreshTimer: NodeJS.Timeout | null = null;
   private drawTimer: NodeJS.Timeout | null = null;
   private note: string | null = null;
+  private notice: string | null = null;
   private session: SessionState | null = null;
   private pendingSession: string | null = null;
+  private restartPending = false;
+  private quitWarnedAt = -Infinity;
   private finished = false;
   private done: (code: number) => void = () => undefined;
   readonly link: HivedLink;
@@ -134,19 +146,25 @@ export class App {
   private readonly transcriptRoot: string;
   private readonly sender: Sender;
   private readonly kernel: KernelExecution | null;
-  private readonly onMismatch: () => boolean;
+  private readonly onMismatch: () => { restart: boolean; reason: string };
+  private readonly carried: Carry | null;
 
   constructor(deps: AppDeps) {
-    this.onMismatch = deps.onMismatch ?? (() => false);
+    this.onMismatch = deps.onMismatch ?? (() => ({ restart: false, reason: "no installed runtime holds another client" }));
     this.screen = deps.screen;
     this.transcriptRoot = deps.transcriptRoot;
     this.link = deps.link(this);
     this.kernel = deps.kernel ?? null;
     this.sender = new Sender(this.link, this.kernel);
+    this.carried = deps.carry ?? null;
   }
 
   run(session?: string): Promise<number> {
-    this.pendingSession = session ?? null;
+    this.pendingSession = session ?? this.carried?.session ?? null;
+    if (this.carried) {
+      this.notice = this.carried.reason;
+      if (this.carried.session) for (const item of this.carried.unconfirmed) this.record(this.carried.session, item, "unconfirmed", `? ${describeAct(item.act)} not confirmed before skep restarted`);
+    }
     return new Promise((resolve) => {
       this.done = (code) => {
         if (this.finished) return;
@@ -169,8 +187,23 @@ export class App {
     return this.session?.composer.text ?? "";
   }
 
+  carry(reason: string): Carry {
+    const session = this.session;
+    return {
+      session: session?.beeId ?? null,
+      draft: session?.composer.text ?? "",
+      urgency: session?.composer.urgency ?? "next",
+      unconfirmed: session ? this.sessionActs(session.beeId).filter((record) => record.state === "unconfirmed" || record.state === "sending").map((record) => record.item) : [],
+      reason,
+    };
+  }
+
+  private allUnsettled(): ActRecord[] {
+    return [...this.acts.values()].flat().filter((record) => record.state === "sending" || record.state === "unconfirmed");
+  }
+
   unsettledReport(): string[] {
-    return (this.session?.unsettled ?? []).map((record) => `${actLabel(record.item.act)} (key ${record.item.key}) was not confirmed${record.item.act.kind === "send" ? `: ${record.item.act.body}` : ""}`);
+    return this.allUnsettled().map((record) => describeUnsettled(record));
   }
 
   crash(error: unknown): void {
@@ -178,9 +211,9 @@ export class App {
     const draft = this.draft();
     const unsettled = this.unsettledReport();
     this.done(CRASH_EXIT);
-    process.stderr.write(`skep stopped because of an error: ${message}\n`);
-    if (draft.length > 0) process.stderr.write(`Your unsent text was:\n${draft}\n`);
-    for (const line of unsettled) process.stderr.write(`${line}\n`);
+    writeErr(`skep stopped because of an error: ${message}`);
+    if (draft.length > 0) writeErr(`Your unsent text was:\n${draft}`);
+    for (const text of unsettled) writeErr(text);
   }
 
   private guard(fn: () => void): void {
@@ -191,14 +224,42 @@ export class App {
     }
   }
 
+  private sessionActs(beeId: string): ActRecord[] {
+    let list = this.acts.get(beeId);
+    if (!list) {
+      list = [];
+      this.acts.set(beeId, list);
+    }
+    return list;
+  }
+
   onState(state: LinkState): void {
-    if (state.kind === "mismatch" && this.onMismatch()) return this.done(REEXEC_EXIT);
+    if (state.kind === "mismatch") {
+      const decision = this.onMismatch();
+      this.linkState = state;
+      if (decision.restart) {
+        this.restartPending = true;
+        this.maybeRestart();
+        return this.draw();
+      }
+      this.notice = `${stateLine(state)} ${decision.reason}.`;
+      return this.draw();
+    }
     this.linkState = state;
     if (state.kind === "live") {
       this.lastLiveAt = Date.now();
       if (this.session) void this.refreshPending(this.session);
     }
     this.draw();
+  }
+
+  private maybeRestart(): void {
+    if (!this.restartPending) return;
+    if (this.allUnsettled().some((record) => record.state === "sending")) {
+      this.notice = "Honeybee was updated; skep restarts into the new client once the act in flight settles.";
+      return;
+    }
+    this.done(REEXEC_EXIT);
   }
 
   onSnapshot(views: ViewResult[], questions: QuestionRow[]): void {
@@ -250,11 +311,12 @@ export class App {
 
   banners(): string[] {
     const banners: string[] = [];
+    if (this.notice) banners.push(this.notice);
     if (!this.kernel?.answering) banners.push(APIARY_DOWN);
-    const line = stateLine(this.linkState);
-    if (line === null) return banners;
+    const state = stateLine(this.linkState);
+    if (state === null || this.linkState.kind === "mismatch") return banners;
     const when = this.lastLiveAt === null ? "" : ` Showing what it said at ${new Date(this.lastLiveAt).toLocaleTimeString()}.`;
-    return [...banners, `${line}${when}`];
+    return [...banners, `${state}${when}`];
   }
 
   private async openNamed(needle: string): Promise<void> {
@@ -265,15 +327,19 @@ export class App {
       const found = views.find((view) => view.bee?.id === beeId);
       if (found && !this.roster.view(beeId)) this.roster.setView(beeId, found);
       this.openSession(beeId, false);
+      if (this.carried && this.carried.session === beeId && this.session) {
+        if (this.carried.draft) this.session.composer.set(this.carried.draft);
+        this.session.composer.urgency = this.carried.urgency;
+      }
     } catch (error) {
       this.done(1);
-      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      writeErr(error instanceof Error ? error.message : String(error));
     }
   }
 
   private openSession(beeId: string, fromList: boolean): void {
     this.session?.feed?.close();
-    this.session = new SessionState(beeId, fromList);
+    this.session = new SessionState(beeId, fromList, this.sessionActs(beeId));
     void this.openFeed(this.session);
     void this.refreshPending(this.session);
     this.draw();
@@ -299,7 +365,7 @@ export class App {
     const feed = new TranscriptFeed(session.beeId, view.bee.agent, this.link, {
       rows: (rows, placement) => {
         if (this.session !== session) return;
-        session.add(rows, placement);
+        this.guard(() => session.add(rows, placement));
         this.draw();
       },
       note: (text) => {
@@ -327,27 +393,24 @@ export class App {
   }
 
   private leaveSession(session: SessionState): void {
-    const unsettled = session.unsettled.length;
+    const unsettled = session.acts.filter((record) => record.state === "sending" || record.state === "unconfirmed").length;
     const now = Date.now();
     if (unsettled > 0 && now - session.leaveWarnedAt > LEAVE_AGAIN_MS) {
       session.leaveWarnedAt = now;
-      session.status = `${unsettled} ${unsettled === 1 ? "act is" : "acts are"} not confirmed yet. Ctrl-C again to ${session.fromList ? "leave" : "quit"} anyway.`;
+      session.status = `${unsettled} ${unsettled === 1 ? "act is" : "acts are"} not confirmed. ${session.fromList ? "They stay listed here when you come back." : "skep will print them when it quits."} Ctrl-C again to ${session.fromList ? "leave" : "quit"}.`;
       this.draw();
       return;
     }
     session.feed?.close();
     this.session = null;
-    if (!session.fromList) {
-      const report = this.unsettledReportFor(session);
-      this.done(0);
-      for (const line of report) process.stderr.write(`${line}\n`);
-      return;
-    }
+    if (!session.fromList) return this.quit();
     this.draw();
   }
 
-  private unsettledReportFor(session: SessionState): string[] {
-    return session.unsettled.map((record) => `${actLabel(record.item.act)} (key ${record.item.key}) was not confirmed when skep closed`);
+  private quit(): void {
+    const report = this.unsettledReport();
+    this.done(0);
+    for (const text of report) writeErr(text);
   }
 
   draw(): void {
@@ -360,43 +423,60 @@ export class App {
 
   private listEntries(): ReturnType<Roster["entries"]> {
     const entries = this.roster.entries();
-    const found = this.selectedId === null ? -1 : entries.findIndex((entry) => entry.beeId === this.selectedId);
-    this.selectedIndex = found >= 0 ? found : Math.max(0, Math.min(this.selectedIndex, entries.length - 1));
-    this.selectedId = entries[this.selectedIndex]?.beeId ?? null;
+    if (this.selectedId === null) {
+      this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, entries.length - 1));
+      this.selectedId = entries[this.selectedIndex]?.beeId ?? null;
+      this.selectionLost = false;
+      return entries;
+    }
+    const found = entries.findIndex((entry) => entry.beeId === this.selectedId);
+    this.selectionLost = found < 0;
+    if (found >= 0) this.selectedIndex = found;
     return entries;
   }
 
   private listFrameNow(): ReturnType<typeof listFrame> {
     const entries = this.listEntries();
-    return listFrame({ entries, selected: this.selectedIndex, banners: this.banners(), now: Date.now(), note: this.note }, this.screen.rows, this.screen.columns);
+    const note = this.note ?? (this.selectionLost ? "The session you had chosen left the list. ↑/↓ to choose another." : null);
+    return listFrame({ entries, selected: this.selectionLost ? -1 : this.selectedIndex, banners: this.banners(), now: Date.now(), note }, this.screen.rows, this.screen.columns);
+  }
+
+  private actLines(session: SessionState): Line[] {
+    const shown = session.acts.filter((record, index) => record.state === "sending" || record.state === "unconfirmed" || index >= session.acts.length - ACT_LINES);
+    const out = shown.map((record) => line(`[${record.number}] ${record.text}`, ACT_STYLE[record.state]));
+    const retry = session.acts.find((record) => record.state === "unconfirmed");
+    if (retry) out.push(line(`  /resend ${retry.number} sends [${retry.number}] again with the same key, so Honeybee keeps one copy.`, "yellow"));
+    return out;
   }
 
   private sessionFrameNow(session: SessionState): ReturnType<typeof sessionFrame> {
     session.layout(this.screen.columns);
     const view = this.roster.view(session.beeId);
     const question = this.roster.question(session.beeId);
-    session.shownQuestionId = question?.id ?? null;
     const bee = view?.bee;
-    const title = bee ? `${bee.name}  ${bee.handle ?? bee.id.slice(0, 8)}  ${bee.agent}` : session.beeId;
     const width = this.screen.columns;
-    const strips: string[] = [];
-    if (session.note) strips.push(...wrapText(session.note, width));
-    strips.push(...questionStrip(question, width, Math.max(3, Math.floor(this.screen.rows / 3))));
+    const title = bee ? `${flat(bee.name, 40)}  ${flat(bee.handle ?? bee.id.slice(0, 8), 12)}  ${flat(bee.agent, 16)}` : session.beeId;
+    const strips: Line[] = [];
+    if (session.note) strips.push(...lines(wrapText(session.note, width), "dim"));
+    if (!session.overlay) strips.push(...questionStrip(question, width, Math.max(3, Math.floor(this.screen.rows / 4))));
+    if (session.answerBinding && session.answerBinding !== "none" && session.composer.isCommand) strips.push(line(`  this answer is for: “${flat(session.answerBinding.text, width - 24)}”`, "cyan"));
     strips.push(...queueStrip(session.pending, session.pendingMore, width));
-    for (const record of session.acts.slice(-ACT_LINES)) strips.push(record.line);
-    if (session.retryable && session.composer.empty) strips.push("  Enter on an empty line sends the unconfirmed message again with the same key, so it cannot land twice.");
-    if (session.status) strips.push(...wrapText(session.status, width));
-    const composer = composerLines(session.composer, width, `message ${bee?.name ?? "this session"} · Tab urgency · Alt-Enter new line`);
+    strips.push(...this.actLines(session));
+    if (session.status) strips.push(...lines(wrapText(session.status, width)));
+    const composer = composerLines(session.composer, width, `message ${flat(bee?.name ?? "this session", 30)} · Tab urgency · Alt-Enter new line`);
     const lane = this.sender.lane === "apiary" ? " via Apiary" : "";
+    const body = session.overlay
+      ? { lines: [line(session.overlay.title, "title"), ...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
+      : { lines: session.lines, scroll: session.scroll, more: session.feed?.hasOlder ? "older" as const : "start" as const };
     return sessionFrame({
       title,
-      state: view ? stateWord(view.view, question !== null) : "",
+      state: view ? stateWord(view.view, question !== null) : { text: "" },
       banners: this.banners(),
       strips,
       composer: composer.lines,
       composerCursor: composer.cursor,
-      hint: fitHint([`Enter send${lane}`, `Ctrl-C ${session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Esc Esc interrupt", "Tab urgency", "/help", `Ctrl-O ${session.expanded ? "previews" : "all output"}`, "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
-    }, { lines: session.lines, scroll: session.scroll, more: session.feed?.hasOlder ? "older" : "start" }, this.screen.rows, width);
+      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Esc Esc interrupt", "Tab urgency", "/help", `Ctrl-O ${session.expanded ? "previews" : "all output"}`, "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
+    }, body, this.screen.rows, width);
   }
 
   private onInput(chunk: string): void {
@@ -409,23 +489,36 @@ export class App {
   private moveSelection(step: number): void {
     const entries = this.listEntries();
     if (entries.length === 0) return;
-    this.selectedIndex = Math.max(0, Math.min(entries.length - 1, this.selectedIndex + step));
+    this.selectedIndex = Math.max(0, Math.min(entries.length - 1, this.selectedIndex + (this.selectionLost ? 0 : step)));
     this.selectedId = entries[this.selectedIndex]!.beeId;
+    this.selectionLost = false;
+  }
+
+  private quitFromList(): void {
+    const unsettled = this.allUnsettled().length;
+    const now = Date.now();
+    if (unsettled > 0 && now - this.quitWarnedAt > LEAVE_AGAIN_MS) {
+      this.quitWarnedAt = now;
+      this.note = `${unsettled} ${unsettled === 1 ? "act is" : "acts are"} not confirmed; skep will print them. Press again to quit.`;
+      return this.draw();
+    }
+    this.quit();
   }
 
   private onListKey(event: KeyEvent): void {
     this.note = null;
     if (event.type === "text") {
-      if (event.text === "q") return this.done(0);
+      if (event.text === "q") return this.quitFromList();
       if (event.text === "j") this.moveSelection(1);
       if (event.text === "k") this.moveSelection(-1);
     } else if (event.type === "key") {
-      if (event.name === "ctrl-c") return this.done(0);
+      if (event.name === "ctrl-c") return this.quitFromList();
       if (event.name === "down") this.moveSelection(1);
       if (event.name === "up") this.moveSelection(-1);
       if (event.name === "enter") {
         this.listEntries();
-        if (this.selectedId !== null && this.roster.view(this.selectedId)) return this.openSession(this.selectedId, true);
+        if (this.selectionLost) this.note = "The session you had chosen left the list; nothing was opened.";
+        else if (this.selectedId !== null && this.roster.view(this.selectedId)) return this.openSession(this.selectedId, true);
       }
     }
     this.draw();
@@ -434,6 +527,15 @@ export class App {
   private onSessionKey(session: SessionState, event: KeyEvent): void {
     if (event.type === "key") {
       const page = Math.max(1, this.screen.rows - 10);
+      if (session.overlay) {
+        if (event.name === "ctrl-c") {
+          session.overlay = null;
+          return this.draw();
+        }
+        if (event.name === "pageup") session.overlay.scroll = Math.min(session.overlay.lines.length, session.overlay.scroll + page);
+        if (event.name === "pagedown") session.overlay.scroll = Math.max(0, session.overlay.scroll - page);
+        if (event.name === "pageup" || event.name === "pagedown") return this.draw();
+      }
       if (event.name === "pageup") {
         session.scroll = Math.min(session.lines.length, session.scroll + page);
         if (session.scroll + this.screen.rows >= session.lines.length) void this.older(session);
@@ -452,15 +554,18 @@ export class App {
         session.scroll = 0;
         return this.draw();
       }
-      if (event.name === "enter" && session.composer.empty) {
-        const retry = session.retryable;
-        if (retry) {
-          void this.perform(session, retry.item);
-          return this.draw();
-        }
-      }
     }
     this.onComposerAction(session, session.composer.key(event, Date.now()));
+    this.bindAnswer(session);
+  }
+
+  private bindAnswer(session: SessionState): void {
+    const typingAnswer = session.composer.isCommand && /^\/answer\b/.test(session.composer.text);
+    if (!typingAnswer) {
+      session.answerBinding = null;
+      return;
+    }
+    if (session.answerBinding === null) session.answerBinding = this.roster.question(session.beeId) ?? "none";
   }
 
   private onComposerAction(session: SessionState, action: ComposerAction): void {
@@ -468,18 +573,20 @@ export class App {
       case "leave":
         return this.leaveSession(session);
       case "interrupt":
-        void this.perform(session, keyed({ kind: "interrupt", beeId: session.beeId }));
+        this.perform(session, keyed({ kind: "interrupt", beeId: session.beeId }));
         break;
       case "editor": {
+        const wasCommand = session.composer.isCommand;
         const edited = editInEditor(session.composer.text, (fn) => this.screen.suspend(fn));
         this.keys.flushPending();
-        if (edited !== null) session.composer.set(edited);
+        if (edited === null) session.status = "The editor did not finish; your text is unchanged.";
+        else session.composer.set(edited, wasCommand);
         break;
       }
       case "send":
         session.scroll = 0;
         session.status = null;
-        void this.perform(session, keyed({ kind: "send", beeId: session.beeId, body: action.text, urgency: action.urgency }));
+        this.perform(session, keyed({ kind: "send", beeId: session.beeId, body: action.text, urgency: action.urgency }));
         break;
       case "command":
         if (this.command(session, action.name, action.arg)) session.composer.clear();
@@ -501,26 +608,34 @@ export class App {
         return false;
       }
       session.composer.urgency = urgency;
-      session.status = null;
       return true;
     }
     switch (name) {
       case "interrupt":
       case "revive":
-        void this.perform(session, keyed({ kind: name, beeId }));
+        this.perform(session, keyed({ kind: name, beeId }));
         return true;
       case "stop":
       case "archive": {
         const now = Date.now();
         if (!session.confirm || session.confirm.name !== name || now > session.confirm.until) {
           session.confirm = { name, until: now + CONFIRM_MS };
-          const who = this.roster.view(beeId)?.bee?.name ?? "this session";
+          const who = flat(this.roster.view(beeId)?.bee?.name ?? "this session", 40);
           session.status = name === "stop" ? `Stop ${who}'s runtime? Type /stop again within 10 s to confirm.` : `Archive ${who}? Type /archive again within 10 s to confirm.`;
           return true;
         }
         session.confirm = null;
-        session.status = null;
-        void this.perform(session, keyed({ kind: name, beeId }));
+        this.perform(session, keyed({ kind: name, beeId }));
+        return true;
+      }
+      case "resend": {
+        const number = Number(arg.replace(/^\[|\]$/g, ""));
+        const record = session.acts.find((candidate) => candidate.number === number);
+        if (!record || record.state !== "unconfirmed") {
+          session.status = record ? `[${number}] is ${record.state}, so there is nothing to resend.` : "Say which: /resend <n>, the number in brackets.";
+          return false;
+        }
+        this.perform(session, record.item);
         return true;
       }
       case "edit": {
@@ -536,21 +651,27 @@ export class App {
           session.status = "This session has no open question.";
           return true;
         }
-        session.status = [`Question ${question.id}:`, question.text, ...(question.options ?? []).map((option, index) => `#${index + 1} ${option}`)].join("\n");
+        const body = lines(questionLines(question, this.screen.columns));
+        session.overlay = { title: "The open question", lines: body, scroll: body.length + 2 };
         return true;
       }
       case "answer": {
-        const question = this.roster.question(beeId);
-        if (!question || question.id !== session.shownQuestionId) {
-          session.status = question ? "The question changed while you typed. Read the new one, then answer again." : "This session has no open question now.";
+        const bound = session.answerBinding;
+        const current = this.roster.question(beeId);
+        if (bound === null || bound === "none") {
+          session.status = current ? "There was no open question when you started this answer. Clear the line (Ctrl-C) and answer again." : "This session has no open question.";
           return false;
         }
-        const chosen = answerFor(question, arg);
+        if (!current || current.id !== bound.id) {
+          session.status = `This answer was written for “${flat(bound.text, 60)}”, which is no longer the open question${current ? `; the open question is now “${flat(current.text, 60)}”` : ""}. Nothing was sent. Clear the line (Ctrl-C) and answer again.`;
+          return false;
+        }
+        const chosen = answerFor(bound, arg);
         if ("error" in chosen) {
           session.status = chosen.error;
           return false;
         }
-        void this.perform(session, keyed({ kind: "answer", beeId, questionId: question.id, answer: chosen.answer }));
+        this.perform(session, keyed({ kind: "answer", beeId, questionId: bound.id, answer: chosen.answer }));
         return true;
       }
       case "cancel": {
@@ -559,33 +680,43 @@ export class App {
           session.status = target.error;
           return false;
         }
-        void this.perform(session, keyed({ kind: "cancel", beeId, messageId: target.messageId }));
+        this.perform(session, keyed({ kind: "cancel", beeId, messageId: target.messageId }));
         return true;
       }
       case "help":
-        session.status = "Tab cycles urgency (next, now, when idle) · /answer #<n> or words · /question · /cancel <#> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · start with // to send a message that begins with a slash";
+        session.status = "Tab cycles urgency (next, now, when idle) · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · start with // to send a message that begins with a slash";
         return true;
       default:
-        session.status = `/${name} is not a command, so nothing was sent. To send it as a message, start it with //.`;
+        session.status = `/${flat(name, 30)} is not a command, so nothing was sent. To send it as a message, start it with //.`;
         return false;
     }
   }
 
-  private perform(session: SessionState, item: KeyedAct): Promise<void> {
-    let record = session.acts.find((existing) => existing.item.key === item.key);
-    const lane = this.sender.lane === "apiary" ? "Apiary" : "Honeybee";
-    if (record) {
-      record.state = "sending";
-      record.line = `… ${actLabel(item.act)} sending again with the same key through ${lane}`;
+  private record(beeId: string, item: KeyedAct, state: ActState, text: string): ActRecord {
+    const list = this.sessionActs(beeId);
+    let record = list.find((existing) => existing.item.key === item.key);
+    if (!record) {
+      this.actNumber += 1;
+      record = { number: this.actNumber, item, state, text };
+      list.push(record);
+      if (list.length > 50) {
+        const keep = new Set([...list.filter((entry) => entry.state === "sending" || entry.state === "unconfirmed"), ...list.slice(-ACT_LINES)]);
+        list.splice(0, list.length, ...list.filter((entry) => keep.has(entry)));
+      }
     } else {
-      record = { item, state: "sending", line: `… ${actLabel(item.act)} waiting to send through ${lane}` };
-      session.acts.push(record);
-      if (session.acts.length > 50) session.acts = [...session.unsettled, ...session.acts.slice(-ACT_LINES)];
+      record.state = state;
+      record.text = text;
     }
-    const current = record;
+    return record;
+  }
+
+  private perform(session: SessionState, item: KeyedAct): void {
+    const beeId = session.beeId;
+    const label = describeAct(item.act);
+    const record = this.record(beeId, item, "sending", `… ${label} waiting to send`);
     this.draw();
-    session.chain = session.chain.then(async () => {
-      current.line = `… ${actLabel(item.act)} sending through ${this.sender.lane === "apiary" ? "Apiary" : "Honeybee"}`;
+    const run = async (): Promise<void> => {
+      record.text = `… ${label} sending through ${this.sender.lane === "apiary" ? "Apiary" : "Honeybee"}`;
       this.draw();
       let outcome: ActOutcome;
       try {
@@ -593,14 +724,33 @@ export class App {
       } catch (error) {
         outcome = { status: "unconfirmed", lane: this.sender.lane, message: error instanceof Error ? error.message : String(error) };
       }
-      current.state = outcome.status;
-      current.line = outcomeLine(item.act, outcome);
-      if (item.act.kind === "send" && (outcome.status === "refused" || outcome.status === "unsent")) restoreText(session.composer, item.act.body);
-      if (item.act.kind === "send" || item.act.kind === "cancel") void this.refreshPending(session);
+      record.state = outcome.status;
+      record.text = outcomeLine(item.act, outcome);
+      if (item.act.kind === "send" && (outcome.status === "refused" || outcome.status === "unsent")) {
+        const target = this.session?.beeId === beeId ? this.session : null;
+        if (target) restoreText(target.composer, item.act.body);
+        else record.text += " (open the session to send the text again)";
+      }
+      if ((item.act.kind === "send" || item.act.kind === "cancel") && this.session?.beeId === beeId) void this.refreshPending(this.session);
+      this.maybeRestart();
       this.draw();
-    });
-    return session.chain;
+    };
+    if (item.act.kind !== "send") {
+      void run();
+      return;
+    }
+    const chain = (this.sendChains.get(beeId) ?? Promise.resolve()).then(run, run);
+    this.sendChains.set(beeId, chain);
   }
+}
+
+function describeAct(act: Act): string {
+  return act.kind === "send" ? `${actLabel(act)} “${flat(act.body, 40)}”` : actLabel(act);
+}
+
+function describeUnsettled(record: ActRecord): string {
+  const act = record.item.act;
+  return `${actLabel(act)} to session ${act.beeId} was not confirmed (key ${record.item.key})${act.kind === "send" ? `. Its text:\n${act.body}` : ""}`;
 }
 
 export function restoreText(composer: Composer, body: string): void {
@@ -609,14 +759,15 @@ export function restoreText(composer: Composer, body: string): void {
 
 export function outcomeLine(act: Act, outcome: ActOutcome): string {
   const through = outcome.lane === "apiary" ? "through Apiary" : "straight to Honeybee";
+  const label = describeAct(act);
   if (outcome.status === "done") {
     const id = (outcome.result as { messageId?: unknown } | null)?.messageId;
-    const what = act.kind === "send" && typeof id === "number" ? `message #${id}` : actLabel(act);
+    const what = act.kind === "send" && typeof id === "number" ? `message #${id} “${flat(act.body, 40)}”` : label;
     const accepted = `✓ ${what} ${outcome.deduped ? "was already accepted" : "accepted"}`;
-    if (outcome.resumed) return `${accepted}: ${outcome.resumed}, so it was finished straight to Honeybee with the same key`;
+    if (outcome.resumed) return `${accepted}: ${flat(outcome.resumed, 80)}, so it was finished straight to Honeybee with the same key`;
     return `${accepted} ${through}`;
   }
-  if (outcome.status === "unconfirmed") return `? ${actLabel(act)} not confirmed ${through}: ${outcome.message}`;
-  if (outcome.status === "unsent") return `✗ ${actLabel(act)} not sent, ${through} is not answering${act.kind === "send" ? "; your text is back in the composer" : ""}`;
-  return `✗ ${actLabel(act)} refused ${through}: ${outcome.message}${act.kind === "send" ? "; your text is back in the composer" : ""}`;
+  if (outcome.status === "unconfirmed") return `? ${label} not confirmed ${through}: ${flat(outcome.message, 100)}`;
+  if (outcome.status === "unsent") return `✗ ${label} not sent: ${through} is not answering${act.kind === "send" ? "; the text is back in the composer" : ""}`;
+  return `✗ ${label} refused ${through}: ${flat(outcome.message, 100)}${act.kind === "send" ? "; the text is back in the composer" : ""}`;
 }

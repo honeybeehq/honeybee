@@ -36,6 +36,7 @@ export class Sender {
     const outcome = await kernel.execute(keyedAct.key, type, payload);
     if ("lost" in outcome) {
       const finished = await this.viaHived(keyedAct);
+      if (finished.status === "unsent") return { status: "unconfirmed", lane: "apiary", message: `${outcome.lost}, and Honeybee could not be asked yet` };
       return finished.status === "done" ? { ...finished, resumed: outcome.lost } : finished;
     }
     if ("unconfirmed" in outcome) return { status: "unconfirmed", lane: "apiary", message: outcome.unconfirmed };

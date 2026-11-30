@@ -1,36 +1,44 @@
-import { dim, yellow } from "../../cli/src/style.ts";
 import type { MailPendingMessage, QuestionRow } from "../../core/src/types.ts";
-import { wrapText } from "./transcriptView.ts";
+import { line, type Line } from "./term.ts";
+import { clipCells } from "./text.ts";
+import { clean, wrapText } from "./transcriptView.ts";
 
 export const QUEUE_SHOWN = 3;
 
 const URGENCY_WORDS: Readonly<Record<string, string>> = { now: "now", next: "next", idle: "when idle" };
 
-function flat(text: string, max: number): string {
-  const one = text.replace(/\s+/g, " ").trim();
-  return one.length > max ? `${one.slice(0, max - 1)}…` : one;
+export function flat(text: string, max: number): string {
+  return clipCells(clean(text).replace(/\s+/g, " ").trim(), Math.max(8, max));
 }
 
-export function queueStrip(messages: readonly MailPendingMessage[], hasMore: boolean, width: number): string[] {
+export function queueStrip(messages: readonly MailPendingMessage[], hasMore: boolean, width: number): Line[] {
   if (messages.length === 0) return [];
-  const lines = [dim(`Queued for this session (${messages.length}${hasMore ? "+" : ""}) · /cancel <#> drops one before it is delivered`)];
+  const out = [line(`Queued for this session (${messages.length}${hasMore ? "+" : ""}) · /cancel <#> drops one before it is delivered`, "dim")];
   for (const message of messages.slice(0, QUEUE_SHOWN)) {
     const held = message.deliveryHold ? " held" : "";
-    lines.push(dim(`  #${message.id} ${URGENCY_WORDS[message.urgency] ?? message.urgency}${held}  ${flat(message.body, Math.max(20, width - 24))}`));
+    out.push(line(`  #${message.id} ${URGENCY_WORDS[message.urgency] ?? "?"}${held}  ${flat(message.body, Math.max(20, width - 24))}`, "dim"));
   }
-  if (messages.length > QUEUE_SHOWN) lines.push(dim(`  … ${messages.length - QUEUE_SHOWN} more`));
-  return lines;
+  if (messages.length > QUEUE_SHOWN) out.push(line(`  … ${messages.length - QUEUE_SHOWN} more`, "dim"));
+  return out;
 }
 
-export function questionStrip(question: QuestionRow | null, width: number, maxLines: number): string[] {
+export function questionLines(question: QuestionRow, width: number): string[] {
+  const room = Math.max(20, width - 2);
+  return [
+    ...wrapText(question.text, room),
+    ...(question.options?.length ? ["", ...question.options.flatMap((option, index) => wrapText(`#${index + 1} ${option}`, room))] : []),
+  ];
+}
+
+export function questionStrip(question: QuestionRow | null, width: number, maxLines: number): Line[] {
   if (!question) return [];
   const room = Math.max(20, width - 2);
   const text = wrapText(question.text, room);
-  const options = question.options?.length ? wrapText(question.options.map((option, index) => `#${index + 1} ${option.replace(/\s+/g, " ")}`).join("   "), room) : [];
+  const options = question.options?.length ? wrapText(question.options.map((option, index) => `#${index + 1} ${clean(option).replace(/\s+/g, " ")}`).join("   "), room) : [];
   const hint = question.options?.length ? "/answer #<n> picks an option · /answer <words> answers in your own words" : "/answer <your answer>";
   const budget = Math.max(2, maxLines - options.length - 1);
   const shown = text.length > budget ? [...text.slice(0, budget - 1), "… (more: /question shows it all)"] : text;
-  return [...shown.map((line, index) => yellow(`${index === 0 ? "? " : "  "}${line}`)), ...options.map((line) => yellow(`  ${line}`)), dim(`  ${hint}`)];
+  return [...shown.map((text, index) => line(`${index === 0 ? "? " : "  "}${text}`, "yellow")), ...options.map((text) => line(`  ${text}`, "yellow")), line(`  ${hint}`, "dim")];
 }
 
 export function answerFor(question: QuestionRow | null, arg: string): { answer: string } | { error: string } {

@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { MailPendingMessage, QuestionRow } from "../../core/src/types.ts";
 import { answerFor, cancelTarget, queueStrip, questionStrip } from "../src/strips.ts";
+import { lineText, type Line } from "../src/term.ts";
 
 const question = (options: string[] | null, text = "Ship it?"): QuestionRow => ({ id: "q1", beeId: "b", text, options, status: "open" }) as unknown as QuestionRow;
 const pending = (id: number, urgency = "idle"): MailPendingMessage => ({ id, beeId: "b", body: `note ${id}`, urgency }) as unknown as MailPendingMessage;
-const plain = (lines: string[]): string[] => lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+const plain = (lines: Line[]): string[] => lines.map(lineText);
 
 test("options are picked by #n, by exact label, and a bare number is never guessed", () => {
   const numeric = question(["1", "5", "10"]);
@@ -38,5 +39,5 @@ test("the question strip shows the whole question and every option, up to its bu
 test("the queue shows at most three messages", () => {
   const lines = queueStrip([pending(1), pending(2), pending(3), pending(4)], false, 80);
   assert.equal(lines.length, 5);
-  assert.match(lines[4]!, /1 more/);
+  assert.match(lineText(lines[4]!), /1 more/);
 });

@@ -31,7 +31,8 @@ export class KeyParser {
   private paste: string | null = null;
 
   push(chunk: string): KeyEvent[] {
-    if (this.paste === null && this.pending === "" && isUnbracketedPaste(chunk)) return [{ type: "paste", text: chunk.replace(/\r\n?/g, "\n") }];
+    if (this.paste === null && this.pending === "" && isUnbracketedPaste(chunk)) return [{ type: "paste", text: pastedText(chunk) }];
+    const alone = this.pending === "" && chunk === "\x1b";
     const events: KeyEvent[] = [];
     let input = this.pending + chunk;
     this.pending = "";
@@ -83,7 +84,7 @@ export class KeyParser {
           }
         }
         flushText();
-        events.push({ type: "key", name: "escape" });
+        if (alone) events.push({ type: "key", name: "escape" });
         input = input.slice(1);
         continue;
       }
@@ -121,6 +122,12 @@ function partialSuffix(input: string, marker: string): number {
   return 0;
 }
 
+const SINGLE_KEYS = new Set(["\x1b\r", "\x1b\n"]);
+
 export function isUnbracketedPaste(chunk: string): boolean {
-  return chunk.length > 1 && !chunk.includes("\x1b") && /[\r\n](?=[^\r\n])/.test(chunk);
+  return chunk.length > 1 && !SINGLE_KEYS.has(chunk) && !chunk.includes("\x1b[200~") && /[\r\n\t]/.test(chunk);
+}
+
+function pastedText(chunk: string): string {
+  return chunk.replace(/\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -\/]*[0-~])?/g, "").replace(/\r\n?/g, "\n");
 }

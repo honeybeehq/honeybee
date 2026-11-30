@@ -1,19 +1,14 @@
 import type { TranscriptProjectedEvent } from "../../adapters/src/transcript.ts";
-import { bold, cyan, dim, displayWidth, green, red, yellow } from "../../cli/src/style.ts";
+import { line, span, type Line, type Style } from "./term.ts";
+import { cellWidth, clipCells, graphemeList, sanitizeBlock, segmentWidth } from "./text.ts";
 import type { Row } from "./transcript.ts";
-
-const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 export const PREVIEW_LINES = 4;
 export const ERROR_PREVIEW_LINES = 8;
 export const DIFF_PREVIEW_LINES = 8;
 
 export function clean(text: string): string {
-  return text
-    .replace(/\r\n?/g, "\n")
-    .replace(/\t/g, "  ")
-    .replace(/\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -\/]*[0-~])?/g, "")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
+  return sanitizeBlock(text);
 }
 
 export function wrapText(text: string, width: number): string[] {
@@ -24,73 +19,64 @@ export function wrapText(text: string, width: number): string[] {
       out.push("");
       continue;
     }
-    let line = "";
-    let lineWidth = 0;
+    let current = "";
+    let used = 0;
     for (const word of paragraph.split(/(\s+)/)) {
       if (word.length === 0) continue;
-      const wordWidth = displayWidth(word);
-      if (lineWidth + wordWidth <= room) {
-        line += word;
-        lineWidth += wordWidth;
+      const size = cellWidth(word);
+      if (used + size <= room) {
+        current += word;
+        used += size;
         continue;
       }
       if (/^\s+$/.test(word)) {
-        out.push(line);
-        line = "";
-        lineWidth = 0;
+        out.push(current);
+        current = "";
+        used = 0;
         continue;
       }
-      if (lineWidth > 0) out.push(line);
-      line = "";
-      lineWidth = 0;
-      for (const { segment } of graphemes.segment(word)) {
-        const segmentWidth = displayWidth(segment);
-        if (lineWidth + segmentWidth > room && lineWidth > 0) {
-          out.push(line);
-          line = "";
-          lineWidth = 0;
+      if (used > 0) out.push(current);
+      current = "";
+      used = 0;
+      for (const segment of graphemeList(word)) {
+        const segmentSize = segmentWidth(segment);
+        if (used + segmentSize > room && used > 0) {
+          out.push(current);
+          current = "";
+          used = 0;
         }
-        line += segment;
-        lineWidth += segmentWidth;
+        current += segment;
+        used += segmentSize;
       }
     }
-    out.push(line);
+    out.push(current);
   }
   return out;
 }
 
-function clip(text: string, width: number): string {
-  if (displayWidth(text) <= width) return text;
-  let out = "";
-  let used = 0;
-  for (const { segment } of graphemes.segment(text)) {
-    const size = displayWidth(segment);
-    if (used + size > width - 1) break;
-    out += segment;
-    used += size;
-  }
-  return `${out}…`;
-}
-
 function oneLine(text: string, max: number): string {
-  return clip(clean(text).replace(/\s+/g, " ").trim(), Math.max(8, max));
+  return clipCells(clean(text).replace(/\s+/g, " ").trim(), Math.max(8, max));
 }
 
 function inputSummary(input: unknown, max: number): string {
   if (input === undefined || input === null) return "";
   if (typeof input === "string") return oneLine(input, max);
-  if (typeof input !== "object") return String(input);
+  if (typeof input !== "object") return oneLine(String(input), max);
   const record = input as Record<string, unknown>;
   for (const key of ["command", "file_path", "path", "pattern", "query", "url", "description", "prompt"]) {
     const value = record[key];
     if (typeof value === "string" && value.length > 0) return oneLine(value, max);
   }
-  return oneLine(JSON.stringify(input), max);
+  return oneLine(JSON.stringify(input) ?? "", max);
 }
 
 function bodyLines(text: string): string[] {
-  const lines = clean(text).replace(/\n+$/, "").split("\n");
-  return lines.length === 1 && lines[0] === "" ? [] : lines;
+  const all = clean(text).replace(/\n+$/, "").split("\n");
+  return all.length === 1 && all[0] === "" ? [] : all;
+}
+
+function name(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim().length > 0 ? oneLine(value, 60) : fallback;
 }
 
 export interface RenderOptions {
@@ -101,139 +87,156 @@ export interface RenderOptions {
 export class TranscriptRenderer {
   private readonly toolNames = new Map<string, string>();
   private readonly shellsStarted = new Set<string>();
-  private last: "none" | "user" | "assistant" | "step" | "blank" = "none";
+  private last: "none" | "user" | "assistant" | "step" = "none";
   private readonly options: RenderOptions;
 
   constructor(options: RenderOptions) {
     this.options = options;
   }
 
-  rows(rows: readonly Row[]): string[] {
-    const lines: string[] = [];
-    for (const row of rows) for (const event of row.events) lines.push(...this.event(event));
-    return lines;
+  rows(rows: readonly Row[]): Line[] {
+    const out: Line[] = [];
+    for (const row of rows) for (const event of row.events) out.push(...this.safeEvent(event));
+    return out;
   }
 
-  private gap(lines: string[]): void {
-    if (this.last !== "none" && this.last !== "blank") lines.push("");
+  safeEvent(event: TranscriptProjectedEvent): Line[] {
+    try {
+      return this.event(event);
+    } catch {
+      this.last = "step";
+      const kind = typeof (event as { kind?: unknown } | null)?.kind === "string" ? oneLine((event as { kind: string }).kind, 30) : "unknown";
+      return [line(`  (an event skep could not show: ${kind})`, "dim")];
+    }
   }
 
-  private block(output: string, gutter: string, limit: number, colour: (line: string) => string = dim, end: "head" | "tail" = "head"): string[] {
+  private gap(out: Line[]): void {
+    if (this.last !== "none") out.push([]);
+  }
+
+  private stepGap(out: Line[]): void {
+    if (this.last === "assistant") out.push([]);
+  }
+
+  private block(output: string, gutter: string, limit: number, style: Style = "dim", end: "head" | "tail" = "head", styleOf?: (text: string) => Style): Line[] {
     const width = this.options.width;
-    const lines = bodyLines(output);
-    if (lines.length === 0) return [];
+    const all = bodyLines(output);
+    if (all.length === 0) return [];
     const room = Math.max(10, width - gutter.length);
-    if (this.options.expanded) return lines.flatMap((line) => wrapText(line, room).map((part) => colour(`${gutter}${part}`)));
-    const hidden = lines.length - limit;
-    const more = (where: string): string => dim(`${gutter}… ${hidden} ${where} line${hidden === 1 ? "" : "s"} · Ctrl-O shows all`);
+    const styled = (text: string): Line => line(`${gutter}${text}`, styleOf ? styleOf(text) : style);
+    if (this.options.expanded) return all.flatMap((text) => wrapText(text, room).map(styled));
+    const hidden = all.length - limit;
+    const more = (where: string): Line => line(`${gutter}… ${hidden} ${where} line${hidden === 1 ? "" : "s"} · Ctrl-O shows all`, "dim");
     if (end === "tail") {
-      const shown = lines.slice(-limit).map((line) => colour(`${gutter}${clip(line, room)}`));
+      const shown = all.slice(-limit).map((text) => styled(clipCells(text, room)));
       return hidden > 0 ? [more("earlier"), ...shown] : shown;
     }
-    const shown = lines.slice(0, limit).map((line) => colour(`${gutter}${clip(line, room)}`));
+    const shown = all.slice(0, limit).map((text) => styled(clipCells(text, room)));
     return hidden > 0 ? [...shown, more("more")] : shown;
   }
 
-  private diff(text: string): string[] {
-    const colour = (line: string): string => {
-      const body = line.replace(/^ {6}/, "");
-      if (body.startsWith("+") && !body.startsWith("+++")) return green(line);
-      if (body.startsWith("-") && !body.startsWith("---")) return red(line);
-      return dim(line);
-    };
-    return this.block(text, "      ", DIFF_PREVIEW_LINES, colour);
-  }
-
-  event(event: TranscriptProjectedEvent): string[] {
+  event(event: TranscriptProjectedEvent): Line[] {
     const width = this.options.width;
-    const lines: string[] = [];
+    const out: Line[] = [];
     switch (event.kind) {
       case "message": {
+        const text = typeof event.text === "string" ? event.text : "";
         if (event.role === "user") {
-          if (this.last !== "none") lines.push(dim("─".repeat(Math.max(4, width))));
-          lines.push(cyan(bold("› you")), ...wrapText(event.text, width - 2).map((line) => `  ${line}`));
+          if (this.last !== "none") out.push(line("─".repeat(Math.max(4, width)), "dim"));
+          out.push(line("› you", "you"), ...wrapText(text, width - 2).map((part) => line(`  ${part}`)));
           this.last = "user";
-          return lines;
+          return out;
         }
-        this.gap(lines);
-        if (event.role === "assistant") lines.push(...wrapText(event.text, width));
-        else lines.push(...wrapText(event.text, width - 2).map((line) => dim(`  ${line}`)));
+        this.gap(out);
+        if (event.role === "assistant") out.push(...wrapText(text, width).map((part) => line(part)));
+        else out.push(...wrapText(text, width - 2).map((part) => line(`  ${part}`, "dim")));
         this.last = "assistant";
-        return lines;
+        return out;
       }
       case "thinking":
-        if (this.last === "assistant") lines.push("");
-        lines.push(event.redacted || !event.text ? dim("  ∴ thinking…") : dim(`  ∴ ${oneLine(event.text, width - 4)}`));
+        this.stepGap(out);
+        out.push(line(event.redacted || !event.text ? "  ∴ thinking…" : `  ∴ ${oneLine(event.text, width - 4)}`, "dim"));
         this.last = "step";
-        return lines;
-      case "tool_call":
-        if (this.last === "assistant") lines.push("");
-        this.toolNames.set(event.callId, event.name);
-        lines.push(dim(`  ▸ ${event.name} ${inputSummary(event.input, width - event.name.length - 6)}`));
+        return out;
+      case "tool_call": {
+        this.stepGap(out);
+        const tool = name(event.name, "tool");
+        if (typeof event.callId === "string") this.toolNames.set(event.callId, tool);
+        out.push(line(`  ▸ ${tool} ${inputSummary(event.input, width - cellWidth(tool) - 6)}`, "dim"));
         this.last = "step";
-        return lines;
+        return out;
+      }
       case "tool_result": {
-        const name = event.name ?? this.toolNames.get(event.callId) ?? "tool";
-        const output = event.output ?? "";
+        const tool = name(event.name, this.toolNames.get(event.callId) ?? "tool");
+        const output = typeof event.output === "string" ? event.output : "";
         const count = bodyLines(output).length;
-        const images = event.images?.length ? ` · ${event.images.map((image) => `${image.mimeType.replace("image/", "")} image, ${formatBytes(Number(image.data))}`).join(", ")} (not shown in a terminal)` : "";
+        const images = Array.isArray(event.images) && event.images.length > 0
+          ? ` · ${event.images.map((image) => `${name(String(image?.mimeType ?? "").replace("image/", ""), "image")} image, ${formatBytes(Number(image?.data))}`).join(", ")} (not shown in a terminal)`
+          : "";
         if (event.isError) {
-          lines.push(red(`    ✗ ${name} failed${count > 1 ? ` (${count} lines)` : ""}`), ...this.block(output, "      ", ERROR_PREVIEW_LINES, red, "tail"));
+          out.push(line(`    ✗ ${tool} failed${count > 1 ? ` (${count} lines)` : ""}`, "red"), ...this.block(output, "      ", ERROR_PREVIEW_LINES, "red", "tail"));
         } else {
-          lines.push(dim(`    ✓ ${name}${count > 0 ? ` · ${count} line${count === 1 ? "" : "s"}` : ""}${images}`), ...this.block(output, "      ", PREVIEW_LINES));
+          out.push(line(`    ✓ ${tool}${count > 0 ? ` · ${count} line${count === 1 ? "" : "s"}` : ""}${images}`, "dim"), ...this.block(output, "      ", PREVIEW_LINES));
         }
         this.last = "step";
-        return lines;
+        return out;
       }
       case "shell": {
-        if (this.last === "assistant") lines.push("");
+        this.stepGap(out);
+        const command = typeof event.command === "string" ? event.command : "";
         if (event.status === "started") {
           this.shellsStarted.add(event.callId);
-          lines.push(dim(`  $ ${oneLine(event.command ?? "", width - 4)}`));
+          out.push(line(`  $ ${oneLine(command, width - 4)}`, "dim"));
           this.last = "step";
-          return lines;
+          return out;
         }
-        if (!this.shellsStarted.has(event.callId)) lines.push(dim(`  $ ${oneLine(event.command ?? "", width - 4)}`));
-        const failed = event.exitCode !== undefined && event.exitCode !== 0;
-        const took = event.durationMs !== undefined ? ` · ${(event.durationMs / 1000).toFixed(1)} s` : "";
+        if (!this.shellsStarted.has(event.callId)) out.push(line(`  $ ${oneLine(command, width - 4)}`, "dim"));
+        const failed = typeof event.exitCode === "number" && event.exitCode !== 0;
+        const took = typeof event.durationMs === "number" ? ` · ${(event.durationMs / 1000).toFixed(1)} s` : "";
         const output = [event.stdout, event.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
-        lines.push(failed ? red(`    ✗ exit ${event.exitCode}${took}`) : dim(`    ✓ done${took}`));
-        lines.push(...this.block(output, "      ", failed ? ERROR_PREVIEW_LINES : PREVIEW_LINES, failed ? red : dim, failed ? "tail" : "head"));
+        out.push(failed ? line(`    ✗ exit ${event.exitCode}${took}`, "red") : line(`    ✓ done${took}`, "dim"));
+        out.push(...this.block(output, "      ", failed ? ERROR_PREVIEW_LINES : PREVIEW_LINES, failed ? "red" : "dim", failed ? "tail" : "head"));
         this.last = "step";
-        return lines;
+        return out;
       }
       case "file_edit":
-        if (this.last === "assistant") lines.push("");
-        for (const file of event.files) {
-          const counts = `${file.addedLines !== undefined ? ` ${green(`+${file.addedLines}`)}` : ""}${file.removedLines !== undefined ? ` ${red(`-${file.removedLines}`)}` : ""}`;
-          lines.push(`${dim(`  ✎ ${file.changeKind ? `${file.changeKind} ` : ""}${file.path}`)}${counts}`);
-          if (file.diff) lines.push(...this.diff(file.diff));
+        this.stepGap(out);
+        for (const file of Array.isArray(event.files) ? event.files : []) {
+          const kind = typeof file.changeKind === "string" ? `${name(file.changeKind, "")} ` : "";
+          const head: Line = [span(`  ✎ ${kind}${name(file.path, "a file")}`, "dim")];
+          if (typeof file.addedLines === "number") head.push(span(` +${file.addedLines}`, "green"));
+          if (typeof file.removedLines === "number") head.push(span(` -${file.removedLines}`, "red"));
+          out.push(head);
+          if (typeof file.diff === "string") out.push(...this.block(file.diff, "      ", DIFF_PREVIEW_LINES, "dim", "head", diffStyle));
         }
         this.last = "step";
-        return lines;
+        return out;
       case "web_search":
-        if (this.last === "assistant") lines.push("");
-        lines.push(dim(`  ⌕ ${oneLine(event.query ?? "", width - 4)}`));
+        this.stepGap(out);
+        out.push(line(`  ⌕ ${oneLine(event.query ?? "", width - 4)}`, "dim"));
         this.last = "step";
-        return lines;
+        return out;
       case "interrupt":
-        lines.push(yellow("  — interrupted —"));
+        out.push(line("  — interrupted —", "yellow"));
         this.last = "step";
-        return lines;
+        return out;
       case "compaction":
-        lines.push(dim("  — context compacted —"));
+        out.push(line("  — context compacted —", "dim"));
         this.last = "step";
-        return lines;
+        return out;
       case "turn_end":
-        if (event.interrupted) lines.push(yellow("  — turn interrupted —"));
-        return lines;
-      case "turn_start":
-      case "token_usage":
-      case "quota":
-      case "unknown":
-        return lines;
+        if (event.interrupted) out.push(line("  — turn interrupted —", "yellow"));
+        return out;
+      default:
+        return out;
     }
   }
+}
+
+function diffStyle(text: string): Style {
+  if (text.startsWith("+") && !text.startsWith("+++")) return "green";
+  if (text.startsWith("-") && !text.startsWith("---")) return "red";
+  return "dim";
 }
 
 function formatBytes(bytes: number): string {
@@ -243,10 +246,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1048576).toFixed(1)} MB`;
 }
 
-export function rowLines(rows: readonly Row[], width: number, expanded = false): string[] {
+export function rowLines(rows: readonly Row[], width: number, expanded = false): Line[] {
   return new TranscriptRenderer({ width, expanded }).rows(rows);
 }
 
-export function eventLines(event: TranscriptProjectedEvent, width: number): string[] {
-  return new TranscriptRenderer({ width, expanded: false }).event(event);
+export function eventLines(event: TranscriptProjectedEvent, width: number): Line[] {
+  return new TranscriptRenderer({ width, expanded: false }).safeEvent(event);
 }

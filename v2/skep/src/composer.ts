@@ -1,4 +1,5 @@
-import { displayWidth } from "../../cli/src/style.ts";
+import { span, type Line } from "./term.ts";
+import { cellWidth, graphemeList, sanitizeText } from "./text.ts";
 import type { KeyEvent } from "./keys.ts";
 
 export type Urgency = "now" | "next" | "idle";
@@ -32,10 +33,10 @@ export class Composer {
     return this.commandMode;
   }
 
-  set(text: string): void {
+  set(text: string, keepCommand = false): void {
     this.text = text;
     this.cursor = text.length;
-    this.commandMode = false;
+    this.commandMode = keepCommand && text.startsWith("/");
   }
 
   clear(): void {
@@ -190,21 +191,38 @@ export class Composer {
 
 export const COMPOSER_MAX_ROWS = 6;
 
-export function composerLines(composer: Composer, width: number, placeholder: string): { lines: string[]; cursor: { row: number; col: number } } {
-  const prefix = composer.urgency === "next" ? "› " : composer.urgency === "now" ? "now › " : "queue › ";
+export function composerPrefix(composer: Composer): string {
+  if (composer.isCommand) return "command › ";
+  return composer.urgency === "next" ? "› " : composer.urgency === "now" ? "now › " : "queue › ";
+}
+
+export function composerLines(composer: Composer, width: number, placeholder: string): { lines: Line[]; cursor: { row: number; col: number } } {
+  const prefix = composerPrefix(composer);
+  const style = composer.isCommand ? "cyan" : composer.urgency === "next" ? undefined : "yellow";
   const room = Math.max(4, width - prefix.length - 1);
-  const logical = composer.text.split("\n");
+  const logical = composer.text.split("\n").map(sanitizeText);
   const before = composer.text.slice(0, composer.cursor).split("\n");
   const cursorLine = before.length - 1;
-  const cursorCol = displayWidth(before[before.length - 1] ?? "");
+  const cursorCol = cellWidth(sanitizeText(before[before.length - 1] ?? ""));
   const first = Math.max(0, Math.min(cursorLine - COMPOSER_MAX_ROWS + 1, logical.length - COMPOSER_MAX_ROWS));
   const shown = logical.slice(first, first + COMPOSER_MAX_ROWS);
   const shift = Math.max(0, cursorCol - room + 1);
-  const lines = shown.map((line, index) => {
+  const out: Line[] = shown.map((text, index) => {
     const lead = index === 0 && first === 0 ? prefix : " ".repeat(prefix.length);
-    const body = first + index === cursorLine ? [...line].slice(shift).join("") : line;
-    return `${lead}${body}`;
+    const body = first + index === cursorLine ? dropCells(text, shift) : text;
+    return [span(lead, style), span(body)];
   });
-  if (composer.empty) lines[0] = `${prefix}\x1b[2m${placeholder}\x1b[0m`;
-  return { lines, cursor: { row: cursorLine - first, col: prefix.length + cursorCol - shift } };
+  if (composer.empty) out[0] = [span(prefix, style), span(placeholder, "dim")];
+  return { lines: out, cursor: { row: cursorLine - first, col: prefix.length + cursorCol - shift } };
+}
+
+function dropCells(text: string, cells: number): string {
+  let dropped = 0;
+  const parts = graphemeList(text);
+  let index = 0;
+  while (index < parts.length && dropped < cells) {
+    dropped += cellWidth(parts[index]!);
+    index += 1;
+  }
+  return parts.slice(index).join("");
 }
