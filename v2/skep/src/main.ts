@@ -1,5 +1,6 @@
 import { callerHelloFor, resolveDaemonTarget } from "../../cli/src/target.ts";
 import { App } from "./app.ts";
+import { KernelLink, kernelHome } from "./kernel.ts";
 import { HivedLink } from "./link.ts";
 import { CLIENT_NAME } from "./name.ts";
 import { TtyScreen } from "./term.ts";
@@ -7,6 +8,7 @@ import { TtyScreen } from "./term.ts";
 export interface Options {
   dataDir?: string;
   socket?: string;
+  kernelHome?: string;
   session?: string;
 }
 
@@ -24,6 +26,7 @@ export function parseArgs(argv: readonly string[]): Options | { help: true } | {
     if (arg === "--version" || arg === "-v") return { version: true };
     if (arg === "--data-dir") options.dataDir = value();
     else if (arg === "--socket") options.socket = value();
+    else if (arg === "--kernel-home") options.kernelHome = value();
     else if (arg.startsWith("-")) throw new Error(`unknown flag ${arg}`);
     else if (options.session === undefined) options.session = arg;
     else throw new Error(`one session at a time; got ${options.session} and ${arg}`);
@@ -32,7 +35,7 @@ export function parseArgs(argv: readonly string[]): Options | { help: true } | {
 }
 
 const USAGE = [
-  `Usage: ${CLIENT_NAME} [session] [--data-dir dir] [--socket path]`,
+  `Usage: ${CLIENT_NAME} [session] [--data-dir dir] [--socket path] [--kernel-home dir]`,
   "  no session: the live list, sessions that need you on top",
   "  session:    a handle, unique name or id prefix",
 ].join("\n");
@@ -58,13 +61,19 @@ export async function runSkep(argv: string[]): Promise<number> {
     return 2;
   }
   const target = resolveDaemonTarget({ ...(parsed.dataDir ? { dataDirFlag: parsed.dataDir } : {}), ...(parsed.socket ? { socketFlag: parsed.socket } : {}) });
-  const app = new App({
+  let app: App | null = null;
+  const kernel = new KernelLink(kernelHome(parsed.kernelHome), () => app?.draw());
+  kernel.start();
+  app = new App({
     screen: new TtyScreen(),
+    kernel,
     transcriptRoot: target.cfg.transcriptSegments.storeDir,
     link: (self) => new HivedLink(
       { socketPath: target.cfg.socketPath, dataDir: target.cfg.dataDir, caller: callerHelloFor(target, false) },
       { snapshot: (snapshot) => self.onSnapshot(snapshot.views, snapshot.questions), events: (rows) => self.onEvents(rows), state: (state) => self.onState(state) },
     ),
   });
-  return app.run(parsed.session);
+  const code = await app.run(parsed.session);
+  kernel.stop();
+  return code;
 }

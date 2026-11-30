@@ -4,7 +4,8 @@ import type { HivedLink } from "./link.ts";
 
 export interface KernelExecution {
   readonly answering: boolean;
-  execute(key: string, type: string, payload: Record<string, unknown>): Promise<{ ok: true; result: unknown } | { ok: false; code: string; error: string } | { unconfirmed: string }>;
+  readonly first?: Promise<void>;
+  execute(key: string, type: string, payload: Record<string, unknown>): Promise<{ ok: true; result: unknown } | { ok: false; code: string; error: string } | { unconfirmed: string } | { lost: string }>;
 }
 
 export type HivedRequester = Pick<HivedLink, "request" | "live">;
@@ -23,6 +24,7 @@ export class Sender {
   }
 
   async run(keyedAct: KeyedAct): Promise<ActOutcome> {
+    if (this.kernel?.first) await this.kernel.first;
     if (this.kernel?.answering) return this.viaKernel(this.kernel, keyedAct);
     return this.viaHived(keyedAct);
   }
@@ -30,6 +32,10 @@ export class Sender {
   private async viaKernel(kernel: KernelExecution, keyedAct: KeyedAct): Promise<ActOutcome> {
     const { type, payload } = kernelAction(keyedAct.act);
     const outcome = await kernel.execute(keyedAct.key, type, payload);
+    if ("lost" in outcome) {
+      const finished = await this.viaHived(keyedAct);
+      return finished.status === "done" ? { ...finished, resumed: outcome.lost } : finished;
+    }
     if ("unconfirmed" in outcome) return { status: "unconfirmed", lane: "apiary", message: outcome.unconfirmed };
     if (outcome.ok) return { status: "done", lane: "apiary", result: outcome.result, deduped: deduped(outcome.result) };
     return { status: "refused", lane: "apiary", code: outcome.code, message: outcome.error };

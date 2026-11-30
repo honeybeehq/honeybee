@@ -15,6 +15,7 @@ import { TranscriptFeed, type Row } from "./transcript.ts";
 import { rowLines } from "./transcriptView.ts";
 
 const VIEW_COALESCE_MS = 50;
+export const APIARY_DOWN = "Apiary is not running. Messages go straight to Honeybee; Inbox, proofs and landing are unavailable.";
 const RESOLVE_LIMIT = 64;
 
 export class SessionState {
@@ -86,12 +87,14 @@ export class App {
   private readonly screen: Screen;
   private readonly transcriptRoot: string;
   private readonly sender: Sender;
+  private readonly kernel: KernelExecution | null;
 
   constructor(deps: AppDeps) {
     this.screen = deps.screen;
     this.transcriptRoot = deps.transcriptRoot;
     this.link = deps.link(this);
-    this.sender = new Sender(this.link, deps.kernel ?? null);
+    this.kernel = deps.kernel ?? null;
+    this.sender = new Sender(this.link, this.kernel);
   }
 
   run(session?: string): Promise<number> {
@@ -165,10 +168,12 @@ export class App {
   }
 
   banners(): string[] {
+    const banners: string[] = [];
+    if (!this.kernel?.answering) banners.push(APIARY_DOWN);
     const line = stateLine(this.linkState);
-    if (line === null) return [];
+    if (line === null) return banners;
     const when = this.lastLiveAt === null ? "" : ` Showing what it said at ${new Date(this.lastLiveAt).toLocaleTimeString()}.`;
-    return [`${line}${when}`];
+    return [...banners, `${line}${when}`];
   }
 
   private async openNamed(needle: string): Promise<void> {
@@ -376,7 +381,9 @@ export function outcomeLine(act: Act, outcome: ActOutcome): string {
   if (outcome.status === "done") {
     const id = (outcome.result as { messageId?: unknown } | null)?.messageId;
     const what = act.kind === "send" && typeof id === "number" ? `message #${id}` : actLabel(act);
-    return `✓ ${what} ${outcome.deduped ? "was already accepted" : "accepted"} ${through}`;
+    const accepted = `✓ ${what} ${outcome.deduped ? "was already accepted" : "accepted"}`;
+    if (outcome.resumed) return `${accepted}: ${outcome.resumed}, so it was finished straight to Honeybee with the same key`;
+    return `${accepted} ${through}`;
   }
   if (outcome.status === "unconfirmed") return `? ${actLabel(act)} not confirmed ${through}: ${outcome.message}`;
   return `✗ ${actLabel(act)} refused ${through}: ${outcome.message}`;
