@@ -125,7 +125,11 @@ export class App {
   onState(state: LinkState): void {
     if (state.kind === "mismatch" && this.onMismatch()) return this.done(REEXEC_EXIT);
     this.linkState = state;
-    if (state.kind === "live") this.lastLiveAt = Date.now();
+    if (state.kind === "live") {
+      this.lastLiveAt = Date.now();
+      if (this.session?.status?.includes("Honeybee is not answering")) this.session.status = "Honeybee is answering again; press Enter to send your text.";
+      if (this.session) void this.refreshPending(this.session);
+    }
     this.draw();
   }
 
