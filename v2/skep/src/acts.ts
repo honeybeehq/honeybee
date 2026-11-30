@@ -73,4 +73,5 @@ export type Lane = "apiary" | "honeybee";
 export type ActOutcome =
   | { status: "done"; lane: Lane; result: unknown; deduped: boolean; resumed?: string }
   | { status: "refused"; lane: Lane; code: string; message: string }
-  | { status: "unconfirmed"; lane: Lane; message: string };
+  | { status: "unconfirmed"; lane: Lane; message: string }
+  | { status: "unsent"; lane: Lane; message: string };

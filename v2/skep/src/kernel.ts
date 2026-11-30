@@ -31,7 +31,7 @@ export function readEndpoint(home: string, alive: (pid: number) => boolean = pro
   } catch {
     return null;
   }
-  if (!Number.isInteger(record.port) || typeof record.token !== "string" || !Number.isInteger(record.pid)) return null;
+  if (!Number.isInteger(record.port) || record.port! < 1 || record.port! > 65535 || typeof record.token !== "string" || !Number.isInteger(record.pid) || record.pid! <= 0) return null;
   return alive(record.pid!) ? { port: record.port!, token: record.token, pid: record.pid! } : null;
 }
 
@@ -86,7 +86,17 @@ export class KernelLink implements KernelExecution {
 
   start(): void {
     this.stopped = false;
-    void this.connect();
+    void this.connectSafely();
+  }
+
+  private async connectSafely(): Promise<void> {
+    try {
+      await this.connect();
+    } catch {
+      this.firstSettled();
+      this.socket = null;
+      this.lost();
+    }
   }
 
   stop(): void {
@@ -124,7 +134,7 @@ export class KernelLink implements KernelExecution {
     if (this.stopped || this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.connect();
+      void this.connectSafely();
     }, RECONNECT_MS);
     this.timer.unref();
   }

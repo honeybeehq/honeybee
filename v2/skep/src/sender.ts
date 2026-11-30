@@ -1,6 +1,8 @@
 import { RpcError } from "../../daemon/src/protocol.ts";
 import { hivedCall, kernelAction, type ActOutcome, type KeyedAct } from "./acts.ts";
-import type { HivedLink } from "./link.ts";
+import { LinkUnavailableError, type HivedLink } from "./link.ts";
+
+const NOT_EXECUTED = new Set(["daemon_starting", "protocol_mismatch", "local_peer_credentials_unavailable"]);
 
 export interface KernelExecution {
   readonly answering: boolean;
@@ -47,9 +49,11 @@ export class Sender {
       const result = await this.hived.request<unknown>(verb, params);
       return { status: "done", lane: "honeybee", result, deduped: deduped(result) };
     } catch (error) {
-      if (error instanceof RpcError) return { status: "refused", lane: "honeybee", code: error.code, message: error.message };
-      const code = (error as { code?: unknown }).code;
-      return { status: "refused", lane: "honeybee", code: typeof code === "string" ? code : "unavailable", message: error instanceof Error ? error.message : String(error) };
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof LinkUnavailableError) return { status: "unsent", lane: "honeybee", message };
+      if (error instanceof RpcError && NOT_EXECUTED.has(error.code)) return { status: "unsent", lane: "honeybee", message };
+      if (error instanceof RpcError) return { status: "refused", lane: "honeybee", code: error.code, message };
+      return { status: "unconfirmed", lane: "honeybee", message };
     }
   }
 }

@@ -1,5 +1,6 @@
 import { dim, yellow } from "../../cli/src/style.ts";
 import type { MailPendingMessage, QuestionRow } from "../../core/src/types.ts";
+import { wrapText } from "./transcriptView.ts";
 
 export const QUEUE_SHOWN = 3;
 
@@ -21,24 +22,31 @@ export function queueStrip(messages: readonly MailPendingMessage[], hasMore: boo
   return lines;
 }
 
-export function questionStrip(question: QuestionRow | null, width: number): string[] {
+export function questionStrip(question: QuestionRow | null, width: number, maxLines: number): string[] {
   if (!question) return [];
-  const lines = [yellow(`? ${flat(question.text, Math.max(20, width - 4))}`)];
-  if (question.options?.length) lines.push(yellow(`  ${question.options.map((option, index) => `${index + 1}) ${option}`).join("   ")}`));
-  lines.push(dim(question.options?.length ? "  /answer <number> or /answer <your own words>" : "  /answer <your answer>"));
-  return lines;
+  const room = Math.max(20, width - 2);
+  const text = wrapText(question.text, room);
+  const options = question.options?.length ? wrapText(question.options.map((option, index) => `#${index + 1} ${option.replace(/\s+/g, " ")}`).join("   "), room) : [];
+  const hint = question.options?.length ? "/answer #<n> picks an option · /answer <words> answers in your own words" : "/answer <your answer>";
+  const budget = Math.max(2, maxLines - options.length - 1);
+  const shown = text.length > budget ? [...text.slice(0, budget - 1), "… (more: /question shows it all)"] : text;
+  return [...shown.map((line, index) => yellow(`${index === 0 ? "? " : "  "}${line}`)), ...options.map((line) => yellow(`  ${line}`)), dim(`  ${hint}`)];
 }
 
 export function answerFor(question: QuestionRow | null, arg: string): { answer: string } | { error: string } {
   if (!question) return { error: "This session has no open question." };
   const text = arg.trim();
-  if (text.length === 0) return { error: "Say what to answer: /answer <number> or /answer <words>." };
+  if (text.length === 0) return { error: "Say what to answer: /answer #<n> or /answer <words>." };
   const options = question.options ?? [];
-  if (/^\d+$/.test(text) && options.length > 0) {
-    const chosen = options[Number(text) - 1];
-    if (chosen === undefined) return { error: `Choose 1 to ${options.length}.` };
+  const pick = /^#(\d+)$/.exec(text);
+  if (pick) {
+    const chosen = options[Number(pick[1]) - 1];
+    if (chosen === undefined) return { error: options.length === 0 ? "This question has no options; answer in words." : `Choose #1 to #${options.length}.` };
     return { answer: chosen };
   }
+  const exact = options.find((option) => option === text);
+  if (exact !== undefined) return { answer: exact };
+  if (/^\d+$/.test(text) && options.length > 0) return { error: `"${text}" is not one of the options. Use #<n> to pick option n, or answer in words.` };
   return { answer: text };
 }
 

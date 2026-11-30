@@ -13,13 +13,14 @@ export type ComposerAction =
   | { type: "ignored" };
 
 export const ESCAPE_PAIR_MS = 600;
-const URGENCY_COMMANDS: Readonly<Record<string, Urgency>> = { "/now": "now", "/next": "next", "/queue": "idle", "/idle": "idle" };
+export const URGENCY_COMMANDS: Readonly<Record<string, Urgency>> = { now: "now", next: "next", queue: "idle", idle: "idle" };
+const URGENCY_CYCLE: Readonly<Record<Urgency, Urgency>> = { next: "now", now: "idle", idle: "next" };
 
 export class Composer {
   text = "";
   cursor = 0;
   urgency: Urgency = "next";
-  private pasted = false;
+  private commandMode = false;
   private lastEscapeAt = -Infinity;
   private ctrlXAt = -Infinity;
 
@@ -27,16 +28,24 @@ export class Composer {
     return this.text.length === 0;
   }
 
+  get isCommand(): boolean {
+    return this.commandMode;
+  }
+
   set(text: string): void {
     this.text = text;
     this.cursor = text.length;
-    this.pasted = true;
+    this.commandMode = false;
   }
 
   clear(): void {
     this.text = "";
     this.cursor = 0;
-    this.pasted = false;
+    this.commandMode = false;
+  }
+
+  private settle(): void {
+    if (!this.text.startsWith("/")) this.commandMode = false;
   }
 
   key(event: KeyEvent, now: number): ComposerAction {
@@ -45,11 +54,13 @@ export class Composer {
     if (event.type !== "key" || event.name !== "escape") this.lastEscapeAt = -Infinity;
     if (event.type === "paste") {
       this.insert(event.text);
-      this.pasted = true;
+      this.settle();
       return { type: "changed" };
     }
     if (event.type === "text") {
+      if (this.empty && event.text.startsWith("/")) this.commandMode = true;
       this.insert(event.text);
+      this.settle();
       return { type: "changed" };
     }
     switch (event.name) {
@@ -57,6 +68,9 @@ export class Composer {
         return this.submit();
       case "newline":
         this.insert("\n");
+        return { type: "changed" };
+      case "tab":
+        this.urgency = URGENCY_CYCLE[this.urgency];
         return { type: "changed" };
       case "ctrl-c":
         if (this.empty) return { type: "leave" };
@@ -88,12 +102,13 @@ export class Composer {
         if (this.cursor === 0) return { type: "ignored" };
         this.text = this.text.slice(0, this.cursor - 1) + this.text.slice(this.cursor);
         this.cursor -= 1;
-        if (this.empty) this.pasted = false;
+        this.settle();
         return { type: "changed" };
       case "delete":
       case "ctrl-d":
         if (this.cursor >= this.text.length) return { type: "ignored" };
         this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + 1);
+        this.settle();
         return { type: "changed" };
       case "left":
         this.cursor = Math.max(0, this.cursor - 1);
@@ -108,16 +123,19 @@ export class Composer {
         const start = this.lineStart();
         this.text = this.text.slice(0, start) + this.text.slice(this.cursor);
         this.cursor = start;
+        this.settle();
         return { type: "changed" };
       }
       case "ctrl-k":
         this.text = this.text.slice(0, this.cursor) + this.text.slice(this.lineEnd());
+        this.settle();
         return { type: "changed" };
       case "ctrl-w": {
         const before = this.text.slice(0, this.cursor);
         const cut = before.replace(/\S+\s*$/, "");
         this.text = cut + this.text.slice(this.cursor);
         this.cursor = cut.length;
+        this.settle();
         return { type: "changed" };
       }
       default:
@@ -128,20 +146,11 @@ export class Composer {
   private submit(): ComposerAction {
     const text = this.text;
     if (text.trim().length === 0) return { type: "ignored" };
-    if (!this.pasted && text.startsWith("/") && !text.startsWith("//")) {
-      const match = /^(\/\S+)\s*([\s\S]*)$/.exec(text.trim())!;
-      const name = match[1]!.toLowerCase();
-      const arg = match[2]!.trim();
-      this.clear();
-      const urgency = URGENCY_COMMANDS[name];
-      if (urgency && arg.length === 0) {
-        this.urgency = urgency;
-        return { type: "changed" };
-      }
-      if (urgency) return { type: "send", text: arg, urgency };
-      return { type: "command", name: name.slice(1), arg };
+    if (this.commandMode && !text.startsWith("//")) {
+      const match = /^\/(\S*)\s*([\s\S]*)$/.exec(text.trim())!;
+      return { type: "command", name: match[1]!.toLowerCase(), arg: match[2]!.trim() };
     }
-    const body = !this.pasted && text.startsWith("//") ? text.slice(1) : text;
+    const body = this.commandMode ? text.slice(1) : text;
     const urgency = this.urgency;
     this.clear();
     this.urgency = "next";

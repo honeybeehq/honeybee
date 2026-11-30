@@ -17,21 +17,39 @@ test("Enter sends at next; Alt-Enter adds a line", () => {
   assert.equal(composer.empty, true);
 });
 
-test("/now and /queue set the urgency of the next send only", () => {
+test("Tab cycles the urgency of the next send, which then resets", () => {
   const composer = new Composer();
-  typed(composer, text("/now"), key("enter"));
+  typed(composer, key("tab"));
   assert.equal(composer.urgency, "now");
   assert.deepEqual(typed(composer, text("stop that"), key("enter")).at(-1), { type: "send", text: "stop that", urgency: "now" });
   assert.equal(composer.urgency, "next");
-  assert.deepEqual(typed(composer, text("/queue after this"), key("enter")).at(-1), { type: "send", text: "after this", urgency: "idle" });
+  typed(composer, key("tab"), key("tab"));
+  assert.equal(composer.urgency, "idle");
 });
 
-test("a pasted slash is text, // escapes a typed slash, other slashes are commands", () => {
+test("a command is only what was typed at the start of an empty composer", () => {
   const composer = new Composer();
   composer.key({ type: "paste", text: "/Users/trmd/file.ts" }, 0);
   assert.deepEqual(composer.key(key("enter"), 0), { type: "send", text: "/Users/trmd/file.ts", urgency: "next" });
   assert.deepEqual(typed(composer, text("//compact"), key("enter")).at(-1), { type: "send", text: "/compact", urgency: "next" });
-  assert.deepEqual(typed(composer, text("/answer 2"), key("enter")).at(-1), { type: "command", name: "answer", arg: "2" });
+  assert.deepEqual(typed(composer, text("/answer #2"), key("enter")).at(-1), { type: "command", name: "answer", arg: "#2" });
+  assert.equal(composer.text, "/answer #2");
+  composer.clear();
+  typed(composer, text("note: "), key("home"), key("ctrl-k"), text("/stop"));
+  assert.equal(composer.isCommand, true);
+  assert.equal(typed(composer, key("enter")).at(-1)?.type, "command");
+  composer.clear();
+  typed(composer, text("x /stop"));
+  assert.deepEqual(typed(composer, key("enter")).at(-1), { type: "send", text: "x /stop", urgency: "next" });
+  composer.set("/stop");
+  assert.equal(typed(composer, key("enter")).at(-1)?.type, "send");
+});
+
+test("a typed command keeps a paste as its argument", () => {
+  const composer = new Composer();
+  typed(composer, text("/now "));
+  composer.key({ type: "paste", text: "pasted words" }, 0);
+  assert.deepEqual(composer.key(key("enter"), 0), { type: "command", name: "now", arg: "pasted words" });
 });
 
 test("Ctrl-C clears a draft, then leaves", () => {

@@ -82,6 +82,9 @@ export async function runSkep(argv: string[]): Promise<number> {
       { snapshot: (snapshot) => self.onSnapshot(snapshot.views, snapshot.questions), events: (rows) => self.onEvents(rows), state: (state) => self.onState(state) },
     ),
   });
+  const crash = (error: unknown): void => app?.crash(error);
+  process.on("uncaughtException", crash);
+  process.on("unhandledRejection", crash);
   const code = await app.run(parsed.session);
   kernel.stop();
   if (code === REEXEC_EXIT && reexecTarget !== null) return runReexec(reexecTarget, argv, own);

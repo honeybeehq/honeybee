@@ -12,9 +12,8 @@ export function clean(text: string): string {
   return text
     .replace(/\r\n?/g, "\n")
     .replace(/\t/g, "  ")
-    .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")
-    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)?/g, "")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+    .replace(/\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -\/]*[0-~])?/g, "")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
 }
 
 export function wrapText(text: string, width: number): string[] {
