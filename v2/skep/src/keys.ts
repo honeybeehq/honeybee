@@ -31,6 +31,7 @@ export class KeyParser {
   private paste: string | null = null;
 
   push(chunk: string): KeyEvent[] {
+    if (this.paste === null && this.pending === "" && isUnbracketedPaste(chunk)) return [{ type: "paste", text: chunk.replace(/\r\n?/g, "\n") }];
     const events: KeyEvent[] = [];
     let input = this.pending + chunk;
     this.pending = "";
@@ -118,4 +119,8 @@ function partialSuffix(input: string, marker: string): number {
     if (marker.startsWith(input.slice(input.length - size))) return size;
   }
   return 0;
+}
+
+export function isUnbracketedPaste(chunk: string): boolean {
+  return chunk.length > 1 && !chunk.includes("\x1b") && /[\r\n](?=[^\r\n])/.test(chunk);
 }

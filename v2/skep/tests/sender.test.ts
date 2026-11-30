@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { RpcError } from "../../daemon/src/protocol.ts";
 import { hivedCall, kernelAction, keyed } from "../src/acts.ts";
 import { outcomeOf, readEndpoint } from "../src/kernel.ts";
+import { LinkUnavailableError } from "../src/link.ts";
 import { Sender, type KernelExecution } from "../src/sender.ts";
 
 class FakeHived {
@@ -70,6 +71,15 @@ test("an unconfirmed kernel outcome is not resent around the kernel", async () =
   assert.equal(hived.calls.length, 0);
 });
 
+test("a send whose fate is unknown is not confirmed, and one that never left is unsent", async () => {
+  const closed = { live: true, async request(): Promise<never> { throw new Error("the connection closed"); } };
+  assert.equal((await new Sender(closed, null).run(keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" }))).status, "unconfirmed");
+  const down = { live: false, async request(): Promise<never> { throw new LinkUnavailableError({ kind: "down", reason: "ECONNREFUSED" }); } };
+  assert.equal((await new Sender(down, null).run(keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" }))).status, "unsent");
+  const starting = { live: true, async request(): Promise<never> { throw new RpcError("daemon_starting", "starting"); } };
+  assert.equal((await new Sender(starting, null).run(keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" }))).status, "unsent");
+});
+
 test("a hived refusal is reported with its code", async () => {
   const hived = { live: true, async request(): Promise<never> { throw new RpcError("bee_not_found", "no such bee"); } };
   const outcome = await new Sender(hived, null).run(keyed({ kind: "archive", beeId: "b" }));
@@ -90,4 +100,6 @@ test("an endpoint whose kernel is gone does not count", () => {
   assert.equal(readEndpoint(home, () => false), null);
   assert.deepEqual(readEndpoint(home, () => true), { port: 1, token: "t", pid: 4242 });
   assert.equal(readEndpoint(join(home, "missing")), null);
+  writeFileSync(join(home, "kernel.endpoint.json"), JSON.stringify({ port: 70000, token: "t", pid: 4242 }));
+  assert.equal(readEndpoint(home, () => true), null);
 });

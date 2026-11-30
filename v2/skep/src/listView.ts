@@ -2,7 +2,7 @@ import { bold, cyan, dim, formatRelativeTime, inverse, padCell, red, yellow } fr
 import type { Frame } from "./term.ts";
 import type { Attention, RosterEntry } from "./roster.ts";
 import { CLIENT_NAME } from "./name.ts";
-import { wrapText } from "./transcriptView.ts";
+import { clean, wrapText } from "./transcriptView.ts";
 
 const MARKS: Readonly<Record<Attention, (text: string) => string>> = {
   question: (text) => yellow(bold(text)),
@@ -38,7 +38,8 @@ export function listFrame(model: ListModel, rows: number, columns: number): Fram
   lines.push(`${bold(CLIENT_NAME)}  ${model.entries.length} sessions${waiting > 0 ? `, ${yellow(`${waiting} need you`)}` : ""}`);
   for (const banner of model.banners) for (const line of wrapText(banner, columns)) lines.push(yellow(line));
   lines.push("");
-  const nameWidth = Math.max(8, Math.min(32, Math.max(0, ...model.entries.map((entry) => entry.name.length))));
+  const shown = (text: string): string => clean(text).replace(/\s+/g, " ");
+  const nameWidth = Math.max(8, Math.min(32, Math.max(0, ...model.entries.map((entry) => shown(entry.name).length))));
   const header = `  ${padCell("STATE", 10)} ${padCell("SESSION", nameWidth)} ${padCell("ID", 9)} ${padCell("AGENT", 7)} ${padCell("OUTPUT", 9)} WHY`;
   lines.push(dim(header));
   const room = Math.max(1, rows - lines.length - 2);
@@ -47,8 +48,8 @@ export function listFrame(model: ListModel, rows: number, columns: number): Fram
     const index = top + offset;
     const state = MARKS[entry.attention](padCell(WORDS[entry.attention], 10));
     const age = entry.lastOutputAt === null ? "—" : formatRelativeTime(entry.lastOutputAt, model.now);
-    const why = entry.question ? `“${entry.question.text.replace(/\s+/g, " ")}”` : entry.reason ?? "";
-    const line = `${index === model.selected ? ">" : " "} ${state} ${padCell(entry.name, nameWidth)} ${padCell(entry.handle ?? entry.beeId.slice(0, 8), 9)} ${padCell(entry.agent, 7)} ${padCell(age, 9)} ${dim(why)}`;
+    const why = entry.question ? `“${shown(entry.question.text)}”` : entry.reason ?? "";
+    const line = `${index === model.selected ? ">" : " "} ${state} ${padCell(shown(entry.name), nameWidth)} ${padCell(shown(entry.handle ?? entry.beeId.slice(0, 8)), 9)} ${padCell(shown(entry.agent), 7)} ${padCell(age, 9)} ${dim(why)}`;
     lines.push(index === model.selected ? inverse(line) : line);
   });
   if (model.entries.length === 0) lines.push(dim("  No active sessions."));

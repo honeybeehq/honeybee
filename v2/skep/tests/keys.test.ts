@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { KeyParser } from "../src/keys.ts";
+import { KeyParser, isUnbracketedPaste } from "../src/keys.ts";
 
 test("text, control keys and arrows parse in order", () => {
   const keys = new KeyParser();
@@ -33,4 +33,12 @@ test("a bracketed paste stays one event, even split across chunks, and is never 
 test("unknown escape sequences are dropped, not typed", () => {
   const keys = new KeyParser();
   assert.deepEqual(keys.push("\x1b[1;5Cx"), [{ type: "text", text: "x" }]);
+});
+
+test("without bracketed paste, a burst with inner newlines is a paste, not Enter presses", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("line one\r/stop\rline three"), [{ type: "paste", text: "line one\n/stop\nline three" }]);
+  assert.deepEqual(keys.push("typed\r"), [{ type: "text", text: "typed" }, { type: "key", name: "enter" }]);
+  assert.equal(isUnbracketedPaste("\r"), false);
+  assert.equal(isUnbracketedPaste("\x1b\r"), false);
 });

@@ -18,6 +18,42 @@ export interface Screen {
 
 const CSI = "\x1b[";
 
+const SKEP_SGR = /^\x1b\[(?:0|1|2|3|4|7|3[1-6]|90|1;33)?m/;
+const SEQUENCE = /^\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -\/]*[0-~])/;
+const UNSAFE = /[\x00-\x08\x0a-\x1a\x1c-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
+
+export function sanitizeLine(line: string): string {
+  let out = "";
+  let at = 0;
+  while (at < line.length) {
+    const char = line[at]!;
+    if (char === "\x1b") {
+      const rest = line.slice(at);
+      const own = SKEP_SGR.exec(rest);
+      if (own) {
+        out += own[0];
+        at += own[0].length;
+        continue;
+      }
+      const sequence = SEQUENCE.exec(rest);
+      at += sequence ? sequence[0].length : 1;
+      continue;
+    }
+    if (char === "\t") {
+      out += "  ";
+      at += 1;
+      continue;
+    }
+    if (UNSAFE.test(char)) {
+      at += 1;
+      continue;
+    }
+    out += char;
+    at += 1;
+  }
+  return out;
+}
+
 export function fitLine(line: string, width: number): string {
   if (width <= 0) return "";
   return visibleLength(line) > width ? truncate(line, width) : line;
@@ -27,7 +63,7 @@ export function composeFrame(frame: Frame, rows: number, columns: number): strin
   let out = `${CSI}?25l${CSI}H`;
   for (let row = 0; row < rows; row += 1) {
     const line = frame.lines[row] ?? "";
-    out += `${fitLine(line, columns)}${CSI}0m${CSI}K`;
+    out += `${fitLine(sanitizeLine(line), columns)}${CSI}0m${CSI}K`;
     if (row < rows - 1) out += "\r\n";
   }
   if (frame.cursor) out += `${CSI}${frame.cursor.row + 1};${Math.min(columns, frame.cursor.col + 1)}H${CSI}?25h`;
