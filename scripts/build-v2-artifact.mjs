@@ -42,6 +42,22 @@ await build({
   target: "node22",
   logLevel: "silent",
 });
+await build({
+  absWorkingDir: root,
+  entryPoints: [join(root, "v2", "skep", "src", "bin.ts")],
+  outfile: join(root, "dist", "skep.js"),
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  minify: false,
+  preserveSymlinks: true,
+  logLevel: "silent",
+  alias: {
+    "jsonc-parser": join(root, "node_modules", "jsonc-parser", "lib", "esm", "main.js"),
+  },
+  external: ["node-pty"],
+});
 for (const stale of (await readdir(outDir)).filter((name) => CLI_CHUNK_RE.test(name))) await rm(join(outDir, stale));
 await build({
   absWorkingDir: root,
@@ -155,5 +171,5 @@ if (runnerHostBytes > runnerHostMaxBytes) {
 }
 
 process.stdout.write(
-  `hive entry staged at dist/cli.js; v2 artifacts staged at dist/v2/cli.js, dist/v2/provision-worker.js, dist/v2/pool-worker.js, dist/v2/retention-worker.js, dist/v2/transcript-segment-worker.js, and dist/v2/runner-host.js (${runnerHostBytes} bytes)\n`,
+  `hive entry staged at dist/cli.js; skep at dist/skep.js; v2 artifacts staged at dist/v2/cli.js, dist/v2/provision-worker.js, dist/v2/pool-worker.js, dist/v2/retention-worker.js, dist/v2/transcript-segment-worker.js, and dist/v2/runner-host.js (${runnerHostBytes} bytes)\n`,
 );
