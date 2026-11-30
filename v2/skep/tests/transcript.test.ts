@@ -7,7 +7,7 @@ import { createTranscriptProjector } from "../../adapters/src/transcripts.ts";
 import { compressSegment, encodeProjectedSegment, lineDigest } from "../../core/src/transcriptSegment.ts";
 import type { TranscriptSegmentCursorRow } from "../../core/src/types.ts";
 import { LogTail, NO_CURSOR_TAIL_BYTES, decodeSegmentRows, tailStart } from "../src/transcript.ts";
-import { eventLines, wrapText } from "../src/transcriptView.ts";
+import { TranscriptRenderer, clean, eventLines, wrapText } from "../src/transcriptView.ts";
 
 const user = (text: string): string => JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text }] } });
 const assistant = (text: string): string => JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
@@ -81,4 +81,56 @@ test("tool calls and shell commands render as one line each", () => {
   assert.equal(eventLines({ kind: "tool_call", ts: "t", callId: "c", name: "Bash", input: { command: "git status" } }, 80).length, 1);
   assert.equal(eventLines({ kind: "shell", ts: "t", callId: "c", status: "started", command: "ls -la" }, 80).length, 1);
   assert.deepEqual(eventLines({ kind: "token_usage", ts: "t", usage: {} } as never, 80), []);
+});
+
+const plain = (lines: string[]): string[] => lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+
+test("session text cannot drive the terminal", () => {
+  assert.equal(clean("a\x1b[2J\x1b]0;title\x07b\x1b[31mc\x07\x00d"), "abcd");
+  assert.equal(clean("x\r\ny\tz"), "x\ny  z");
+});
+
+test("wide and joined graphemes are never split when a word breaks", () => {
+  const lines = wrapText("👨\u200d👩\u200d👧👨\u200d👩\u200d👧👨\u200d👩\u200d👧", 4);
+  assert.ok(lines.every((line) => !line.startsWith("\u200d")));
+  assert.equal(lines.join(""), "👨\u200d👩\u200d👧👨\u200d👩\u200d👧👨\u200d👩\u200d👧");
+});
+
+test("tool output shows a preview with a way to see all; failures show their end", () => {
+  const output = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+  const renderer = new TranscriptRenderer({ width: 80, expanded: false });
+  renderer.event({ kind: "tool_call", ts: "t", callId: "c1", name: "Read", input: { file_path: "/a.ts" } });
+  const ok = plain(renderer.event({ kind: "tool_result", ts: "t", callId: "c1", isError: false, output }));
+  assert.equal(ok[0], "    ✓ Read · 30 lines");
+  assert.equal(ok[1], "      line 1");
+  assert.match(ok.at(-1)!, /26 more lines · Ctrl-O shows all/);
+  const failed = plain(renderer.event({ kind: "tool_result", ts: "t", callId: "c2", isError: true, output }));
+  assert.match(failed[1]!, /22 earlier lines/);
+  assert.equal(failed.at(-1), "      line 30");
+  const all = plain(new TranscriptRenderer({ width: 80, expanded: true }).event({ kind: "tool_result", ts: "t", callId: "c1", isError: false, output }));
+  assert.equal(all.length, 31);
+});
+
+test("a command seen only when it completes still shows what ran", () => {
+  const lines = plain(new TranscriptRenderer({ width: 80, expanded: false }).event({ kind: "shell", ts: "t", callId: "e1", status: "completed", command: "npm test", exitCode: 1, stdout: "boom" }));
+  assert.deepEqual(lines, ["  $ npm test", "    ✗ exit 1", "      boom"]);
+  const renderer = new TranscriptRenderer({ width: 80, expanded: false });
+  renderer.event({ kind: "shell", ts: "t", callId: "e2", status: "started", command: "ls" });
+  assert.deepEqual(plain(renderer.event({ kind: "shell", ts: "t", callId: "e2", status: "completed", exitCode: 0 })), ["    ✓ done"]);
+});
+
+test("each new user turn starts with a rule", () => {
+  const renderer = new TranscriptRenderer({ width: 10, expanded: false });
+  const first = plain(renderer.event({ kind: "message", ts: "t", role: "user", text: "one" }));
+  renderer.event({ kind: "message", ts: "t", role: "assistant", text: "reply" });
+  const second = plain(renderer.event({ kind: "message", ts: "t", role: "user", text: "two" }));
+  assert.equal(first[0], "› you");
+  assert.equal(second[0], "─".repeat(10));
+});
+
+test("diffs show coloured lines with a way to see all", () => {
+  const diff = ["--- a/x", "+++ b/x", ...Array.from({ length: 12 }, (_, i) => `+add ${i}`)].join("\n");
+  const lines = plain(new TranscriptRenderer({ width: 80, expanded: false }).event({ kind: "file_edit", ts: "t", files: [{ path: "x", diff }] }));
+  assert.equal(lines[0], "  ✎ x");
+  assert.match(lines.at(-1)!, /6 more lines/);
 });

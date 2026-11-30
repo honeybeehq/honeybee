@@ -9,10 +9,10 @@ import { HivedLink, stateLine, type LinkState } from "./link.ts";
 import { Sender, type KernelExecution } from "./sender.ts";
 import { listFrame } from "./listView.ts";
 import { Roster, refreshFor } from "./roster.ts";
-import { sessionFrame, stateWord } from "./sessionView.ts";
+import { fitHint, sessionFrame, stateWord } from "./sessionView.ts";
 import type { Screen } from "./term.ts";
 import { TranscriptFeed, type Row } from "./transcript.ts";
-import { rowLines } from "./transcriptView.ts";
+import { TranscriptRenderer } from "./transcriptView.ts";
 import { answerFor, cancelTarget, queueStrip, questionStrip } from "./strips.ts";
 
 const VIEW_COALESCE_MS = 50;
@@ -41,26 +41,40 @@ export class SessionState {
     this.fromList = fromList;
   }
 
+  expanded = false;
+  private renderer = new TranscriptRenderer({ width: 80, expanded: false });
+
   layout(width: number): void {
     if (width === this.width) return;
     this.width = width;
-    this.lines = rowLines(this.rows, width);
+    this.rebuild();
+  }
+
+  toggleExpanded(): void {
+    this.expanded = !this.expanded;
+    this.scroll = 0;
+    this.rebuild();
+  }
+
+  private rebuild(): void {
+    this.renderer = new TranscriptRenderer({ width: this.width, expanded: this.expanded });
+    this.lines = this.renderer.rows(this.rows);
   }
 
   add(rows: Row[], placement: "append" | "prepend" | "reset"): void {
     if (placement === "reset") {
       this.rows = rows;
-      this.lines = rowLines(rows, this.width);
       this.scroll = 0;
+      this.rebuild();
       return;
     }
-    const added = rowLines(rows, this.width);
     if (placement === "prepend") {
       this.rows = [...rows, ...this.rows];
-      this.lines = [...added, ...this.lines];
+      this.rebuild();
       return;
     }
     this.rows.push(...rows);
+    const added = this.renderer.rows(rows);
     this.lines.push(...added);
     if (this.scroll > 0) this.scroll += added.length;
   }
@@ -284,8 +298,8 @@ export class App {
     strips.push(...questionStrip(question, this.screen.columns));
     strips.push(...queueStrip(session.pending, session.pendingMore, this.screen.columns));
     if (session.status) strips.push(session.status);
-    const composer = composerLines(session.composer, this.screen.columns, `message ${bee?.name ?? "this session"} · /now or /queue sets urgency · Alt-Enter new line`);
-    const lane = this.sender.lane === "apiary" ? "via Apiary" : "straight to Honeybee";
+    const composer = composerLines(session.composer, this.screen.columns, `message ${bee?.name ?? "this session"} · Alt-Enter new line · /now /queue urgency`);
+    const lane = this.sender.lane === "apiary" ? " via Apiary" : "";
     return sessionFrame({
       title,
       state: view ? stateWord(view.view, question !== null) : "",
@@ -293,8 +307,8 @@ export class App {
       strips,
       composer: composer.lines,
       composerCursor: composer.cursor,
-      hint: `Enter send ${lane} · Esc Esc interrupt · Ctrl-X Ctrl-E editor · Ctrl-C ${session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"} · /help`,
-    }, { lines: session.lines, scroll: session.scroll, more: session.feed?.hasOlder ? "older" : "start" }, this.screen.rows);
+      hint: fitHint([`Enter send${lane}`, `Ctrl-C ${session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Esc Esc interrupt", "/help", `Ctrl-O ${session.expanded ? "previews" : "all output"}`, "Ctrl-X Ctrl-E editor", "PgUp scroll"], this.screen.columns),
+    }, { lines: session.lines, scroll: session.scroll, more: session.feed?.hasOlder ? "older" : "start" }, this.screen.rows, this.screen.columns);
   }
 
   private onInput(chunk: string): void {
@@ -332,6 +346,11 @@ export class App {
       }
       if (event.name === "pagedown") {
         session.scroll = Math.max(0, session.scroll - page);
+        return this.draw();
+      }
+      if (event.name === "ctrl-o") {
+        session.toggleExpanded();
+        session.status = session.expanded ? "Showing all tool output · Ctrl-O shows previews again" : null;
         return this.draw();
       }
       if (event.name === "end" && session.composer.empty) {

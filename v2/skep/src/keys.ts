@@ -1,7 +1,7 @@
 export type KeyName =
   | "enter" | "newline" | "backspace" | "delete" | "tab" | "escape"
   | "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
-  | "ctrl-a" | "ctrl-c" | "ctrl-d" | "ctrl-e" | "ctrl-k" | "ctrl-l" | "ctrl-u" | "ctrl-w" | "ctrl-x";
+  | "ctrl-a" | "ctrl-c" | "ctrl-d" | "ctrl-e" | "ctrl-k" | "ctrl-l" | "ctrl-o" | "ctrl-u" | "ctrl-w" | "ctrl-x";
 
 export type KeyEvent =
   | { type: "key"; name: KeyName }
@@ -23,7 +23,7 @@ const SEQUENCES: ReadonlyArray<[string, KeyName]> = [
 const CONTROL: Readonly<Record<string, KeyName>> = {
   "\r": "enter", "\n": "newline", "\t": "tab", "\x7f": "backspace", "\x08": "backspace",
   "\x01": "ctrl-a", "\x03": "ctrl-c", "\x04": "ctrl-d", "\x05": "ctrl-e", "\x0b": "ctrl-k",
-  "\x0c": "ctrl-l", "\x15": "ctrl-u", "\x17": "ctrl-w", "\x18": "ctrl-x",
+  "\x0c": "ctrl-l", "\x0f": "ctrl-o", "\x15": "ctrl-u", "\x17": "ctrl-w", "\x18": "ctrl-x",
 };
 
 export class KeyParser {
