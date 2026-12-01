@@ -34,6 +34,7 @@ export interface AgyAcpOptions {
   resumeSessionId?: string;
   mcpServers?: readonly GrokMcpServerStdio[];
   bridgedMcpServers?: readonly GrokMcpServerStdio[];
+  systemPromptAppend?: string;
 }
 
 export interface AgySpawnPlan {
@@ -43,11 +44,20 @@ export interface AgySpawnPlan {
   mode?: string;
   allowPermissions: boolean;
   mcpConfigFiles?: string[];
+  appendSystemPrompts?: string[];
 }
 
 const AGY_PRINT_ONLY_VALUE_FLAGS = new Set(["--input-format", "--output-format", "--print-timeout", "--conversation", "--json-schema", "--project", "--settings"]);
 const AGY_PRINT_ONLY_BOOLEAN_FLAGS = new Set(["--print", "--prompt", "-p", "--continue", "-c", "--new-project", "--remote-agent", "--remote-control", "--disable-slash-commands"]);
 const AGY_ACP_VALUE_FLAGS = new Set(["--add-dir", "--agent", "--log-file", "--cli_log_file", "--gemini-dir", "--gemini_dir", "--app-data-dir", "--app_data_dir", "--cli_dir_name", "--cloud_code_endpoint", "--ide-mcp-port", "--ide_mcp_port", "--override_user_agent_name"]);
+
+export const AGY_APPEND_SYSTEM_PROMPT_FLAG = "--append-system-prompt";
+
+export function agyAdvertisesSystemPromptAppend(initializeResult: unknown): boolean {
+  const result = asObject(initializeResult);
+  const meta = asObject(asObject(result?.agentCapabilities)?._meta) ?? asObject(result?._meta);
+  return asObject(asObject(meta?.antigravity)?.systemPrompt)?.append === true;
+}
 
 function flagParts(arg: string): { flag: string; inline?: string } {
   const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
@@ -60,6 +70,7 @@ export function agySpawnPlan(args: readonly string[]): AgySpawnPlan {
   let mode: string | undefined;
   const allowPermissions = args.includes("--dangerously-skip-permissions");
   const mcpConfigFiles: string[] = [];
+  const appendSystemPrompts: string[] = [];
   const rest: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -76,6 +87,7 @@ export function agySpawnPlan(args: readonly string[]): AgySpawnPlan {
     else if (flag === "--effort") effort = value();
     else if (flag === "--mode") mode = value();
     else if (flag === "--mcp-config") mcpConfigFiles.push(value());
+    else if (flag === AGY_APPEND_SYSTEM_PROMPT_FLAG) appendSystemPrompts.push(value());
     else if (arg === "--dangerously-skip-permissions") continue;
     else if (AGY_PRINT_ONLY_VALUE_FLAGS.has(flag)) value();
     else if (AGY_PRINT_ONLY_BOOLEAN_FLAGS.has(flag)) continue;
@@ -89,6 +101,7 @@ export function agySpawnPlan(args: readonly string[]): AgySpawnPlan {
     ...(mode ? { mode } : {}),
     allowPermissions,
     ...(mcpConfigFiles.length > 0 ? { mcpConfigFiles } : {}),
+    ...(appendSystemPrompts.length > 0 ? { appendSystemPrompts } : {}),
   };
 }
 
@@ -244,10 +257,12 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
   let turnReply = "";
   let turnReplyOverflowed = false;
   const setupMethod = opts.resumeSessionId ? "session/resume" : "session/new";
-  const setupLine = acpRequest(AGY_ACP_SETUP_ID, setupMethod, {
+  let systemPromptAccepted = false;
+  const setupLine = (): string => acpRequest(AGY_ACP_SETUP_ID, setupMethod, {
     cwd: opts.cwd,
     mcpServers: [...(opts.mcpServers ?? []).map((server) => agyMcpServer(server)), ...(opts.bridgedMcpServers ?? []).map((server) => ({ ...server, args: [...server.args], env: server.env.map((entry) => ({ ...entry })) }))],
     ...(opts.resumeSessionId ? { sessionId: opts.resumeSessionId } : {}),
+    ...(systemPromptAccepted && opts.systemPromptAppend ? { _meta: { antigravity: { systemPrompt: { append: opts.systemPromptAppend } } } } : {}),
   });
 
   function configureFrom(index: number, sessionId: string): AdapterSignal[] {
@@ -270,6 +285,7 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
     }
     if (row.id === AGY_ACP_INITIALIZE_ID) {
       if (error !== undefined) return acpFailure(error, true);
+      systemPromptAccepted = agyAdvertisesSystemPromptAppend(row.result);
       if (opts.resumeSessionId) {
         const result = asObject(row.result);
         const caps = asObject(result?.agentCapabilities);
@@ -277,11 +293,11 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
         if (!sessions || !("resume" in sessions)) return acpFailure("Installed agy ACP does not advertise session/resume", true);
       }
       if (opts.authMethodId) return [{ kind: "respond", lines: [acpRequest(AGY_ACP_AUTHENTICATE_ID, "authenticate", { methodId: opts.authMethodId })] }];
-      return [{ kind: "respond", lines: [setupLine] }];
+      return [{ kind: "respond", lines: [setupLine()] }];
     }
     if (row.id === AGY_ACP_AUTHENTICATE_ID) {
       if (error !== undefined) return [{ kind: "flag", flag: "auth_needed", action: "set", detail: error.slice(0, 500) }];
-      return [{ kind: "respond", lines: [setupLine] }];
+      return [{ kind: "respond", lines: [setupLine()] }];
     }
     if (row.id === AGY_ACP_SETUP_ID) {
       if (error !== undefined) return acpFailure(error, true);

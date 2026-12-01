@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -87,6 +87,10 @@ function configure(message) {
   send({ jsonrpc: "2.0", id: message.id, result: { configOptions: configOptions(state) } });
 }
 
+function systemPromptAdvertised() {
+  return !existsSync(join(process.env.HOME ?? "", "agy-stub-no-system-prompt"));
+}
+
 function stopShape() {
   try {
     return JSON.parse(readFileSync(join(process.env.HOME ?? "", "agy-stub-stop.json"), "utf8"));
@@ -173,7 +177,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (message.method === "initialize") {
     send({ jsonrpc: "2.0", id: message.id, result: {
       protocolVersion: 1,
-      agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, load: {}, close: {} }, auth: { logout: {} } },
+      agentCapabilities: { loadSession: true, promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, load: {}, close: {} }, auth: { logout: {} }, ...(systemPromptAdvertised() ? { _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } } : {}) },
       agentInfo: { name: "Antigravity ACP Stub", version: "1.5.18" },
       authMethods: [
         { id: "oauth-personal", name: "Log in with Google" },

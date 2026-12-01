@@ -557,6 +557,50 @@ test("an agy bee given --mcp-config gets its http servers through the bridge and
   }
 });
 
+test("an agy bee given --append-system-prompt sends it as agy's system prompt on every session it starts or resumes, and never when agy does not advertise it", { timeout: 240_000 }, async () => {
+  const { client, daemon, dir, log, cleanup, account } = await rig();
+  try {
+    assert.ok((await client.request<DeployInfoResult>("deployInfo")).capabilities.includes("agy.system_prompt.v1"));
+    const a = await account("a");
+    const b = await account("b");
+    const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
+    const role = "You are the worker for task demo.\nReport to your orchestrator.";
+    const setups = () => stubLog(log).filter((m) => m.method === "session/new" || m.method === "session/resume") as Array<{ method: string; params: Record<string, unknown> }>;
+    const appended = (m: { params: Record<string, unknown> }) => ((m.params._meta as { antigravity?: { systemPrompt?: { append?: unknown } } } | undefined)?.antigravity?.systemPrompt?.append);
+
+    const { beeId } = await client.request<SpawnResult>("spawn", { name: "agy-role", agent: "agy", cwd: dir, args: ["acp", "--append-system-prompt", role, "--model", "gemini-4-neon"], account: a.id });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "agy booted with a system prompt", 60_000);
+    assert.equal(stubLog(log).some((m) => Array.isArray(m.argv) && (m.argv as string[]).some((arg) => arg.includes("append-system-prompt") || arg.includes("worker for task demo"))), false, "agy itself never sees the flag or its text");
+    assert.deepEqual(setups().map((m) => [m.method, appended(m)]), [["session/new", role]]);
+    const firstSession = (await view(beeId)).bee?.providerSessionId;
+
+    await client.request("stop", { beeId });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "stopped" ? true : null, "stopped", 30_000);
+    await client.request("send", { beeId, body: "after revive" });
+    await waitFor(async () => setups().length === 2 && (await view(beeId)).view.runtimeState === "idle" ? true : null, "revived and resumed", 60_000);
+    assert.deepEqual(setups().map((m) => [m.method, appended(m)]).at(-1), ["session/resume", role], "a revive resumes the session with the same system prompt");
+
+    await client.request<SwapAccountResult>("bee.swapAccount", { beeId, account: b.id });
+    await waitFor(async () => {
+      const current = await view(beeId);
+      return setups().length === 3 && current.bee?.account === b.id && /^agy-session-/.test(String(current.bee?.providerSessionId)) && current.bee?.providerSessionId !== firstSession && current.view.runtimeState === "idle" ? true : null;
+    }, "moved to b on a fresh session", 60_000);
+    assert.deepEqual(setups().map((m) => [m.method, appended(m)]).at(-1), ["session/new", role], "the fresh session after swap-account carries the system prompt");
+
+    const quiet = await account("quiet");
+    writeFileSync(join(quiet.home, "agy-stub-no-system-prompt"), "");
+    const before = setups().length;
+    const { beeId: plainId } = await client.request<SpawnResult>("spawn", { name: "agy-no-advert", agent: "agy", cwd: dir, args: ["acp", "--append-system-prompt", role], account: quiet.id });
+    await waitFor(async () => (await view(plainId)).view.runtimeState === "idle" ? true : null, "agy without the advertisement booted", 60_000);
+    const unadvertised = setups().slice(before);
+    assert.equal(unadvertised.length, 1);
+    assert.equal("_meta" in unadvertised[0]!.params, false, "an agy that does not advertise systemPrompt.append gets no _meta");
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
 test("the node.harnesses version probe runs agy --version with agy's auto-update disabled", () => {
   const env = versionProbeEnv(["agy"], { PATH: "/usr/bin" }, "/scratch");
   assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "1");

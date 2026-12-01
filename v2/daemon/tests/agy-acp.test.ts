@@ -61,6 +61,25 @@ test("agy ACP resumes with session/resume and authenticates only when the spawn 
   assert.ok(denied.some((signal) => signal.kind === "flag" && signal.flag === "auth_needed" && signal.action === "set"));
 });
 
+test("agy lifts --append-system-prompt off its argv and appends the placement note after it, only when initialize advertises it", () => {
+  const spec = BUILTIN_AGENTS.agy!;
+  const advertised = { jsonrpc: "2.0", id: 1, result: { agentCapabilities: { sessionCapabilities: { resume: {} }, _meta: { antigravity: { tier: true, systemPrompt: { append: true } } } } } };
+  const setupOf = (composed: ReturnType<typeof composeSpawn>, init: unknown) => firstRequest(composed.adapter!.parseLine(JSON.stringify(init)));
+  const both = composeSpawn(spec, "agy", { cwd: "/work", args: ["acp", "--append-system-prompt", "ROLE one", "--append-system-prompt=ROLE two"], providerSessionId: null }, [], "You moved to /cell.");
+  assert.deepEqual(both.args, ["acp"]);
+  assert.deepEqual((setupOf(both, advertised).params as Record<string, unknown>)._meta, { antigravity: { systemPrompt: { append: "ROLE one\n\nROLE two\n\nYou moved to /cell." } } });
+
+  const placementOnly = composeSpawn(spec, "agy", { cwd: "/work", args: ["acp"], providerSessionId: "saved" }, [], "You moved to /cell.");
+  const resumed = setupOf(placementOnly, advertised);
+  assert.equal(resumed.method, "session/resume");
+  assert.deepEqual((resumed.params as Record<string, unknown>)._meta, { antigravity: { systemPrompt: { append: "You moved to /cell." } } });
+
+  const silent = composeSpawn(spec, "agy", { cwd: "/work", args: ["acp", "--append-system-prompt", "ROLE"], providerSessionId: null });
+  assert.equal("_meta" in (setupOf(silent, { jsonrpc: "2.0", id: 1, result: { agentCapabilities: {} } }).params as Record<string, unknown>), false);
+  const none = composeSpawn(spec, "agy", { cwd: "/work", args: ["acp"], providerSessionId: null });
+  assert.equal("_meta" in (setupOf(none, advertised).params as Record<string, unknown>), false);
+});
+
 function wrapper(dir: string): string {
   const path = join(dir, "agy");
   writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${STUB}" "$@"\n`);

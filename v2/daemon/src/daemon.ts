@@ -624,12 +624,14 @@ export function composeSpawn(
     const authMethodId = spawnEnv[AGY_AUTH_METHOD_ENV];
     const fromConfig = agyMcpConfigFiles(plan.mcpConfigFiles ?? [], readMcpConfig);
     const configured = new Set([...fromConfig.filtered, ...fromConfig.bridged].map((server) => server.name));
+    const systemPromptAppend = [...(plan.appendSystemPrompts ?? []), ...(placementInstruction ? [placementInstruction] : [])].join("\n\n");
     return {
       ...(fromConfig.refused.length > 0 ? { mcpConfigRefused: fromConfig.refused } : {}),
       adapter: agyAcpAdapter({
         cwd: bee.cwd, allowPermissions: plan.allowPermissions,
         mcpServers: [...grokMcpServers.filter((server) => !configured.has(server.name)), ...fromConfig.filtered],
         bridgedMcpServers: fromConfig.bridged,
+        ...(systemPromptAppend ? { systemPromptAppend } : {}),
         ...(plan.model ? { model: plan.model } : {}),
         ...(plan.effort ? { effort: plan.effort } : {}),
         ...(plan.mode ? { mode: plan.mode } : {}),

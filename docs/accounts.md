@@ -244,6 +244,16 @@ in flight, closes the session and exits.
 Errors are redacted: the configured header values never appear in them, and an
 unreadable config file is reported without its contents.
 
+An agy bee takes `--append-system-prompt <text>` like Claude (daemon capability
+`agy.system_prompt.v1`); it may be repeated. The flag never reaches agy. When
+agy's `initialize` advertises `agentCapabilities._meta.antigravity.systemPrompt.append`,
+every `session/new` and `session/resume` carries
+`_meta: {antigravity: {systemPrompt: {append: <text>}}}`. The text is the bee's
+own `--append-system-prompt` values, then the placement note after a move,
+joined by blank lines. The flag is stored in the bee's args, so a revive, a move
+and `swap-account` (which starts a fresh agy session) send it again. An agy that
+does not advertise it gets no `_meta`.
+
 The background limits sweep only checks that the account's files are present.
 It never runs agy. `hive account verify <selector>` runs one sign-in check
 (`agy models` in the account home), which also lets agy refresh its Google
