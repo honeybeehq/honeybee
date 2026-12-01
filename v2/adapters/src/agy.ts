@@ -19,6 +19,7 @@ import {
   type TranscriptFamily, type TranscriptProjectedEvent, type TranscriptProjector, type TranscriptTokenUsage,
 } from "./transcript.ts";
 import { createGrokProjector, isGrokCheckpointState, type GrokCheckpointState, type GrokMcpServerStdio } from "./grok.ts";
+import { agyMcpServer } from "./agyMcpSchema.ts";
 
 export const AGY_ACP_SUBCOMMAND = "acp";
 export const AGY_AUTH_METHOD_ENV = "HIVE_AGY_AUTH_METHOD";
@@ -216,7 +217,7 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
   const setupMethod = opts.resumeSessionId ? "session/resume" : "session/new";
   const setupLine = acpRequest(AGY_ACP_SETUP_ID, setupMethod, {
     cwd: opts.cwd,
-    mcpServers: opts.mcpServers?.map((server) => ({ ...server, args: [...server.args], env: server.env.map((entry) => ({ ...entry })) })) ?? [],
+    mcpServers: opts.mcpServers?.map((server) => agyMcpServer(server)) ?? [],
     ...(opts.resumeSessionId ? { sessionId: opts.resumeSessionId } : {}),
   });
 

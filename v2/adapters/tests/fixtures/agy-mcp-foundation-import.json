@@ -1,0 +1,33 @@
+{
+  "name": "foundation_import",
+  "description": "Harvest a real React/TSX component (a .tsx/.jsx file — ShadCN-style, cva-variant, or plain) into an FdnComponent and merge it into a Foundation document (added if new, replaced if a component with that name already exists there), chain-committed when the target already has a chain. Two outcomes, both legitimate — check `mode` in the result, do not assume \"native\": \"native\" means the component became an ordinary, editable Foundation component (template body, when= branches, {{ prop.x }} interpolation) you can inspect/edit exactly like a hand-written one afterward. \"sealed\" means the source component's behavior could not be safely expressed that way (its Tailwind output could not be resolved statically, or two-or-more props interact in ways independent single-prop folding cannot reproduce — see the `report` entries for which) — the ENTIRE rendered markup+css was vendored verbatim as an opaque capsule instead. A sealed component still works correctly at bake time (same props in, same html out) but its body is not editable Foundation content; expect and accept this for genuinely complex source components rather than treating it as an import failure. Pass `sealed: true` to force capsule mode even when native projection would have succeeded (e.g. you want the vendored source preserved byte-for-byte). Pass `props` (an array of `{name, type, values?, required?, default?}`) to override auto-detected prop types, or to supply one for a prop the auto-detector could not classify (e.g. a `children: ReactNode` field — pass `{name: \"children\", type: \"string\"}`); overrides always win. .fdn.html documents are a small HTML subset, not general HTML/JS: prefer design tokens (var(--token), declared in the tokens block) over raw color/size values; interaction states use style-hover/style-focus/style-active/style-disabled attributes, never CSS :hover/:focus; conditional/iterated content uses when=\"<cond>\" and each=\"<alias> in <source>\" attributes, never script. Report codes (e.g. shorthand-expanded, off-token-value, excluded-element-dropped) are corrective, not fatal — they describe how the engine normalized or flagged input, not a failure.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "source": {
+        "type": "string",
+        "description": "Path to the .tsx/.jsx component file to harvest"
+      },
+      "into": {
+        "type": "string",
+        "description": "Path to the target .fdn.html document (must already exist)"
+      },
+      "name": {
+        "type": "string",
+        "description": "Component name override; default is the detected export name (or the file name)"
+      },
+      "props": {
+        "type": "array",
+        "description": "FdnProp overrides — always win over auto-detected props; required for props the auto-detector cannot classify"
+      },
+      "sealed": {
+        "type": "boolean",
+        "description": "Force sealed (opaque capsule) mode even if native projection would succeed"
+      }
+    },
+    "required": [
+      "source",
+      "into"
+    ]
+  }
+}

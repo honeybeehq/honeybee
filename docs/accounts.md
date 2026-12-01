@@ -193,6 +193,21 @@ Every agy bee runs `agy acp` (the Agent Client Protocol), whatever its sign-in
 method. Print-mode flags left in older bees' args are dropped. Session logs
 written in print mode still project.
 
+Gemini accepts only a subset of JSON Schema in tool declarations, so one MCP tool
+with, say, an array that has no `items` fails the whole turn with
+`INVALID_ARGUMENT (code 400)`. Every stdio MCP server Honeybee hands agy in
+`session/new` therefore runs behind a small filter started with the daemon's
+node: `node -e <filter> -- <server command> <args>`. The server keeps agy's
+stdin and stderr. Only the `tools/list` reply is rewritten:
+- An array with no `items` gets `items: {}`.
+- Local `$ref`s are inlined.
+- `oneOf` becomes `anyOf`, `allOf` is merged, `const` becomes `enum`, and a
+  type list becomes `nullable` or `anyOf`.
+- Anything outside the Vertex Schema subset (`$schema`, `additionalProperties`,
+  unknown formats, non-string enums, …) is dropped.
+Every other line passes through unchanged. The filter adds about 25 ms to a
+server's start and about 0.03 ms to a tool call.
+
 The background limits sweep only checks that the account's files are present.
 It never runs agy. `hive account verify <selector>` runs one sign-in check
 (`agy models` in the account home), which also lets agy refresh its Google
