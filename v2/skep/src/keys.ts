@@ -35,8 +35,11 @@ export class KeyParser {
   private paste: string | null = null;
   private lastAt = -Infinity;
   private lastPasteAt = -Infinity;
+  private armed = false;
 
   push(chunk: string, now = Date.now()): KeyEvent[] {
+    const wasArmed = this.armed;
+    this.armed = false;
     const events: KeyEvent[] = [];
     if (this.paste !== null && (chunk === "\x03" || now - this.lastAt > PASTE_STALL_MS)) {
       events.push({ type: "paste", text: this.paste.replace(/\r\n?/g, "\n") });
@@ -52,7 +55,7 @@ export class KeyParser {
     if (this.pending !== "" && this.paste === null && now - this.lastAt > PENDING_MS) this.pending = "";
     this.lastAt = now;
     if (this.paste === null && this.pending === "") {
-      if ((chunk === "\r" || chunk === "\n") && now - this.lastPasteAt <= PASTE_QUIET_MS) {
+      if ((chunk === "\r" || chunk === "\n") && wasArmed && now - this.lastPasteAt <= PASTE_QUIET_MS) {
         this.lastPasteAt = now;
         events.push({ type: "paste", text: "\n" });
         return events;
@@ -61,9 +64,13 @@ export class KeyParser {
       const head = start === -1 ? chunk : chunk.slice(0, start);
       if (isUnbracketedPaste(head)) {
         this.lastPasteAt = now;
+        this.armed = true;
         events.push({ type: "paste", text: pastedText(head) });
         if (start === -1) return events;
         chunk = chunk.slice(start);
+      } else if (start === -1 && isTextBurst(chunk)) {
+        this.lastPasteAt = now;
+        this.armed = true;
       }
     }
     const alone = this.pending === "" && chunk === "\x1b";
@@ -83,9 +90,12 @@ export class KeyParser {
           this.pending = input.slice(input.length - keep);
           return events;
         }
-        events.push({ type: "paste", text: (this.paste + input.slice(0, end)).replace(/\r\n?/g, "\n") });
+        const rest = input.slice(end + PASTE_END.length);
+        events.push({ type: "paste", text: (this.paste + input.slice(0, end) + (rest.includes(PASTE_START) ? "" : pastedText(rest))).replace(/\r\n?/g, "\n") });
         this.paste = null;
         this.lastPasteAt = now;
+        this.armed = true;
+        if (!rest.includes(PASTE_START)) return events;
         input = input.slice(end + PASTE_END.length);
         continue;
       }
@@ -164,4 +174,8 @@ export function isUnbracketedPaste(chunk: string): boolean {
 
 function pastedText(chunk: string): string {
   return chunk.replace(/\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -\/]*[0-~])?/g, "").replace(/\r\n?/g, "\n");
+}
+
+export function isTextBurst(chunk: string): boolean {
+  return chunk.length > 1 && /^[^\x00-\x1f\x7f]+$/u.test(chunk);
 }
