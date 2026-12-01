@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { createTranscriptProjector } from "../../adapters/src/transcripts.ts";
 import { compressSegment, encodeProjectedSegment, lineDigest } from "../../core/src/transcriptSegment.ts";
 import type { TranscriptSegmentCursorRow } from "../../core/src/types.ts";
-import { FIELD_MAX_CHARS, LogTail, MAX_LINE_BYTES, NO_CURSOR_TAIL_BYTES, TranscriptFeed, decodeSegmentRows, insideFolder, lightEvents, tailStart, type Row } from "../src/transcript.ts";
+import { FIELD_MAX_CHARS, LogTail, MAX_LINE_BYTES, NO_CURSOR_TAIL_BYTES, TranscriptFeed, decodeSegmentRows, insideFolder, lightEvents, openInside, tailStart, type Row } from "../src/transcript.ts";
 import { createDirectoryTranscriptObjectStore } from "../../daemon/src/transcriptObjectStore.ts";
 import { TranscriptRenderer, clean, eventLines, wrapText } from "../src/transcriptView.ts";
 import { lineText, type Line } from "../src/term.ts";
@@ -203,4 +203,20 @@ test("10: a tool call's input is bounded too", () => {
   assert.ok(event?.kind === "tool_call");
   assert.equal(typeof event.input, "string");
   assert.ok(String(event.input).length < FIELD_MAX_CHARS + 1000);
+});
+
+test("11: the log is opened once and checked through its handle; a link out of Honeybee's folder is refused", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "skep-data-"));
+  const outside = mkdtempSync(join(tmpdir(), "skep-elsewhere-"));
+  mkdirSync(join(dataDir, "logs"));
+  writeFileSync(join(dataDir, "logs", "a.jsonl"), `${user("inside")}\n`);
+  writeFileSync(join(outside, "b.jsonl"), `${user("outside")}\n`);
+  symlinkSync(join(outside, "b.jsonl"), join(dataDir, "logs", "link.jsonl"));
+  const opened = openInside(join(dataDir, "logs", "a.jsonl"), dataDir);
+  assert.ok(opened !== "outside");
+  const tail = new LogTail({ path: join(dataDir, "logs", "a.jsonl"), byteOffset: 0, lineNo: 0, projector: createTranscriptProjector("claude"), skipped: false }, opened.fd);
+  const rows = tail.read();
+  assert.ok(Array.isArray(rows) && rows.length === 1);
+  tail.close();
+  assert.equal(openInside(join(dataDir, "logs", "link.jsonl"), dataDir), "outside");
 });

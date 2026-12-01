@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
 import { sep } from "node:path";
 import type { TranscriptProjectedEvent, TranscriptProjector } from "../../adapters/src/transcript.ts";
 import { createTranscriptProjector, restoreTranscriptProjector } from "../../adapters/src/transcripts.ts";
@@ -89,16 +89,24 @@ export class LogTail {
   private skipping: boolean;
   private readonly identity: string;
   private readonly projector: TranscriptProjector;
+  private fd: number | null;
   skippedLongLines = 0;
   readonly path: string;
 
-  constructor(start: TailStart) {
+  constructor(start: TailStart, fd: number = openSync(start.path, "r")) {
     this.path = start.path;
     this.offset = start.byteOffset;
     this.lineNo = start.lineNo;
     this.projector = start.projector;
     this.skipping = start.skipped;
-    this.identity = fileIdentity(start.path);
+    this.fd = fd;
+    const stat = fstatSync(fd);
+    this.identity = `${stat.dev}:${stat.ino}`;
+  }
+
+  close(): void {
+    if (this.fd !== null) closeSync(this.fd);
+    this.fd = null;
   }
 
   get position(): number {
@@ -106,12 +114,20 @@ export class LogTail {
   }
 
   read(): Row[] | "shrunk" {
-    const stat = statSync(this.path);
-    if (stat.size < this.offset || `${stat.dev}:${stat.ino}` !== this.identity) return "shrunk";
+    const fd = this.fd;
+    if (fd === null) return "shrunk";
+    const stat = fstatSync(fd);
+    let current: string | null = null;
+    try {
+      const named = statSync(this.path);
+      current = `${named.dev}:${named.ino}`;
+    } catch {
+      current = null;
+    }
+    if (stat.size < this.offset || current !== this.identity) return "shrunk";
     const rows: Row[] = [];
     if (stat.size === this.offset) return rows;
-    const fd = openSync(this.path, "r");
-    try {
+    {
       const chunk = Buffer.alloc(Math.min(READ_CHUNK, stat.size - this.offset));
       while (this.offset < stat.size) {
         const count = readSync(fd, chunk, 0, Math.min(chunk.length, stat.size - this.offset), this.offset);
@@ -144,8 +160,6 @@ export class LogTail {
         }
         this.pieces.push(rest);
       }
-    } finally {
-      closeSync(fd);
     }
     return rows;
   }
@@ -159,10 +173,26 @@ export class LogTail {
   }
 }
 
-function fileIdentity(path: string): string {
-  const stat = statSync(path);
-  return `${stat.dev}:${stat.ino}`;
+export function openInside(path: string, folder: string | null): { fd: number; size: number } | "outside" {
+  const fd = openSync(path, "r");
+  try {
+    const opened = fstatSync(fd);
+    if (folder !== null) {
+      const real = realpathSync(path);
+      const named = statSync(real);
+      if (!insideFolder(real, folder) || named.dev !== opened.dev || named.ino !== opened.ino) {
+        closeSync(fd);
+        return "outside";
+      }
+    }
+    return { fd, size: opened.size };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
 }
+
+class OutsideError extends Error {}
 
 export function insideFolder(path: string, folder: string): boolean {
   try {
@@ -215,19 +245,19 @@ export class TranscriptFeed {
     this.stopFollow();
     this.tail = null;
     let note: string | null = read.note;
-    if (sessionLogPath && this.dataDir !== null && !insideFolder(sessionLogPath, this.dataDir)) {
-      note = "This session's log is outside Honeybee's data folder, so skep does not read it; showing what Honeybee has cut.";
-    } else if (sessionLogPath) {
+    if (sessionLogPath) {
       try {
-        const start = tailStart(this.harness, sessionLogPath, page.cursor, statSync(sessionLogPath).size);
+        const opened = openInside(sessionLogPath, this.dataDir);
+        if (opened === "outside") throw new OutsideError();
+        const start = tailStart(this.harness, sessionLogPath, page.cursor, opened.size);
         if (start.skipped) note = "Honeybee has not cut this session's first turn yet; showing its last 8 MiB.";
-        this.tail = new LogTail(start);
+        this.tail = new LogTail(start, opened.fd);
         const tailRows = this.tail.read();
         const last = rows.at(-1)?.line ?? 0;
         if (tailRows !== "shrunk") for (const row of tailRows) if (row.line > last) rows.push(row);
         if (this.tail.skippedLongLines > 0) note = `${this.tail.skippedLongLines} log line${this.tail.skippedLongLines === 1 ? " was" : "s were"} over 32 MiB and skipped.`;
-      } catch {
-        note = "The session log is not readable from here; showing what Honeybee has cut.";
+      } catch (error) {
+        note = error instanceof OutsideError ? "This session's log is outside Honeybee's data folder, so skep does not read it; showing what Honeybee has cut." : "The session log is not readable from here; showing what Honeybee has cut.";
       }
     }
     this.listener.note(note);
@@ -320,6 +350,7 @@ export class TranscriptFeed {
   }
 
   private stopFollow(): void {
+    this.tail?.close();
     this.watcher?.close();
     this.watcher = null;
     if (this.poll) clearInterval(this.poll);

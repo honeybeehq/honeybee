@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { KernelExecution } from "./sender.ts";
@@ -33,20 +33,25 @@ export type EndpointRefusal = "missing" | "not_a_plain_file" | "not_yours" | "re
 
 export function readEndpoint(home: string, alive: (pid: number) => boolean = processAlive, uid: number = process.getuid?.() ?? -1): KernelEndpoint | { refused: EndpointRefusal } {
   const path = join(home, ENDPOINT_FILE);
-  let stat;
+  let fd: number;
   try {
-    stat = lstatSync(path);
-  } catch {
-    return { refused: "missing" };
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    return { refused: (error as NodeJS.ErrnoException).code === "ELOOP" ? "not_a_plain_file" : "missing" };
   }
-  if (!stat.isFile() || stat.isSymbolicLink()) return { refused: "not_a_plain_file" };
-  if (stat.uid !== uid) return { refused: "not_yours" };
-  if ((stat.mode & 0o077) !== 0) return { refused: "readable_by_others" };
   let record: Partial<KernelEndpoint>;
   try {
-    record = JSON.parse(readFileSync(path, "utf8")) as Partial<KernelEndpoint>;
-  } catch {
-    return { refused: "malformed" };
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return { refused: "not_a_plain_file" };
+    if (stat.uid !== uid) return { refused: "not_yours" };
+    if ((stat.mode & 0o077) !== 0) return { refused: "readable_by_others" };
+    try {
+      record = JSON.parse(readFileSync(fd, "utf8")) as Partial<KernelEndpoint>;
+    } catch {
+      return { refused: "malformed" };
+    }
+  } finally {
+    closeSync(fd);
   }
   if (!Number.isInteger(record.port) || record.port! < 1 || record.port! > 65535 || typeof record.token !== "string" || !Number.isInteger(record.pid) || record.pid! <= 0 || typeof record.instanceId !== "string") return { refused: "malformed" };
   return alive(record.pid!) ? { port: record.port!, token: record.token, pid: record.pid!, instanceId: record.instanceId } : { refused: "not_running" };
