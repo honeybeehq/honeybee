@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { agyAcpAdapter, agySpawnPlan } from "../src/agy.ts";
-import { AGY_MCP_HTTP_BRIDGE_SCRIPT, AGY_TOOL_DECLARATION_LIMIT_BYTES, agyMcpConfigServers, fitGeminiToolDeclaration, sanitizeGeminiToolSchema } from "../src/agyMcpSchema.ts";
+import { AGY_DIRECT_MARK, AGY_MARKED_DIRECT_BYTES, AGY_MCP_HTTP_BRIDGE_SCRIPT, AGY_UNMARKED_DIRECT_BYTES, agyMcpConfigServers, agyToolExposure, sanitizeGeminiToolSchema } from "../src/agyMcpSchema.ts";
 
 const TOKEN = "Bearer secret-token-7f3a91";
 const foundationImport = JSON.parse(readFileSync(new URL("./fixtures/agy-mcp-foundation-import.json", import.meta.url), "utf8")) as { name: string; inputSchema: Record<string, unknown> };
@@ -31,7 +31,7 @@ async function kernel(reply: "json" | "sse"): Promise<{ url: string; seen: Seen[
       const result = body?.method === "initialize"
         ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "kernel", version: "0" } }
         : body?.method === "tools/list"
-          ? { tools: [{ name: "bees_self", description: "who am I", inputSchema: { type: "object", $schema: "x", properties: {} } }, foundationImport] }
+          ? { tools: [{ name: "bees_self", description: "who am I", inputSchema: { type: "object", $schema: "x", properties: {} }, _meta: { "honeybee/direct": true } }, { ...foundationImport, _meta: { "honeybee/direct": true } }] }
           : body?.method === "boom" ? null : { content: [{ type: "text", text: "self" }] };
       if (result === null) { response.writeHead(500).end(); return; }
       const message = { jsonrpc: "2.0", id: body!.id, result };
@@ -117,7 +117,7 @@ for (const reply of ["json", "sse"] as const) {
       const byId = new Map(out.map((row) => [row.id, row]));
       assert.equal((byId.get(1)!.result as { protocolVersion: string }).protocolVersion, "2025-06-18");
       const tools = (byId.get(2)!.result as { tools: Array<{ name: string; inputSchema: unknown }> }).tools;
-      assert.deepEqual(tools.map((tool) => tool.inputSchema), [{ type: "object", properties: {} }, fitGeminiToolDeclaration({ ...foundationImport, inputSchema: sanitizeGeminiToolSchema(foundationImport.inputSchema) }, AGY_TOOL_DECLARATION_LIMIT_BYTES, "tool_help").inputSchema, { type: "object", properties: { name: { type: "string" } }, required: ["name"] }]);
+      assert.deepEqual(tools.map((tool) => tool.inputSchema), [{ type: "object", properties: {} }, sanitizeGeminiToolSchema(foundationImport.inputSchema)]);
       assert.deepEqual(byId.get(3)!.result, { content: [{ type: "text", text: "self" }] });
       assert.equal((byId.get(4)!.error as { message: string }).message, "agy MCP http bridge: HTTP 500");
       assert.equal(code, 0);
@@ -302,7 +302,7 @@ test("agy MCP http bridge: the script still runs after the release build bundles
     await new Promise((resolve) => child.on("exit", resolve));
     assert.equal(stderr, "");
     const list = out.trim().split("\n").map((line) => JSON.parse(line) as { id: number; result: { tools?: Array<{ inputSchema: unknown }> } }).find((row) => row.id === 2)!;
-    assert.deepEqual(list.result.tools!.map((tool) => tool.inputSchema), [{ type: "object", properties: {} }, fitGeminiToolDeclaration({ ...foundationImport, inputSchema: sanitizeGeminiToolSchema(foundationImport.inputSchema) }, AGY_TOOL_DECLARATION_LIMIT_BYTES, "tool_help").inputSchema, { type: "object", properties: { name: { type: "string" } }, required: ["name"] }]);
+    assert.deepEqual(list.result.tools!.map((tool) => tool.inputSchema), [{ type: "object", properties: {} }, sanitizeGeminiToolSchema(foundationImport.inputSchema)]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     config.cleanup();
@@ -510,11 +510,14 @@ test("agy MCP http bridge: a kernel-initiated request reaches agy, agy's respons
   }
 });
 
-test("agy MCP http bridge: a tool too large for agy to keep declared is cut to fit, and tool_help answers its whole description and schema without asking the kernel", async () => {
-  const long = "Start a session. ".repeat(80);
-  const big = { name: "bees_spawn", description: long, inputSchema: { type: "object", properties: { prompt: { type: "string", minLength: 1, description: "what to do ".repeat(20) }, tags: { type: "array", items: { type: "string" }, maxItems: 8 } }, required: ["prompt"] } };
-  const small = { name: "bees_self", description: "who am I", inputSchema: { type: "object", properties: {} } };
-  const seen: string[] = [];
+test("agy MCP http bridge: only the tools the server marks direct are listed, the rest are found with tool_search and run with tool_call exactly as a direct call would", async () => {
+  const wide = (name: string, about: string) => ({ name, description: `${about} `.repeat(60), inputSchema: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] } });
+  const listed = [
+    { name: "bees_self", description: "who am I", inputSchema: { type: "object", properties: {} }, _meta: { "honeybee/direct": true, other: 1 } },
+    wide("bees_spawn", "Start a session."),
+    wide("landing_submit", "Hand in a proof."),
+  ];
+  const calls: Array<Record<string, unknown>> = [];
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     let raw = "";
     request.setEncoding("utf8");
@@ -522,37 +525,65 @@ test("agy MCP http bridge: a tool too large for agy to keep declared is cut to f
     request.on("end", () => {
       const body = raw ? JSON.parse(raw) as Record<string, unknown> : null;
       if (request.method !== "POST") { response.writeHead(200).end(); return; }
-      seen.push(String(body?.method));
       if (body?.method === "initialize") response.setHeader("mcp-session-id", "s");
       if (body && !("id" in body)) { response.writeHead(202).end(); return; }
-      const result = body?.method === "tools/list" ? { tools: [small, big] } : body?.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "kernel", version: "0" } } : { content: [{ type: "text", text: "called" }] };
-      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body!.id, result }));
+      if (body?.method === "tools/call") calls.push(body.params as Record<string, unknown>);
+      const params = body?.params as { name?: string; arguments?: unknown } | undefined;
+      const answer = body?.method === "tools/list" ? { result: { tools: listed } }
+        : body?.method === "initialize" ? { result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "kernel", version: "0" } } }
+          : params?.name === "nope" ? { error: { code: -32602, message: "No plugin serves the tool nope." } }
+            : { result: { content: [{ type: "text", text: `ran ${params?.name} ${JSON.stringify(params?.arguments)}` }] } };
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body!.id, ...answer }));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const config = configFile(`http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`);
+  const call = (id: number, name: string, input: unknown) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: input } });
   try {
     const { out } = await bridgeRun(config.path, [
       conversation[0]!, conversation[1]!, conversation[2]!,
-      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "tool_help", arguments: { name: "mcp_apiary-kernel_bees_spawn" } } },
-      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tool_help", arguments: { name: "bees_self" } } },
-      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "bees_spawn", arguments: { prompt: "x" } } },
+      call(3, "tool_search", { query: "start a session" }),
+      call(4, "tool_call", { name: "mcp_apiary-kernel_bees_spawn", arguments: { prompt: "x" } }),
+      call(5, "bees_spawn", { prompt: "x" }),
+      call(6, "tool_call", { name: "nope", arguments: {} }),
+      call(7, "nope", {}),
+      call(8, "tool_call", {}),
+      call(9, "bees_self", {}),
     ]);
     const byId = new Map(out.map((row) => [row.id, row]));
-    const tools = (byId.get(2)!.result as { tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> }).tools;
-    assert.deepEqual(tools.map((tool) => tool.name), ["bees_self", "bees_spawn", "tool_help"]);
-    assert.deepEqual(tools[0], small, "a small tool is untouched");
-    for (const tool of tools) assert.ok(Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.inputSchema })) <= AGY_TOOL_DECLARATION_LIMIT_BYTES, `${tool.name} fits`);
-    assert.match(tools[1]!.description, /^Start a session\. .* … \(cut: see tool_help\)$/u);
-    assert.deepEqual(tools[1]!.inputSchema.required, ["prompt"]);
-    const help = JSON.parse((byId.get(3)!.result as { content: Array<{ text: string }> }).content[0]!.text) as { description: string; inputSchema: unknown };
-    assert.equal(help.description, long);
-    assert.deepEqual(help.inputSchema, big.inputSchema);
-    assert.equal((byId.get(4)!.result as { isError?: boolean }).isError, true, "a tool that was not cut has no help entry");
-    assert.deepEqual(byId.get(5)!.result, { content: [{ type: "text", text: "called" }] });
-    assert.deepEqual(seen.filter((method) => method === "tools/call").length, 1, "tool_help never reaches the kernel");
+    const tools = (byId.get(2)!.result as { tools: Array<{ name: string; description: string; _meta?: unknown }> }).tools;
+    assert.deepEqual(tools.map((tool) => tool.name), ["bees_self", "tool_search", "tool_call"]);
+    assert.deepEqual(tools[0]!._meta, { other: 1 }, "the mark is taken off, other _meta stays");
+    assert.match(tools[1]!.description, /other 2 tools.*bees_spawn, landing_submit/u);
+    const found = JSON.parse((byId.get(3)!.result as { content: Array<{ text: string }> }).content[0]!.text) as { matches: Array<{ name: string; description: string; inputSchema: unknown }> };
+    assert.equal(found.matches[0]!.name, "bees_spawn");
+    assert.deepEqual(found.matches[0]!.inputSchema, listed[1]!.inputSchema);
+    assert.equal(found.matches[0]!.description, listed[1]!.description);
+    assert.deepEqual(byId.get(4)!.result, byId.get(5)!.result, "tool_call answers what the direct call answers");
+    assert.deepEqual(byId.get(4)!.result, { content: [{ type: "text", text: "ran bees_spawn {\"prompt\":\"x\"}" }] });
+    assert.deepEqual(byId.get(6)!.error, byId.get(7)!.error, "a refusal comes through tool_call unchanged");
+    assert.equal((byId.get(8)!.result as { isError?: boolean }).isError, true);
+    assert.deepEqual(calls.map((row) => row.name), ["bees_spawn", "bees_spawn", "nope", "nope", "bees_self"], "tool_search and a tool_call with no name never reach the server");
   } finally {
     config.cleanup();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test("agy MCP tool exposure: a small unmarked server is untouched, a large one keeps its smallest tools under the ceiling, marked tools over the ceiling are proxied, and a search answer stays under 8,000 bytes", () => {
+  const tool = (name: string, bytes: number, marked = false) => ({ name, description: "d".repeat(bytes), inputSchema: { type: "object", properties: {} }, ...(marked ? { _meta: { [AGY_DIRECT_MARK]: true } } : {}) });
+  const names = (tools: unknown[]) => tools.map((entry) => (entry as { name: string }).name);
+  const small = agyToolExposure(AGY_DIRECT_MARK, AGY_MARKED_DIRECT_BYTES, AGY_UNMARKED_DIRECT_BYTES);
+  assert.deepEqual(names(small.list([tool("a", 300), tool("b", 400)])), ["a", "b"]);
+  assert.equal(small.answer("tool_search", { query: "a" }), null, "with nothing proxied the names belong to the server");
+  const large = agyToolExposure(AGY_DIRECT_MARK, AGY_MARKED_DIRECT_BYTES, AGY_UNMARKED_DIRECT_BYTES);
+  assert.deepEqual(names(large.list([tool("big", 3000), tool("tiny", 100), tool("mid", 900), tool("huge", 9000)])), ["tiny", "mid", "tool_search", "tool_call"]);
+  const marked = agyToolExposure(AGY_DIRECT_MARK, 1000, AGY_UNMARKED_DIRECT_BYTES);
+  assert.deepEqual(names(marked.list([tool("first", 600, true), tool("second", 600, true), tool("third", 200, true), tool("plain", 50)])), ["first", "third", "tool_search", "tool_call"], "marked tools fill the ceiling in the server's order; an unmarked tool is never direct beside marked ones");
+  const many = agyToolExposure(AGY_DIRECT_MARK, 0, 0);
+  many.list(Array.from({ length: 40 }, (_, index) => tool(`widget_${index}`, 2500)));
+  const answer = many.answer("tool_search", { query: "widget" });
+  assert.ok(answer !== null && "local" in answer && Buffer.byteLength(answer.local) <= 8000);
+  const parsed = JSON.parse((answer as { local: string }).local) as { matches: unknown[]; more: string[] };
+  assert.ok(parsed.matches.length >= 2 && parsed.more.length > 0 && parsed.matches.length + parsed.more.length <= 40);
 });

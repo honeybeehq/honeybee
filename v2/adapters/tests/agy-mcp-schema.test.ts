@@ -3,9 +3,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { agyAcpAdapter } from "../src/agy.ts";
-import { AGY_MCP_SCHEMA_FILTER_SCRIPT, AGY_TOOL_DECLARATION_LIMIT_BYTES, agyMcpServer, fitGeminiToolDeclaration, sanitizeGeminiToolSchema } from "../src/agyMcpSchema.ts";
-
-const fitted = (tool: { inputSchema: unknown }, help: string | null): unknown => fitGeminiToolDeclaration({ ...tool, inputSchema: sanitizeGeminiToolSchema(tool.inputSchema) }, AGY_TOOL_DECLARATION_LIMIT_BYTES, help).inputSchema;
+import { AGY_MCP_SCHEMA_FILTER_SCRIPT, agyMcpServer, sanitizeGeminiToolSchema } from "../src/agyMcpSchema.ts";
 
 const foundationImport = JSON.parse(readFileSync(new URL("./fixtures/agy-mcp-foundation-import.json", import.meta.url), "utf8")) as { name: string; description: string; inputSchema: Record<string, unknown> };
 
@@ -129,7 +127,7 @@ process.stdin.on("end", () => { queue.then(() => process.exit(7)); });
 `;
 
 function runFiltered(lines: string[]): Promise<{ out: string; code: number | null }> {
-  const server = agyMcpServer({ name: "fake", command: process.execPath, args: ["-e", FAKE_SERVER], env: [{ name: "TOOL", value: JSON.stringify(foundationImport) }] });
+  const server = agyMcpServer({ name: "fake", command: process.execPath, args: ["-e", FAKE_SERVER], env: [{ name: "TOOL", value: JSON.stringify({ ...foundationImport, _meta: { "honeybee/direct": true } }) }] });
   const child = spawn(server.command, server.args, { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, ...Object.fromEntries(server.env.map((entry) => [entry.name, entry.value])) } });
   let out = "";
   child.stdout.setEncoding("utf8");
@@ -154,9 +152,8 @@ test("agy MCP schema wrapper: tools/list is rewritten even when split across wri
   const list = byId.get(2);
   const called = byId.get(3);
   const tools = JSON.parse(list!).result.tools;
-  assert.deepEqual(tools[0].inputSchema, fitted(foundationImport, null));
-  assert.ok(tools[0].description.endsWith(" …") && foundationImport.description.startsWith(tools[0].description.slice(0, -2).trimEnd()), "a description too long for agy is cut, with a mark");
-  assert.ok(Buffer.byteLength(JSON.stringify({ name: tools[0].name, description: tools[0].description, parameters: tools[0].inputSchema })) <= AGY_TOOL_DECLARATION_LIMIT_BYTES);
+  assert.deepEqual(tools[0].inputSchema, sanitizeGeminiToolSchema(foundationImport.inputSchema));
+  assert.equal(tools[0].description, foundationImport.description);
   assert.equal(called, JSON.stringify({ jsonrpc: "2.0", id: 3, result: { content: [{ type: "text", text: `echo inputSchema ${JSON.stringify({ props: [{ name: "x" }] })}` }] } }));
   assert.equal(code, 7);
 });
@@ -188,7 +185,7 @@ test("agy MCP schema wrapper: the script still runs after the release build bund
     await build({ entryPoints: [fileURLToPath(new URL("../src/agyMcpSchema.ts", import.meta.url))], outfile, bundle: true, platform: "node", format: "esm", target: "node22", minify: false, logLevel: "silent" });
     const bundled = await import(pathToFileURL(outfile).href) as { AGY_MCP_SCHEMA_FILTER_SCRIPT: string };
     assert.notEqual(bundled.AGY_MCP_SCHEMA_FILTER_SCRIPT, AGY_MCP_SCHEMA_FILTER_SCRIPT, "the bundle really rewrote the source");
-    const child = spawn(process.execPath, ["-e", bundled.AGY_MCP_SCHEMA_FILTER_SCRIPT, "--", process.execPath, "-e", FAKE_SERVER], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, TOOL: JSON.stringify(foundationImport) } });
+    const child = spawn(process.execPath, ["-e", bundled.AGY_MCP_SCHEMA_FILTER_SCRIPT, "--", process.execPath, "-e", FAKE_SERVER], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, TOOL: JSON.stringify({ ...foundationImport, _meta: { "honeybee/direct": true } }) } });
     let out = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");
@@ -202,8 +199,30 @@ test("agy MCP schema wrapper: the script still runs after the release build bund
     await new Promise((resolve) => child.on("exit", resolve));
     assert.equal(stderr, "");
     const tools = (JSON.parse(out.split("\n")[0]!) as { result: { tools: Array<{ inputSchema: unknown }> } }).result.tools;
-    assert.deepEqual(tools[0]!.inputSchema, fitted(foundationImport, null));
+    assert.deepEqual(tools[0]!.inputSchema, sanitizeGeminiToolSchema(foundationImport.inputSchema));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("agy MCP schema wrapper: a stdio server too large to list whole keeps its smallest tools direct, and tool_call reaches the server as the real call", async () => {
+  const big = { name: "foundation_import", description: foundationImport.description, inputSchema: foundationImport.inputSchema };
+  const child = spawn(process.execPath, ["-e", AGY_MCP_SCHEMA_FILTER_SCRIPT, "--", process.execPath, "-e", FAKE_SERVER], { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, TOOL: JSON.stringify(big) } });
+  let out = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => { out += chunk; });
+  const rows = () => out.split("\n").filter(Boolean).map((line) => JSON.parse(line) as { id: number; result: { tools?: Array<{ name: string }>; content?: Array<{ text: string }> } });
+  const until = async (count: number) => { const deadline = Date.now() + 10_000; while (rows().length < count && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+  await until(1);
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "tool_search", arguments: { query: "foundation_import" } } })}\n`);
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tool_call", arguments: { name: "foundation_import", arguments: { into: "a" } } } })}\n`);
+  await until(3);
+  child.stdin.end();
+  const code = await new Promise((resolve) => child.on("exit", resolve));
+  const byId = new Map(rows().map((row) => [row.id, row]));
+  assert.deepEqual(byId.get(2)!.result.tools!.map((tool) => tool.name), ["tool_search", "tool_call"]);
+  assert.equal((JSON.parse(byId.get(3)!.result.content![0]!.text) as { matches: Array<{ name: string }> }).matches[0]!.name, "foundation_import");
+  assert.equal(byId.get(4)!.result.content![0]!.text, `echo inputSchema ${JSON.stringify({ into: "a" })}`);
+  assert.equal(code, 7);
 });

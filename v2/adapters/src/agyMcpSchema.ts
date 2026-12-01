@@ -105,56 +105,119 @@ export function sanitizeGeminiToolSchema(input: unknown): Record<string, unknown
   return top;
 }
 
-export const AGY_TOOL_DECLARATION_LIMIT_BYTES = 680;
-export const AGY_TOOL_HELP_NAME = "tool_help";
+export const AGY_DIRECT_MARK = "honeybee/direct";
+export const AGY_MARKED_DIRECT_BYTES = 11_000;
+export const AGY_UNMARKED_DIRECT_BYTES = 1_500;
 
-export function fitGeminiToolDeclaration(tool: Record<string, unknown>, limit: number, help: string | null): Record<string, unknown> {
-  const LIMIT_KEYS = ["title", "default", "pattern", "format", "minLength", "maxLength", "minItems", "maxItems", "minimum", "maximum", "minProperties", "maxProperties", "propertyOrdering"];
-  const size = (candidate: Record<string, unknown>): number => Buffer.byteLength(JSON.stringify({ name: candidate.name, description: candidate.description ?? "", parameters: candidate.inputSchema }));
-  if (size(tool) <= limit) return tool;
-  const without = (node: unknown, keys: readonly string[], inProperties: boolean): unknown => {
-    if (Array.isArray(node)) return node.map((entry) => without(entry, keys, false));
-    if (typeof node !== "object" || node === null) return node;
-    return Object.fromEntries(Object.entries(node as Record<string, unknown>).flatMap(([key, value]) => !inProperties && keys.includes(key) ? [] : [[key, without(value, keys, key === "properties")]]));
-  };
-  const full = typeof tool.description === "string" ? tool.description : "";
-  const suffix = help ? ` … (cut: see ${help})` : " …";
-  const shortened = (schema: unknown, floor: number): Record<string, unknown> => {
-    const candidate = { ...tool, inputSchema: schema };
-    if (size(candidate) <= limit) return candidate;
-    let keep = full.length;
-    for (;;) {
-      const over = size({ ...candidate, description: `${full.slice(0, keep)}${suffix}` }) - limit;
-      if (over <= 0 || keep <= floor) return { ...candidate, description: `${full.slice(0, keep).trimEnd()}${suffix}` };
-      keep = Math.max(floor, keep - over);
-    }
-  };
-  const lean = without(tool.inputSchema, LIMIT_KEYS, false);
-  const first = shortened(lean, 160);
-  if (size(first) <= limit) return first;
-  const bare = (without({ wrapped: lean }, ["description"], false) as { wrapped: unknown }).wrapped;
-  const second = shortened(bare, 60);
-  if (size(second) <= limit) return second;
-  const flat = (node: unknown): unknown => {
-    if (typeof node !== "object" || node === null || Array.isArray(node)) return {};
-    const { type, enum: choices, nullable } = node as Record<string, unknown>;
-    return { ...(type === undefined ? {} : { type }), ...(choices === undefined ? {} : { enum: choices }), ...(nullable === undefined ? {} : { nullable }), ...(type === "array" ? { items: {} } : {}) };
-  };
-  const root = bare as { properties?: Record<string, unknown> } | null;
-  const shallow = root && typeof root.properties === "object" && root.properties !== null
-    ? { ...root, properties: Object.fromEntries(Object.entries(root.properties).map(([name, schema]) => [name, flat(schema)])) }
-    : bare;
-  return shortened(shallow, 60);
+export interface AgyToolExposure {
+  list(tools: unknown[]): unknown[];
+  answer(name: unknown, input: unknown): { local: string; failed: boolean } | { forward: { name: string; arguments: unknown } } | null;
 }
 
-export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, spawn: typeof import("node:child_process").spawn, fit: (tool: Record<string, unknown>) => Record<string, unknown> = (tool) => tool): void {
+export function agyToolExposure(mark: string, markedBytes: number, unmarkedBytes: number): AgyToolExposure {
+  type Tool = Record<string, unknown> & { name: string };
+  const SEARCH = "tool_search";
+  const CALL = "tool_call";
+  const ANSWER_BYTES = 8_000;
+  const MATCHES = 10;
+  const NAMES_BYTES = 900;
+  let known: Tool[] = [];
+  let proxied: Tool[] = [];
+  const isTool = (value: unknown): value is Tool => typeof value === "object" && value !== null && typeof (value as { name?: unknown }).name === "string";
+  const size = (tool: Tool): number => Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description ?? "", parameters: tool.inputSchema }));
+  const marked = (tool: Tool): boolean => typeof tool._meta === "object" && tool._meta !== null && (tool._meta as Record<string, unknown>)[mark] === true;
+  const unmarked = (tool: Tool): Tool => {
+    if (typeof tool._meta !== "object" || tool._meta === null || !(mark in (tool._meta as Record<string, unknown>))) return tool;
+    const rest = Object.fromEntries(Object.entries(tool._meta as Record<string, unknown>).filter(([key]) => key !== mark));
+    const bare = Object.fromEntries(Object.entries(tool).filter(([key]) => key !== "_meta"));
+    return (Object.keys(rest).length > 0 ? Object.assign(bare, { _meta: rest }) : bare) as Tool;
+  };
+  const resolve = (given: string): string => {
+    if (known.some((tool) => tool.name === given)) return given;
+    const suffix = known.filter((tool) => given.endsWith(`_${tool.name}`)).sort((a, b) => b.name.length - a.name.length)[0];
+    return suffix ? suffix.name : given;
+  };
+  const search = (query: unknown): string => {
+    const terms = String(query ?? "").toLowerCase().split(/[^a-z0-9_]+/u).filter(Boolean);
+    const ranked = proxied.map((tool) => {
+      const name = tool.name.toLowerCase();
+      const text = String(tool.description ?? "").toLowerCase();
+      let score = 0;
+      for (const term of terms) score += name === term ? 20 : name.includes(term) ? 5 : text.includes(term) ? 1 : 0;
+      return { tool, score };
+    }).filter((row) => terms.length === 0 || row.score > 0).sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+    const use = `Call ${CALL} with {"name": "<tool name>", "arguments": {...}} to run one.`;
+    const matches: unknown[] = [];
+    const answerOf = (rest: string[]): string => JSON.stringify({ matches, ...(rest.length > 0 ? { more: rest } : {}), use });
+    for (const { tool } of ranked.slice(0, MATCHES)) {
+      const whole = { name: tool.name, description: tool.description ?? "", inputSchema: tool.inputSchema };
+      const brief = { name: tool.name, description: tool.description ?? "", inputSchema: "left out for size: search for this tool by its exact name" };
+      matches.push(whole);
+      if (Buffer.byteLength(answerOf([])) <= ANSWER_BYTES) continue;
+      matches.pop();
+      matches.push(brief);
+      if (Buffer.byteLength(answerOf([])) <= ANSWER_BYTES) continue;
+      matches.pop();
+      break;
+    }
+    const rest = ranked.slice(matches.length).map((row) => row.tool.name);
+    while (rest.length > 0 && Buffer.byteLength(answerOf(rest)) > ANSWER_BYTES) rest.pop();
+    return answerOf(rest);
+  };
+  return {
+    list(raw: unknown[]): unknown[] {
+      if (!raw.every(isTool)) return raw;
+      const chosen = raw.filter(marked).map((tool) => tool.name);
+      known = raw.map(unmarked);
+      const total = known.reduce((sum, tool) => sum + size(tool), 0);
+      proxied = [];
+      if (chosen.length === 0 && total <= unmarkedBytes) return known;
+      const order = chosen.length > 0 ? chosen : [...known].sort((a, b) => size(a) - size(b)).map((tool) => tool.name);
+      const ceiling = chosen.length > 0 ? markedBytes : unmarkedBytes;
+      const direct = new Set<string>();
+      let used = 0;
+      for (const name of order) {
+        const tool = known.find((entry) => entry.name === name)!;
+        if (used + size(tool) > ceiling) {
+          if (chosen.length > 0) continue;
+          break;
+        }
+        direct.add(name);
+        used += size(tool);
+      }
+      proxied = known.filter((tool) => !direct.has(tool.name));
+      if (proxied.length === 0) return known;
+      const names: string[] = [];
+      for (const tool of proxied) {
+        if (Buffer.byteLength([...names, tool.name].join(", ")) > NAMES_BYTES) break;
+        names.push(tool.name);
+      }
+      const others = proxied.length - names.length;
+      return [
+        ...known.filter((tool) => direct.has(tool.name)),
+        { name: SEARCH, description: `Find this server's other ${proxied.length} tools, which are not listed directly: ${names.join(", ")}${others > 0 ? ` and ${others} more` : ""}. Answers the best matches for query (words from a tool's name or purpose; an exact name gives that tool) with each one's description and input schema. Run a found tool with ${CALL}.`, inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+        { name: CALL, description: `Run one of this server's tools that ${SEARCH} finds, by name, with the arguments its input schema asks for. The answer is the tool's own, exactly as if it had been called directly.`, inputSchema: { type: "object", properties: { name: { type: "string" }, arguments: { type: "object" } }, required: ["name"] } },
+      ];
+    },
+    answer(name: unknown, input: unknown) {
+      if (proxied.length === 0 || (name !== SEARCH && name !== CALL)) return null;
+      const given = typeof input === "object" && input !== null ? input as Record<string, unknown> : {};
+      if (name === SEARCH) return { local: search(given.query), failed: false };
+      if (typeof given.name !== "string" || given.name.length === 0) return { local: `${CALL} needs "name", the tool to run; ${SEARCH} lists them.`, failed: true };
+      return { forward: { name: resolve(given.name), arguments: given.arguments ?? {} } };
+    },
+  };
+}
+
+export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, spawn: typeof import("node:child_process").spawn, exposure: AgyToolExposure = { list: (tools) => tools, answer: () => null }): void {
   const [command, ...args] = process.argv.slice(1);
   if (!command) {
     process.stderr.write("agy MCP schema filter: no server command\n");
     process.exit(2);
   }
   const marker = Buffer.from("\"inputSchema\"");
-  const child = spawn(command, args, { stdio: ["inherit", "pipe", "inherit"] });
+  const callMarker = Buffer.from("\"tools/call\"");
+  const child = spawn(command, args, { stdio: ["pipe", "pipe", "inherit"] });
   let pending: Buffer[] = [];
   let pendingHasMarker = false;
   const rewrite = (line: Buffer): Buffer => {
@@ -163,7 +226,8 @@ export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, s
       const message = JSON.parse(line.toString("utf8"));
       const tools = message?.result?.tools;
       if (!Array.isArray(tools)) return line;
-      message.result.tools = tools.map((tool: unknown) => tool && typeof tool === "object" && "inputSchema" in tool ? fit({ ...tool, inputSchema: sanitize((tool as { inputSchema: unknown }).inputSchema) }) : tool);
+      for (const tool of tools) if (tool && typeof tool === "object" && "inputSchema" in tool) tool.inputSchema = sanitize(tool.inputSchema);
+      message.result.tools = exposure.list(tools);
       return Buffer.from(`${JSON.stringify(message)}\n`);
     } catch {
       return line;
@@ -175,6 +239,35 @@ export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, s
       process.stdout.once("drain", () => child.stdout!.resume());
     }
   };
+  const inbound = (line: Buffer): Buffer | null => {
+    if (!line.includes(callMarker)) return line;
+    try {
+      const message = JSON.parse(line.toString("utf8"));
+      if (message?.method !== "tools/call" || message.id === undefined || message.id === null) return line;
+      const answer = exposure.answer(message.params?.name, message.params?.arguments);
+      if (answer === null) return line;
+      if ("forward" in answer) return Buffer.from(`${JSON.stringify({ ...message, params: { ...message.params, ...answer.forward } })}\n`);
+      write(Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: answer.local }], ...(answer.failed ? { isError: true } : {}) } })}\n`));
+      return null;
+    } catch {
+      return line;
+    }
+  };
+  let incoming: Buffer = Buffer.alloc(0);
+  child.stdin!.on("error", () => undefined);
+  process.stdin.on("data", (chunk: Buffer) => {
+    incoming = incoming.length === 0 ? chunk : Buffer.concat([incoming, chunk]);
+    let end: number;
+    while ((end = incoming.indexOf(10)) >= 0) {
+      const out = inbound(incoming.subarray(0, end + 1));
+      incoming = incoming.subarray(end + 1);
+      if (out !== null) child.stdin!.write(out);
+    }
+  });
+  process.stdin.on("end", () => {
+    if (incoming.length > 0) child.stdin!.write(incoming);
+    child.stdin!.end();
+  });
   child.stdout!.on("data", (chunk: Buffer) => {
     const last = chunk.lastIndexOf(10);
     if (pending.length === 0 && last === chunk.length - 1 && !chunk.includes(marker)) {
@@ -220,7 +313,7 @@ export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, s
   });
 }
 
-export const AGY_MCP_SCHEMA_FILTER_SCRIPT = `(${agyMcpSchemaFilterMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:child_process").spawn, (tool) => (${fitGeminiToolDeclaration.toString()})(tool, ${AGY_TOOL_DECLARATION_LIMIT_BYTES}, null))`;
+export const AGY_MCP_SCHEMA_FILTER_SCRIPT = `(${agyMcpSchemaFilterMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:child_process").spawn, (${agyToolExposure.toString()})(${JSON.stringify(AGY_DIRECT_MARK)}, ${AGY_MARKED_DIRECT_BYTES}, ${AGY_UNMARKED_DIRECT_BYTES}))`;
 
 export function agyMcpServer(server: GrokMcpServerStdio, nodePath: string = process.execPath): GrokMcpServerStdio {
   const env = server.env.map((entry) => ({ ...entry }));
@@ -228,7 +321,7 @@ export function agyMcpServer(server: GrokMcpServerStdio, nodePath: string = proc
   return { name: server.name, command: nodePath, args: ["-e", AGY_MCP_SCHEMA_FILTER_SCRIPT, "--", server.command, ...server.args], env };
 }
 
-export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, readFileSync: typeof import("node:fs").readFileSync, fit: (tool: Record<string, unknown>, help: string) => Record<string, unknown> = (tool) => tool, helpName = "tool_help"): void {
+export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, readFileSync: typeof import("node:fs").readFileSync, exposure: AgyToolExposure = { list: (tools) => tools, answer: () => null }): void {
   const [configPath, serverName] = process.argv.slice(1);
   const configuredTimeout = Number(process.env.HIVE_AGY_MCP_BRIDGE_TIMEOUT_MS);
   const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 600_000;
@@ -287,7 +380,6 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
   let initializedLine: string | null = null;
   let reinitializing: Promise<boolean> | null = null;
   const waiting = new Set<string>();
-  const wholeTools = new Map<string, Record<string, unknown>>();
   const note = (message: unknown): void => {
     const row = message as { result?: { protocolVersion?: unknown } } | null;
     if (row?.result && typeof row.result.protocolVersion === "string") protocolVersion = row.result.protocolVersion;
@@ -295,22 +387,8 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
   const emit = (message: unknown): void => {
     const row = message as { id?: unknown; result?: { tools?: unknown }; error?: unknown } | null;
     if (row?.result && Array.isArray(row.result.tools)) {
-      let cut = false;
-      const listed = row.result.tools.map((raw: unknown) => {
-        if (!raw || typeof raw !== "object" || !("inputSchema" in raw)) return raw;
-        const whole: Record<string, unknown> = { ...(raw as Record<string, unknown>), inputSchema: sanitize((raw as { inputSchema: unknown }).inputSchema) };
-        const fitted = fit(whole, helpName);
-        if (typeof whole.name === "string") {
-          if (fitted === whole) wholeTools.delete(whole.name);
-          else wholeTools.set(whole.name, whole);
-        }
-        cut ||= fitted !== whole;
-        return fitted;
-      });
-      if (cut && !listed.some((tool) => (tool as { name?: unknown } | null)?.name === helpName)) {
-        listed.push({ name: helpName, description: `The whole description and input schema of a tool of this server whose description was cut short. Call it with that tool's name before you first use the tool.`, inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] } });
-      }
-      row.result.tools = listed;
+      for (const tool of row.result.tools) if (tool && typeof tool === "object" && "inputSchema" in tool) (tool as { inputSchema: unknown }).inputSchema = sanitize((tool as { inputSchema: unknown }).inputSchema);
+      row.result.tools = exposure.list(row.result.tools);
     }
     note(message);
     if (row && row.id !== undefined && row.id !== null && ("result" in row || "error" in row)) waiting.delete(JSON.stringify(row.id));
@@ -398,15 +476,14 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
     if (message.method === "initialize") initializeLine = line;
     if (message.method === "notifications/initialized") initializedLine = line;
     if (isRequest) waiting.add(JSON.stringify(id));
-    const call = message.method === "tools/call" ? message.params as { name?: unknown; arguments?: { name?: unknown } } | undefined : undefined;
-    if (isRequest && call?.name === helpName && wholeTools.size > 0) {
-      const given = typeof call.arguments?.name === "string" ? call.arguments.name : "";
-      const asked = wholeTools.has(given) ? given : given.split(`${serverName}_`).pop() ?? "";
-      const whole = wholeTools.get(asked);
-      emit({ jsonrpc: "2.0", id, result: whole
-        ? { content: [{ type: "text", text: JSON.stringify({ name: whole.name, description: whole.description, inputSchema: whole.inputSchema }) }] }
-        : { isError: true, content: [{ type: "text", text: `${helpName}: no tool of this server named ${JSON.stringify(asked)} was cut short; the cut ones are ${[...wholeTools.keys()].join(", ")}` }] } });
-      return;
+    if (isRequest && message.method === "tools/call") {
+      const call = message.params as { name?: unknown; arguments?: unknown } | undefined;
+      const answer = exposure.answer(call?.name, call?.arguments);
+      if (answer !== null && "local" in answer) {
+        emit({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: answer.local }], ...(answer.failed ? { isError: true } : {}) } });
+        return;
+      }
+      if (answer !== null) line = JSON.stringify({ ...message, params: { ...call, ...answer.forward } });
     }
     let reinitialized = false;
     let reread = false;
@@ -475,7 +552,7 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
   });
 }
 
-export const AGY_MCP_HTTP_BRIDGE_SCRIPT = `(${agyMcpHttpBridgeMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:fs").readFileSync, (tool, help) => (${fitGeminiToolDeclaration.toString()})(tool, ${AGY_TOOL_DECLARATION_LIMIT_BYTES}, help), ${JSON.stringify(AGY_TOOL_HELP_NAME)})`;
+export const AGY_MCP_HTTP_BRIDGE_SCRIPT = `(${agyMcpHttpBridgeMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:fs").readFileSync, (${agyToolExposure.toString()})(${JSON.stringify(AGY_DIRECT_MARK)}, ${AGY_MARKED_DIRECT_BYTES}, ${AGY_UNMARKED_DIRECT_BYTES}))`;
 
 export function agyLoopbackHttpUrl(value: string): boolean {
   let target: URL;
