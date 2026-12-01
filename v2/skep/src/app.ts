@@ -28,6 +28,7 @@ const KERNEL_REFUSALS: Readonly<Record<string, string>> = {
   readable_by_others: `Apiary's endpoint file can be read by other users, so skep does not use it. ${STRAIGHT}`,
   wrong_instance: `The program answering on Apiary's port is not the kernel named in its endpoint file, so skep does not use it. ${STRAIGHT}`,
   unresponsive: `Apiary stopped responding. ${STRAIGHT}`,
+  silent: `The program on Apiary's port took skep's hello three times without answering, so skep stopped sending it until Apiary's endpoint file changes. ${STRAIGHT}`,
 };
 export const ACT_LINES = 4;
 export const LEAVE_AGAIN_MS = 3000;
@@ -576,7 +577,7 @@ export class App {
     session.heldReturns = [];
     let edited: string | null = null;
     try {
-      edited = await editInEditor(text, this.screen);
+      edited = await editInEditor(text, { leave: () => this.screen.leave(), enter: () => { if (!this.finished) this.screen.enter(); } });
       this.keys.flushPending();
       if (edited === null) session.status = failed;
     } catch (error) {

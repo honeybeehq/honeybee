@@ -14,6 +14,7 @@ export const RESUME_WAIT_MS = 3000;
 export const HEARTBEAT_MS = 2000;
 export const HEARTBEAT_DEADLINE_MS = 1500;
 export const ANSWER_DEADLINE_MS = 15_000;
+export const SILENT_HELLO_LIMIT = 3;
 
 export interface KernelEndpoint {
   port: number;
@@ -105,8 +106,11 @@ export class KernelLink implements KernelExecution {
   readonly first: Promise<void> = new Promise((resolve) => {
     this.firstSettled = resolve;
   });
-  refusal: EndpointRefusal | "no_hello" | "wrong_instance" | "unresponsive" | null = null;
+  refusal: EndpointRefusal | "no_hello" | "wrong_instance" | "unresponsive" | "silent" | null = null;
   private distrusted: string | null = null;
+  private silentHellos = 0;
+  private distrustReason: "wrong_instance" | "silent" = "wrong_instance";
+  private silentSignature: string | null = null;
   private readonly pending = new Map<string, Pending>();
   private readonly home: string;
   private readonly onChange: () => void;
@@ -181,7 +185,7 @@ export class KernelLink implements KernelExecution {
     if (this.stopped) return;
     const signature = endpointSignature(this.home);
     if (signature !== null && signature === this.distrusted) {
-      this.refusal = "wrong_instance";
+      this.refusal = this.distrustReason;
       this.firstSettled();
       return this.lost();
     }
@@ -233,11 +237,18 @@ export class KernelLink implements KernelExecution {
     if (this.client !== client) return;
     if (!reply.ok || reply.instanceId !== endpoint.instanceId) {
       this.refusal = reply.ok ? "wrong_instance" : "no_hello";
-      if (reply.ok) this.distrusted = signature;
+      this.silentHellos = this.silentSignature === signature ? this.silentHellos + 1 : 1;
+      this.silentSignature = signature;
+      if (reply.ok || this.silentHellos >= SILENT_HELLO_LIMIT) {
+        this.distrusted = signature;
+        this.distrustReason = reply.ok ? "wrong_instance" : "silent";
+        this.refusal = this.distrustReason;
+      }
       client.close();
       return;
     }
     this.refusal = null;
+    this.silentHellos = 0;
     this.ready = true;
     if (this.resumeTimer) clearTimeout(this.resumeTimer);
     this.resumeTimer = null;
