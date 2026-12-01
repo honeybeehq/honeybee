@@ -6,6 +6,18 @@ export type Style = "dim" | "bold" | "red" | "green" | "yellow" | "cyan" | "inve
 export interface Span {
   text: string;
   style?: Style;
+  own?: true;
+}
+
+export const OWN_MARK = "┃";
+
+function shownText(part: Span): string {
+  const text = sanitizeText(part.text);
+  return part.own ? text : text.replaceAll(OWN_MARK, "|");
+}
+
+export function ownSpan(text: string, style?: Style): Span {
+  return style === undefined ? { text, own: true } : { text, style, own: true };
 }
 
 export type Line = Span[];
@@ -44,7 +56,7 @@ export function lines(texts: readonly string[], style?: Style): Line[] {
 }
 
 export function lineText(value: Line): string {
-  return value.map((part) => sanitizeText(part.text)).join("");
+  return value.map(shownText).join("");
 }
 
 export function lineWidth(value: Line): number {
@@ -56,7 +68,7 @@ export function renderLine(value: Line, width: number, colour: boolean): string 
   let used = 0;
   for (const part of value) {
     if (used >= width) break;
-    let text = sanitizeText(part.text);
+    let text = shownText(part);
     const size = cellWidth(text);
     if (used + size > width) text = clipCells(text, width - used);
     used += cellWidth(text);

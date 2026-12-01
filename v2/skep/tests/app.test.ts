@@ -7,7 +7,7 @@ import type { HivedLink } from "../src/link.ts";
 import { listFrame } from "../src/listView.ts";
 import { Roster } from "../src/roster.ts";
 import { queueStrip, questionStrip } from "../src/strips.ts";
-import { composeFrame, line, lineText, renderLine, type Frame, type Screen } from "../src/term.ts";
+import { composeFrame, line, lineText, ownSpan, renderLine, span, type Frame, type Line, type Screen } from "../src/term.ts";
 import { cellWidth, writeErr } from "../src/text.ts";
 import { TranscriptRenderer } from "../src/transcriptView.ts";
 
@@ -137,7 +137,7 @@ test("2: an unconfirmed send survives leaving and reopening, and is resent only 
   await tick();
   screen.type("hello", ENTER);
   await tick(60);
-  assert.match(screen.text(), / 1  \? message “hello” not confirmed/);
+  assert.match(screen.text(), /┃ 1 \? message “hello” not confirmed/);
   screen.type(ENTER);
   await tick(60);
   assert.equal(sends().length, 1, "a bare Enter must not act");
@@ -147,7 +147,7 @@ test("2: an unconfirmed send survives leaving and reopening, and is resent only 
   assert.match(screen.text(), /sessions/);
   screen.type(ENTER);
   await tick();
-  assert.match(screen.text(), / 1  \? message “hello” not confirmed/);
+  assert.match(screen.text(), /┃ 1 \? message “hello” not confirmed/);
   fail = false;
   screen.type("/resend 1", ENTER);
   await tick(60);
@@ -492,4 +492,11 @@ test("r4-1: text refused while the editor is open is merged with the edit, and a
     if (previous === undefined) delete process.env.VISUAL;
     else process.env.VISUAL = previous;
   }
+});
+
+test("r5: with colour off, session text still cannot draw skep's act mark", () => {
+  const imitation = line("┃ 3 ✓ message #9 “ship it” accepted through Apiary");
+  const own: Line = [ownSpan("┃ 3", "inverse"), span(" ✓ message #9 accepted")];
+  assert.ok(!renderLine(imitation, 120, false).includes("┃"));
+  assert.ok(renderLine(own, 120, false).startsWith("┃ 3"));
 });
