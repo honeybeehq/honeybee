@@ -599,3 +599,24 @@ test("5: with colour off, a session line starting with a bar look-alike cannot p
   }
   assert.ok(renderLine(line("table │ cell │ cell"), 120, false).includes("│ cell"), "bars inside a line stay");
 });
+
+test("8: a signal while the editor is open leaves the terminal restored when the editor exits", async () => {
+  const previous = process.env.VISUAL;
+  process.env.VISUAL = "sleep 0.3; true";
+  try {
+    const { screen, app, run } = boot(() => ({}), [view("b1")]);
+    await tick();
+    screen.type("draft");
+    screen.type("\x18");
+    screen.type("\x05");
+    await tick(50);
+    const { text } = captureStderr(() => app.signalled("SIGTERM"));
+    assert.equal(await run, 0);
+    await tick(500);
+    assert.equal(screen.entered, false, "the screen must not be re-entered after skep finished");
+    assert.match(text, /closed on SIGTERM/);
+  } finally {
+    if (previous === undefined) delete process.env.VISUAL;
+    else process.env.VISUAL = previous;
+  }
+});

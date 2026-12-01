@@ -73,3 +73,25 @@ test("a kernel that answers pings but never answers an act lets go of it, so ske
   assert.ok("lost" in outcome, JSON.stringify(outcome));
   assert.ok(Date.now() - started < 2000);
 });
+
+test("7: a listener that takes the hello and stays silent gets the token at most three times until the endpoint file changes", async () => {
+  const hellos: string[] = [];
+  const server = createServer();
+  server.on("upgrade", (request, socket) => {
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(String(request.headers["sec-websocket-key"]))}\r\n\r\n`);
+    socket.on("data", (chunk: Buffer) => {
+      if (unmaskText(chunk).includes("hello")) hellos.push("hello");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const home = mkdtempSync(join(tmpdir(), "skep-kernel-"));
+  writeFileSync(join(home, "kernel.endpoint.json"), JSON.stringify({ port, token: "secret", pid: process.pid, instanceId: "the-kernel" }), { mode: 0o600 });
+  const link = new KernelLink(home, () => undefined);
+  link.start();
+  await new Promise((resolve) => setTimeout(resolve, RECONNECT_MS * 5 + 1500));
+  link.stop();
+  server.close();
+  assert.equal(hellos.length, 3);
+  assert.equal(link.refusal, "silent");
+});
