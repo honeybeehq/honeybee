@@ -55,6 +55,19 @@ A send is attributed to its caller. A CLI send from inside a bee uses `HIVE_BEE_
 
 `hive mailbox <bee>` shows queued and delivered mail. `hive buz send` and `hive buz inbox` remain as v1 compatibility aliases onto the same mailbox.
 
+## skep
+
+`skep` is a terminal client for the same bees. It ships beside `hive` (`dist/skep.js`) and keeps working when Apiary is down.
+
+```sh
+skep              # the live list, bees that need you on top
+skep reviewer     # open one bee by handle, unique name or id prefix
+```
+
+An open bee shows its transcript, followed live, and a composer: Alt-Enter adds a line, Ctrl-X Ctrl-E opens `$EDITOR`, Tab cycles urgency. A send goes through Apiary when its kernel answers and straight to the daemon when it does not. `/help` lists the commands: answer the open question, cancel queued mail, interrupt, stop, revive and archive. When skep cannot confirm a message landed, `/resend <n>` sends it again under the same key and `/take <n>` puts its text back in the composer. After a Honeybee update skep restarts once into the installed runtime's client.
+
+skep needs a terminal; use `hive` in scripts. `--data-dir` and `--socket` pick the daemon, `--kernel-home` the Apiary kernel (default `$APIARY_KERNEL_HOME`, else `~/.apiary/kernel`). `skep --version` names the commit it was built from.
+
 ## Bee IDs
 
 A bee resolves by handle (`CL.a3f2`), unique name, or uuid prefix of three or more characters. Names are labels; the id is the identity, and `hive rename` changes only the label.
