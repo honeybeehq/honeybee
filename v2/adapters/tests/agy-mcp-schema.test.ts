@@ -3,7 +3,9 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { agyAcpAdapter } from "../src/agy.ts";
-import { AGY_MCP_SCHEMA_FILTER_SCRIPT, agyMcpServer, sanitizeGeminiToolSchema } from "../src/agyMcpSchema.ts";
+import { AGY_MCP_SCHEMA_FILTER_SCRIPT, AGY_TOOL_DECLARATION_LIMIT_BYTES, agyMcpServer, fitGeminiToolDeclaration, sanitizeGeminiToolSchema } from "../src/agyMcpSchema.ts";
+
+const fitted = (tool: { inputSchema: unknown }, help: string | null): unknown => fitGeminiToolDeclaration({ ...tool, inputSchema: sanitizeGeminiToolSchema(tool.inputSchema) }, AGY_TOOL_DECLARATION_LIMIT_BYTES, help).inputSchema;
 
 const foundationImport = JSON.parse(readFileSync(new URL("./fixtures/agy-mcp-foundation-import.json", import.meta.url), "utf8")) as { name: string; description: string; inputSchema: Record<string, unknown> };
 
@@ -152,8 +154,9 @@ test("agy MCP schema wrapper: tools/list is rewritten even when split across wri
   const list = byId.get(2);
   const called = byId.get(3);
   const tools = JSON.parse(list!).result.tools;
-  assert.deepEqual(tools[0].inputSchema, sanitizeGeminiToolSchema(foundationImport.inputSchema));
-  assert.equal(tools[0].description, foundationImport.description);
+  assert.deepEqual(tools[0].inputSchema, fitted(foundationImport, null));
+  assert.ok(tools[0].description.endsWith(" …") && foundationImport.description.startsWith(tools[0].description.slice(0, -2).trimEnd()), "a description too long for agy is cut, with a mark");
+  assert.ok(Buffer.byteLength(JSON.stringify({ name: tools[0].name, description: tools[0].description, parameters: tools[0].inputSchema })) <= AGY_TOOL_DECLARATION_LIMIT_BYTES);
   assert.equal(called, JSON.stringify({ jsonrpc: "2.0", id: 3, result: { content: [{ type: "text", text: `echo inputSchema ${JSON.stringify({ props: [{ name: "x" }] })}` }] } }));
   assert.equal(code, 7);
 });
@@ -199,7 +202,7 @@ test("agy MCP schema wrapper: the script still runs after the release build bund
     await new Promise((resolve) => child.on("exit", resolve));
     assert.equal(stderr, "");
     const tools = (JSON.parse(out.split("\n")[0]!) as { result: { tools: Array<{ inputSchema: unknown }> } }).result.tools;
-    assert.deepEqual(tools[0]!.inputSchema, sanitizeGeminiToolSchema(foundationImport.inputSchema));
+    assert.deepEqual(tools[0]!.inputSchema, fitted(foundationImport, null));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

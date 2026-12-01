@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { agyAcpAdapter, agySpawnPlan } from "../src/agy.ts";
-import { AGY_MCP_HTTP_BRIDGE_SCRIPT, agyMcpConfigServers, sanitizeGeminiToolSchema } from "../src/agyMcpSchema.ts";
+import { AGY_MCP_HTTP_BRIDGE_SCRIPT, AGY_TOOL_DECLARATION_LIMIT_BYTES, agyMcpConfigServers, fitGeminiToolDeclaration, sanitizeGeminiToolSchema } from "../src/agyMcpSchema.ts";
 
 const TOKEN = "Bearer secret-token-7f3a91";
 const foundationImport = JSON.parse(readFileSync(new URL("./fixtures/agy-mcp-foundation-import.json", import.meta.url), "utf8")) as { name: string; inputSchema: Record<string, unknown> };
@@ -117,7 +117,7 @@ for (const reply of ["json", "sse"] as const) {
       const byId = new Map(out.map((row) => [row.id, row]));
       assert.equal((byId.get(1)!.result as { protocolVersion: string }).protocolVersion, "2025-06-18");
       const tools = (byId.get(2)!.result as { tools: Array<{ name: string; inputSchema: unknown }> }).tools;
-      assert.deepEqual(tools.map((tool) => tool.inputSchema), [{ type: "object", properties: {} }, sanitizeGeminiToolSchema(foundationImport.inputSchema)]);
+      assert.deepEqual(tools.map((tool) => tool.inputSchema), [{ type: "object", properties: {} }, fitGeminiToolDeclaration({ ...foundationImport, inputSchema: sanitizeGeminiToolSchema(foundationImport.inputSchema) }, AGY_TOOL_DECLARATION_LIMIT_BYTES, "tool_help").inputSchema, { type: "object", properties: { name: { type: "string" } }, required: ["name"] }]);
       assert.deepEqual(byId.get(3)!.result, { content: [{ type: "text", text: "self" }] });
       assert.equal((byId.get(4)!.error as { message: string }).message, "agy MCP http bridge: HTTP 500");
       assert.equal(code, 0);
@@ -302,7 +302,7 @@ test("agy MCP http bridge: the script still runs after the release build bundles
     await new Promise((resolve) => child.on("exit", resolve));
     assert.equal(stderr, "");
     const list = out.trim().split("\n").map((line) => JSON.parse(line) as { id: number; result: { tools?: Array<{ inputSchema: unknown }> } }).find((row) => row.id === 2)!;
-    assert.deepEqual(list.result.tools!.map((tool) => tool.inputSchema), [{ type: "object", properties: {} }, sanitizeGeminiToolSchema(foundationImport.inputSchema)]);
+    assert.deepEqual(list.result.tools!.map((tool) => tool.inputSchema), [{ type: "object", properties: {} }, fitGeminiToolDeclaration({ ...foundationImport, inputSchema: sanitizeGeminiToolSchema(foundationImport.inputSchema) }, AGY_TOOL_DECLARATION_LIMIT_BYTES, "tool_help").inputSchema, { type: "object", properties: { name: { type: "string" } }, required: ["name"] }]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     config.cleanup();
@@ -507,5 +507,52 @@ test("agy MCP http bridge: a kernel-initiated request reaches agy, agy's respons
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await kernel.close();
+  }
+});
+
+test("agy MCP http bridge: a tool too large for agy to keep declared is cut to fit, and tool_help answers its whole description and schema without asking the kernel", async () => {
+  const long = "Start a session. ".repeat(80);
+  const big = { name: "bees_spawn", description: long, inputSchema: { type: "object", properties: { prompt: { type: "string", minLength: 1, description: "what to do ".repeat(20) }, tags: { type: "array", items: { type: "string" }, maxItems: 8 } }, required: ["prompt"] } };
+  const small = { name: "bees_self", description: "who am I", inputSchema: { type: "object", properties: {} } };
+  const seen: string[] = [];
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    let raw = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk: string) => { raw += chunk; });
+    request.on("end", () => {
+      const body = raw ? JSON.parse(raw) as Record<string, unknown> : null;
+      if (request.method !== "POST") { response.writeHead(200).end(); return; }
+      seen.push(String(body?.method));
+      if (body?.method === "initialize") response.setHeader("mcp-session-id", "s");
+      if (body && !("id" in body)) { response.writeHead(202).end(); return; }
+      const result = body?.method === "tools/list" ? { tools: [small, big] } : body?.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "kernel", version: "0" } } : { content: [{ type: "text", text: "called" }] };
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body!.id, result }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const config = configFile(`http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`);
+  try {
+    const { out } = await bridgeRun(config.path, [
+      conversation[0]!, conversation[1]!, conversation[2]!,
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "tool_help", arguments: { name: "mcp_apiary-kernel_bees_spawn" } } },
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tool_help", arguments: { name: "bees_self" } } },
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "bees_spawn", arguments: { prompt: "x" } } },
+    ]);
+    const byId = new Map(out.map((row) => [row.id, row]));
+    const tools = (byId.get(2)!.result as { tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> }).tools;
+    assert.deepEqual(tools.map((tool) => tool.name), ["bees_self", "bees_spawn", "tool_help"]);
+    assert.deepEqual(tools[0], small, "a small tool is untouched");
+    for (const tool of tools) assert.ok(Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.inputSchema })) <= AGY_TOOL_DECLARATION_LIMIT_BYTES, `${tool.name} fits`);
+    assert.match(tools[1]!.description, /^Start a session\. .* … \(cut: see tool_help\)$/u);
+    assert.deepEqual(tools[1]!.inputSchema.required, ["prompt"]);
+    const help = JSON.parse((byId.get(3)!.result as { content: Array<{ text: string }> }).content[0]!.text) as { description: string; inputSchema: unknown };
+    assert.equal(help.description, long);
+    assert.deepEqual(help.inputSchema, big.inputSchema);
+    assert.equal((byId.get(4)!.result as { isError?: boolean }).isError, true, "a tool that was not cut has no help entry");
+    assert.deepEqual(byId.get(5)!.result, { content: [{ type: "text", text: "called" }] });
+    assert.deepEqual(seen.filter((method) => method === "tools/call").length, 1, "tool_help never reaches the kernel");
+  } finally {
+    config.cleanup();
+    await new Promise((resolve) => server.close(resolve));
   }
 });

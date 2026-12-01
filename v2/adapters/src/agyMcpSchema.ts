@@ -105,7 +105,49 @@ export function sanitizeGeminiToolSchema(input: unknown): Record<string, unknown
   return top;
 }
 
-export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, spawn: typeof import("node:child_process").spawn): void {
+export const AGY_TOOL_DECLARATION_LIMIT_BYTES = 680;
+export const AGY_TOOL_HELP_NAME = "tool_help";
+
+export function fitGeminiToolDeclaration(tool: Record<string, unknown>, limit: number, help: string | null): Record<string, unknown> {
+  const LIMIT_KEYS = ["title", "default", "pattern", "format", "minLength", "maxLength", "minItems", "maxItems", "minimum", "maximum", "minProperties", "maxProperties", "propertyOrdering"];
+  const size = (candidate: Record<string, unknown>): number => Buffer.byteLength(JSON.stringify({ name: candidate.name, description: candidate.description ?? "", parameters: candidate.inputSchema }));
+  if (size(tool) <= limit) return tool;
+  const without = (node: unknown, keys: readonly string[], inProperties: boolean): unknown => {
+    if (Array.isArray(node)) return node.map((entry) => without(entry, keys, false));
+    if (typeof node !== "object" || node === null) return node;
+    return Object.fromEntries(Object.entries(node as Record<string, unknown>).flatMap(([key, value]) => !inProperties && keys.includes(key) ? [] : [[key, without(value, keys, key === "properties")]]));
+  };
+  const full = typeof tool.description === "string" ? tool.description : "";
+  const suffix = help ? ` … (cut: see ${help})` : " …";
+  const shortened = (schema: unknown, floor: number): Record<string, unknown> => {
+    const candidate = { ...tool, inputSchema: schema };
+    if (size(candidate) <= limit) return candidate;
+    let keep = full.length;
+    for (;;) {
+      const over = size({ ...candidate, description: `${full.slice(0, keep)}${suffix}` }) - limit;
+      if (over <= 0 || keep <= floor) return { ...candidate, description: `${full.slice(0, keep).trimEnd()}${suffix}` };
+      keep = Math.max(floor, keep - over);
+    }
+  };
+  const lean = without(tool.inputSchema, LIMIT_KEYS, false);
+  const first = shortened(lean, 160);
+  if (size(first) <= limit) return first;
+  const bare = (without({ wrapped: lean }, ["description"], false) as { wrapped: unknown }).wrapped;
+  const second = shortened(bare, 60);
+  if (size(second) <= limit) return second;
+  const flat = (node: unknown): unknown => {
+    if (typeof node !== "object" || node === null || Array.isArray(node)) return {};
+    const { type, enum: choices, nullable } = node as Record<string, unknown>;
+    return { ...(type === undefined ? {} : { type }), ...(choices === undefined ? {} : { enum: choices }), ...(nullable === undefined ? {} : { nullable }), ...(type === "array" ? { items: {} } : {}) };
+  };
+  const root = bare as { properties?: Record<string, unknown> } | null;
+  const shallow = root && typeof root.properties === "object" && root.properties !== null
+    ? { ...root, properties: Object.fromEntries(Object.entries(root.properties).map(([name, schema]) => [name, flat(schema)])) }
+    : bare;
+  return shortened(shallow, 60);
+}
+
+export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, spawn: typeof import("node:child_process").spawn, fit: (tool: Record<string, unknown>) => Record<string, unknown> = (tool) => tool): void {
   const [command, ...args] = process.argv.slice(1);
   if (!command) {
     process.stderr.write("agy MCP schema filter: no server command\n");
@@ -121,7 +163,7 @@ export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, s
       const message = JSON.parse(line.toString("utf8"));
       const tools = message?.result?.tools;
       if (!Array.isArray(tools)) return line;
-      for (const tool of tools) if (tool && typeof tool === "object" && "inputSchema" in tool) tool.inputSchema = sanitize(tool.inputSchema);
+      message.result.tools = tools.map((tool: unknown) => tool && typeof tool === "object" && "inputSchema" in tool ? fit({ ...tool, inputSchema: sanitize((tool as { inputSchema: unknown }).inputSchema) }) : tool);
       return Buffer.from(`${JSON.stringify(message)}\n`);
     } catch {
       return line;
@@ -178,7 +220,7 @@ export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, s
   });
 }
 
-export const AGY_MCP_SCHEMA_FILTER_SCRIPT = `(${agyMcpSchemaFilterMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:child_process").spawn)`;
+export const AGY_MCP_SCHEMA_FILTER_SCRIPT = `(${agyMcpSchemaFilterMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:child_process").spawn, (tool) => (${fitGeminiToolDeclaration.toString()})(tool, ${AGY_TOOL_DECLARATION_LIMIT_BYTES}, null))`;
 
 export function agyMcpServer(server: GrokMcpServerStdio, nodePath: string = process.execPath): GrokMcpServerStdio {
   const env = server.env.map((entry) => ({ ...entry }));
@@ -186,7 +228,7 @@ export function agyMcpServer(server: GrokMcpServerStdio, nodePath: string = proc
   return { name: server.name, command: nodePath, args: ["-e", AGY_MCP_SCHEMA_FILTER_SCRIPT, "--", server.command, ...server.args], env };
 }
 
-export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, readFileSync: typeof import("node:fs").readFileSync): void {
+export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, readFileSync: typeof import("node:fs").readFileSync, fit: (tool: Record<string, unknown>, help: string) => Record<string, unknown> = (tool) => tool, helpName = "tool_help"): void {
   const [configPath, serverName] = process.argv.slice(1);
   const configuredTimeout = Number(process.env.HIVE_AGY_MCP_BRIDGE_TIMEOUT_MS);
   const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 600_000;
@@ -245,6 +287,7 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
   let initializedLine: string | null = null;
   let reinitializing: Promise<boolean> | null = null;
   const waiting = new Set<string>();
+  const wholeTools = new Map<string, Record<string, unknown>>();
   const note = (message: unknown): void => {
     const row = message as { result?: { protocolVersion?: unknown } } | null;
     if (row?.result && typeof row.result.protocolVersion === "string") protocolVersion = row.result.protocolVersion;
@@ -252,7 +295,22 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
   const emit = (message: unknown): void => {
     const row = message as { id?: unknown; result?: { tools?: unknown }; error?: unknown } | null;
     if (row?.result && Array.isArray(row.result.tools)) {
-      for (const tool of row.result.tools) if (tool && typeof tool === "object" && "inputSchema" in tool) (tool as { inputSchema: unknown }).inputSchema = sanitize((tool as { inputSchema: unknown }).inputSchema);
+      let cut = false;
+      const listed = row.result.tools.map((raw: unknown) => {
+        if (!raw || typeof raw !== "object" || !("inputSchema" in raw)) return raw;
+        const whole: Record<string, unknown> = { ...(raw as Record<string, unknown>), inputSchema: sanitize((raw as { inputSchema: unknown }).inputSchema) };
+        const fitted = fit(whole, helpName);
+        if (typeof whole.name === "string") {
+          if (fitted === whole) wholeTools.delete(whole.name);
+          else wholeTools.set(whole.name, whole);
+        }
+        cut ||= fitted !== whole;
+        return fitted;
+      });
+      if (cut && !listed.some((tool) => (tool as { name?: unknown } | null)?.name === helpName)) {
+        listed.push({ name: helpName, description: `The whole description and input schema of a tool of this server whose description was cut short. Call it with that tool's name before you first use the tool.`, inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] } });
+      }
+      row.result.tools = listed;
     }
     note(message);
     if (row && row.id !== undefined && row.id !== null && ("result" in row || "error" in row)) waiting.delete(JSON.stringify(row.id));
@@ -340,6 +398,16 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
     if (message.method === "initialize") initializeLine = line;
     if (message.method === "notifications/initialized") initializedLine = line;
     if (isRequest) waiting.add(JSON.stringify(id));
+    const call = message.method === "tools/call" ? message.params as { name?: unknown; arguments?: { name?: unknown } } | undefined : undefined;
+    if (isRequest && call?.name === helpName && wholeTools.size > 0) {
+      const given = typeof call.arguments?.name === "string" ? call.arguments.name : "";
+      const asked = wholeTools.has(given) ? given : given.split(`${serverName}_`).pop() ?? "";
+      const whole = wholeTools.get(asked);
+      emit({ jsonrpc: "2.0", id, result: whole
+        ? { content: [{ type: "text", text: JSON.stringify({ name: whole.name, description: whole.description, inputSchema: whole.inputSchema }) }] }
+        : { isError: true, content: [{ type: "text", text: `${helpName}: no tool of this server named ${JSON.stringify(asked)} was cut short; the cut ones are ${[...wholeTools.keys()].join(", ")}` }] } });
+      return;
+    }
     let reinitialized = false;
     let reread = false;
     try {
@@ -407,7 +475,7 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
   });
 }
 
-export const AGY_MCP_HTTP_BRIDGE_SCRIPT = `(${agyMcpHttpBridgeMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:fs").readFileSync)`;
+export const AGY_MCP_HTTP_BRIDGE_SCRIPT = `(${agyMcpHttpBridgeMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:fs").readFileSync, (tool, help) => (${fitGeminiToolDeclaration.toString()})(tool, ${AGY_TOOL_DECLARATION_LIMIT_BYTES}, help), ${JSON.stringify(AGY_TOOL_HELP_NAME)})`;
 
 export function agyLoopbackHttpUrl(value: string): boolean {
   let target: URL;
