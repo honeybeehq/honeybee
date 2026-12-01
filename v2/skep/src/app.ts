@@ -10,7 +10,7 @@ import { Sender, type KernelExecution } from "./sender.ts";
 import { listFrame } from "./listView.ts";
 import { Roster, openQuestions, refreshFor, type Change, type OpenQuestion } from "./roster.ts";
 import { fitHint, sessionFrame, stateWord } from "./sessionView.ts";
-import { line, lines, span, type Line, type Screen, type Style } from "./term.ts";
+import { OWN_MARK, line, lines, ownSpan, span, type Line, type Screen, type Style } from "./term.ts";
 import { writeErr } from "./text.ts";
 import { TranscriptFeed, type Row } from "./transcript.ts";
 import { TranscriptRenderer, wrapText } from "./transcriptView.ts";
@@ -524,7 +524,7 @@ export class App {
 
   private actLines(session: SessionState): Line[] {
     const shown = session.acts.filter((record, index) => record.state === "sending" || record.state === "unconfirmed" || index >= session.acts.length - ACT_LINES);
-    const out: Line[] = shown.map((record) => [span(` ${record.number} `, "inverse"), span(` ${record.text}`, ACT_STYLE[record.state])]);
+    const out: Line[] = shown.map((record) => [ownSpan(`${OWN_MARK} ${record.number}`, "inverse"), span(` ${record.text}`, ACT_STYLE[record.state])]);
     const retry = session.acts.find((record) => record.state === "unconfirmed");
     if (retry) out.push(line(`  /resend ${retry.number} sends act ${retry.number} again with the same key, so Honeybee keeps one copy.`, "yellow"));
     return out;
