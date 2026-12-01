@@ -139,6 +139,7 @@ export const DAEMON_CAPABILITIES = [
   /** `node.harnesses` facts carry `nativeLogin`, computed with the check `account.import` uses. */
   "node.harnesses.native_login.v1",
   "agy.acp.v1",
+  "agy.mcp_config.v1",
   "agy.turn_stop.v1",
   "agy.account_pin.v1",
   "daemon.instance.v1",

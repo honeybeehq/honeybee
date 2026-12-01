@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUILTIN_AGENTS } from "../src/config.ts";
-import { RpcError, type WatchFrame, type SendRpcResult, type SpawnResult, type SwapAccountResult, type ViewResult } from "../src/protocol.ts";
+import { RpcError, type WatchFrame, type DeployInfoResult, type SendRpcResult, type SpawnResult, type SwapAccountResult, type ViewResult } from "../src/protocol.ts";
 import type { AccountAddResult, AccountGetResult, AccountListResult, AccountPinClearResult, AccountPinListResult, AccountPinSetResult } from "../src/protocol.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 import { openCoreStore } from "../../core/src/index.ts";
@@ -516,6 +516,41 @@ test("a live agy runtime whose bee lost its account across a daemon restart gets
     assert.deepEqual(mailbox.messages.filter((m) => m.body === "must not reach an unbound agy").map((m) => m.deliveredAt), [null], "the message stays queued");
     assert.equal((await client.request<ViewResult>("view", { beeId })).view.runtimeState, "stopped", "and the restart is held");
     client.close();
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("an agy bee given --mcp-config gets its http servers through the bridge and its stdio servers behind the schema filter; sse is refused and the token is never written anywhere", { timeout: 180_000 }, async () => {
+  const { client, daemon, dir, log, cleanup, account } = await rig();
+  try {
+    assert.ok((await client.request<DeployInfoResult>("deployInfo")).capabilities.includes("agy.mcp_config.v1"));
+    const a = await account("a");
+    const token = "Bearer kernel-token-c0ffee";
+    const configPath = join(dir, "bee-mcp.json");
+    writeFileSync(configPath, JSON.stringify({ mcpServers: {
+      "apiary-kernel": { type: "http", url: "http://127.0.0.1:9/mcp", headers: { Authorization: token } },
+      local: { command: "/usr/local/bin/foundation", args: ["mcp"] },
+      stream: { type: "sse", url: "http://127.0.0.1:9/sse" },
+    } }));
+    const { beeId } = await client.request<SpawnResult>("spawn", { name: "agy-mcp", agent: "agy", cwd: dir, args: ["acp", "--mcp-config", configPath], account: a.id });
+    await waitFor(async () => (await client.request<ViewResult>("view", { beeId })).view.runtimeState === "idle" ? true : null, "agy booted", 60_000);
+    const boot = stubLog(log).find((m) => Array.isArray(m.argv)) as { argv: string[] };
+    assert.equal(boot.argv.includes("--mcp-config"), false, "agy itself never sees --mcp-config");
+    const sessionNew = stubLog(log).find((m) => m.method === "session/new") as { params: { mcpServers: Array<{ name: string; command: string; args: string[] }> } };
+    const servers = new Map(sessionNew.params.mcpServers.map((server) => [server.name, server]));
+    assert.deepEqual([...servers.keys()].sort(), ["apiary-kernel", "local"]);
+    assert.deepEqual(servers.get("apiary-kernel")!.args.slice(2), ["--", configPath, "apiary-kernel"]);
+    assert.deepEqual(servers.get("local")!.args.slice(2), ["--", "/usr/local/bin/foundation", "mcp"]);
+    const daemonLog = () => daemon.output() + readFileSync(join(dir, "hived.log"), "utf8");
+    assert.ok(daemonLog().includes(`agy.mcp_config.refused bee=${beeId} file=${configPath} server=stream reason=sse transport`), "the sse entry is refused in the log");
+    assert.equal(readFileSync(log, "utf8").includes("kernel-token-c0ffee"), false, "not in what agy receives");
+    assert.equal(daemonLog().includes("kernel-token-c0ffee"), false, "not in the daemon log");
+    const sessionLogPath = (await client.request<ViewResult>("view", { beeId })).bee?.sessionLogPath;
+    assert.ok(sessionLogPath);
+    const sessionLog = readFileSync(sessionLogPath, "utf8");
+    assert.equal(sessionLog.includes("kernel-token-c0ffee"), false, "not in the session log");
   } finally {
     await daemon.stop();
     cleanup();

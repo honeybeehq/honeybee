@@ -185,3 +185,151 @@ export function agyMcpServer(server: GrokMcpServerStdio, nodePath: string = proc
   if (process.versions.electron && !env.some((entry) => entry.name === "ELECTRON_RUN_AS_NODE")) env.push({ name: "ELECTRON_RUN_AS_NODE", value: "1" });
   return { name: server.name, command: nodePath, args: ["-e", AGY_MCP_SCHEMA_FILTER_SCRIPT, "--", server.command, ...server.args], env };
 }
+
+export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown): void {
+  const { readFileSync } = require("node:fs") as typeof import("node:fs");
+  const [configPath, serverName] = process.argv.slice(1);
+  const fail = (message: string): never => {
+    process.stderr.write(`agy MCP http bridge: ${message}\n`);
+    process.exit(2);
+  };
+  if (!configPath || !serverName) fail("usage: <mcp config file> <server name>");
+  let entry: Record<string, unknown> | undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(configPath!, "utf8"));
+    entry = parsed?.mcpServers?.[serverName!];
+  } catch (error) {
+    fail(`cannot read ${configPath}: ${(error as Error).message}`);
+  }
+  if (!entry || typeof entry.url !== "string") fail(`no http server ${serverName} in ${configPath}`);
+  const url = String(entry!.url);
+  const expand = (value: string): string => value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/gu, (_whole, name: string) => process.env[name] ?? "");
+  const configured: Record<string, string> = {};
+  const rawHeaders = entry!.headers;
+  if (rawHeaders && typeof rawHeaders === "object") for (const [name, value] of Object.entries(rawHeaders)) if (typeof value === "string") configured[name] = expand(value);
+  let sessionId: string | null = null;
+  let protocolVersion: string | null = null;
+  const emit = (message: unknown): void => {
+    const row = message as { result?: { tools?: unknown; protocolVersion?: unknown } } | null;
+    if (row?.result && Array.isArray(row.result.tools)) {
+      for (const tool of row.result.tools) if (tool && typeof tool === "object" && "inputSchema" in tool) (tool as { inputSchema: unknown }).inputSchema = sanitize((tool as { inputSchema: unknown }).inputSchema);
+    }
+    if (row?.result && typeof row.result.protocolVersion === "string") protocolVersion = row.result.protocolVersion;
+    process.stdout.write(`${JSON.stringify(message)}\n`);
+  };
+  const emitAll = (payload: unknown): void => {
+    if (Array.isArray(payload)) for (const message of payload) emit(message);
+    else emit(payload);
+  };
+  const requestHeaders = (): Record<string, string> => ({
+    ...configured,
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+    ...(protocolVersion ? { "mcp-protocol-version": protocolVersion } : {}),
+  });
+  const readEvents = async (body: ReadableStream<Uint8Array>): Promise<void> => {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const flush = (block: string): void => {
+      const data = block.split(/\r?\n/u).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /u, "")).join("\n");
+      if (data.trim().length === 0) return;
+      try { emitAll(JSON.parse(data)); } catch { process.stderr.write("agy MCP http bridge: unreadable event\n"); }
+    };
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let index;
+      while ((index = buffer.search(/\r?\n\r?\n/u)) >= 0) {
+        const separator = buffer.slice(index).match(/^\r?\n\r?\n/u)![0]!.length;
+        flush(buffer.slice(0, index));
+        buffer = buffer.slice(index + separator);
+      }
+    }
+    flush(buffer);
+  };
+  const post = async (line: string): Promise<void> => {
+    let message: { id?: unknown } | null = null;
+    try { message = JSON.parse(line); } catch { return; }
+    const id = message && typeof message === "object" && "id" in message ? message.id : undefined;
+    const answerError = (text: string): void => {
+      if (id !== undefined && id !== null) emit({ jsonrpc: "2.0", id, error: { code: -32000, message: `agy MCP http bridge: ${text}` } });
+    };
+    try {
+      const response = await fetch(url, { method: "POST", headers: requestHeaders(), body: line });
+      const assigned = response.headers.get("mcp-session-id");
+      if (assigned) sessionId = assigned;
+      if (!response.ok) {
+        answerError(`HTTP ${response.status}`);
+        await response.body?.cancel();
+        return;
+      }
+      const type = response.headers.get("content-type") ?? "";
+      if (type.includes("text/event-stream") && response.body) await readEvents(response.body);
+      else {
+        const text = await response.text();
+        if (text.trim().length > 0) emitAll(JSON.parse(text));
+      }
+    } catch (error) {
+      answerError((error as Error).message);
+    }
+  };
+  let pending = "";
+  const inflight = new Set<Promise<void>>();
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk: string) => {
+    pending += chunk;
+    let index;
+    while ((index = pending.indexOf("\n")) >= 0) {
+      const line = pending.slice(0, index).trim();
+      pending = pending.slice(index + 1);
+      if (line.length === 0) continue;
+      const task = post(line);
+      inflight.add(task);
+      void task.finally(() => inflight.delete(task));
+    }
+  });
+  process.stdin.on("end", async () => {
+    await Promise.allSettled([...inflight]);
+    if (sessionId) await fetch(url, { method: "DELETE", headers: requestHeaders() }).catch(() => undefined);
+    process.exit(0);
+  });
+}
+
+export const AGY_MCP_HTTP_BRIDGE_SCRIPT = `(${agyMcpHttpBridgeMain.toString()})(${sanitizeGeminiToolSchema.toString()})`;
+
+export interface AgyMcpConfigServers {
+  filtered: GrokMcpServerStdio[];
+  bridged: GrokMcpServerStdio[];
+  refused: Array<{ name: string; reason: string }>;
+}
+
+export function agyMcpConfigServers(path: string, text: string, nodePath: string = process.execPath): AgyMcpConfigServers {
+  const out: AgyMcpConfigServers = { filtered: [], bridged: [], refused: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    out.refused.push({ name: "*", reason: "unreadable JSON" });
+    return out;
+  }
+  const servers = (parsed as { mcpServers?: unknown } | null)?.mcpServers;
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) return out;
+  for (const [name, raw] of Object.entries(servers as Record<string, unknown>)) {
+    const entry = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+    const type = typeof entry.type === "string" ? entry.type : typeof entry.url === "string" ? "http" : "stdio";
+    if (type === "sse") out.refused.push({ name, reason: "sse transport is not supported for agy; use http" });
+    else if (type === "http" && typeof entry.url === "string") {
+      const env = process.versions.electron ? [{ name: "ELECTRON_RUN_AS_NODE", value: "1" }] : [];
+      out.bridged.push({ name, command: nodePath, args: ["-e", AGY_MCP_HTTP_BRIDGE_SCRIPT, "--", path, name], env });
+    } else if (type === "stdio" && typeof entry.command === "string" && entry.command.length > 0) {
+      const args = Array.isArray(entry.args) ? entry.args.filter((arg): arg is string => typeof arg === "string") : [];
+      const envObject = entry.env && typeof entry.env === "object" && !Array.isArray(entry.env) ? entry.env as Record<string, unknown> : {};
+      const env = Object.entries(envObject).flatMap(([key, value]) => typeof value === "string" ? [{ name: key, value }] : []);
+      out.filtered.push({ name, command: entry.command, args, env });
+    } else out.refused.push({ name, reason: `unsupported entry (type ${type})` });
+  }
+  return out;
+}

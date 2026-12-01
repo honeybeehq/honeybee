@@ -241,6 +241,7 @@ import {
 } from "./relocateSession.ts";
 import { REMOTE_SENDER_RE, isPeerSender } from "./envelope.ts";
 import { claudeProjectKey } from "../../adapters/src/claude.ts";
+import { agyMcpConfigServers } from "../../adapters/src/agyMcpSchema.ts";
 import { renderTranscriptLines } from "../../adapters/src/transcripts.ts";
 import {
   agyAcpAdapter,
@@ -579,6 +580,20 @@ function withoutRoleTags(tags: readonly string[]): string[] {
   return tags.filter((tag) => !tag.startsWith(ROLE_TAG_PREFIX));
 }
 
+function agyMcpConfigFiles(files: readonly string[], read?: (path: string) => string | null): { filtered: GrokMcpServerStdio[]; bridged: GrokMcpServerStdio[]; refused: Array<{ file: string; name: string; reason: string }> } {
+  const out = { filtered: [] as GrokMcpServerStdio[], bridged: [] as GrokMcpServerStdio[], refused: [] as Array<{ file: string; name: string; reason: string }> };
+  if (!read) return out;
+  for (const file of files) {
+    const text = read(file);
+    if (text === null) { out.refused.push({ file, name: "*", reason: "unreadable file" }); continue; }
+    const servers = agyMcpConfigServers(file, text);
+    out.filtered.push(...servers.filtered);
+    out.bridged.push(...servers.bridged);
+    out.refused.push(...servers.refused.map((row) => ({ file, ...row })));
+  }
+  return out;
+}
+
 export function composeSpawn(
   spec: AgentSpecConfig,
   adapterName: string,
@@ -586,7 +601,8 @@ export function composeSpawn(
   grokMcpServers: readonly GrokMcpServerStdio[] = [],
   placementInstruction?: string | null,
   spawnEnv: Readonly<Record<string, string>> = {},
-): { adapter: HarnessAdapter | null; args: string[]; model: string | undefined } {
+  readMcpConfig?: (path: string) => string | null,
+): { adapter: HarnessAdapter | null; args: string[]; model: string | undefined; mcpConfigRefused?: Array<{ file: string; name: string; reason: string }> } {
   const grammar = grammarFor(adapterName);
   // v6 fork: a fork with no session of its own yet forks the SOURCE's
   // conversation (`--resume <seed> --fork-session` / thread/fork) into a new
@@ -606,9 +622,14 @@ export function composeSpawn(
   if (adapterName === "agy") {
     const plan = agySpawnPlan(composed);
     const authMethodId = spawnEnv[AGY_AUTH_METHOD_ENV];
+    const fromConfig = agyMcpConfigFiles(plan.mcpConfigFiles ?? [], readMcpConfig);
+    const configured = new Set([...fromConfig.filtered, ...fromConfig.bridged].map((server) => server.name));
     return {
+      ...(fromConfig.refused.length > 0 ? { mcpConfigRefused: fromConfig.refused } : {}),
       adapter: agyAcpAdapter({
-        cwd: bee.cwd, allowPermissions: plan.allowPermissions, mcpServers: grokMcpServers,
+        cwd: bee.cwd, allowPermissions: plan.allowPermissions,
+        mcpServers: [...grokMcpServers.filter((server) => !configured.has(server.name)), ...fromConfig.filtered],
+        bridgedMcpServers: fromConfig.bridged,
         ...(plan.model ? { model: plan.model } : {}),
         ...(plan.effort ? { effort: plan.effort } : {}),
         ...(plan.mode ? { mode: plan.mode } : {}),
@@ -675,6 +696,16 @@ export function beeIdentityEnv(
 const OP_LOG_TAIL = 40;
 /** `account.lease` margin requests above a day are a caller bug: no Claude access token lives that long. */
 const MAX_LEASE_MIN_TTL_MS = 24 * 60 * 60_000;
+const MAX_AGY_MCP_CONFIG_BYTES = 1024 * 1024;
+
+function readAgyMcpConfig(path: string): string | null {
+  try {
+    if (!isAbsolute(path) || statSync(path).size > MAX_AGY_MCP_CONFIG_BYTES) return null;
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
 const MIN_TICK_YIELD_MS = 1;
 /**
  * Boot observations are polled from runner files at the tick, so a booted
@@ -2148,7 +2179,8 @@ export class HiveDaemon {
     // from the account row. The tracked pre-claim readiness gate has already
     // activated the home and reconciled its native MCP config.
     const env = { ...this.runtimeEnvOf(bee, spec, "resolve"), ...this.beeTmpEnv(bee, spec) };
-    const composed = composeSpawn(spec, adapterName, bee, grokMcpServers, placementInstruction, env);
+    const composed = composeSpawn(spec, adapterName, bee, grokMcpServers, placementInstruction, env, readAgyMcpConfig);
+    for (const refused of composed.mcpConfigRefused ?? []) this.log(`agy.mcp_config.refused bee=${beeId} file=${refused.file} server=${refused.name} reason=${refused.reason}`);
     const operation = store.threadOperationForSuccessor(beeId);
     let adapter = operation && bee.providerSessionId === operation.successorProviderSessionId && adapterName === "codex"
       ? codexAdapter({ cwd: bee.cwd, model: composed.model, modelProvider: operation.source.modelProvider, resumeThreadId: bee.providerSessionId ?? undefined, resumePath: operation.sessionPath })

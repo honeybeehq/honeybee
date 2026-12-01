@@ -208,6 +208,20 @@ stdin and stderr. Only the `tools/list` reply is rewritten:
 Every other line passes through unchanged. The filter adds about 25 ms to a
 server's start and about 0.03 ms to a tool call.
 
+An agy bee also takes `--mcp-config <file>` in Claude's format, the per-bee file
+Apiary writes (daemon capability `agy.mcp_config.v1`). The flag never reaches
+agy. At `session/new`, each entry is handled by type:
+- A stdio entry runs behind the same filter.
+- An `http` entry runs through a small stdio bridge, `node -e <bridge> -- <file> <server name>`,
+  because agy accepts only stdio MCP servers over ACP. The bridge sends each
+  request as a Streamable-HTTP POST, keeps `Mcp-Session-Id` and the protocol
+  version, reads JSON or SSE replies, sanitises `tools/list`, and closes the
+  session when agy goes away.
+- An `sse` entry is refused and logged as `agy.mcp_config.refused`.
+The bridge reads the headers (the token) from the file itself, so they appear in
+no argv, environment, ACP message or log. `${VAR}` in a header is filled in from
+the bridge's environment.
+
 The background limits sweep only checks that the account's files are present.
 It never runs agy. `hive account verify <selector>` runs one sign-in check
 (`agy models` in the account home), which also lets agy refresh its Google

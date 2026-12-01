@@ -33,6 +33,7 @@ export interface AgyAcpOptions {
   authMethodId?: string;
   resumeSessionId?: string;
   mcpServers?: readonly GrokMcpServerStdio[];
+  bridgedMcpServers?: readonly GrokMcpServerStdio[];
 }
 
 export interface AgySpawnPlan {
@@ -41,6 +42,7 @@ export interface AgySpawnPlan {
   effort?: string;
   mode?: string;
   allowPermissions: boolean;
+  mcpConfigFiles?: string[];
 }
 
 const AGY_PRINT_ONLY_VALUE_FLAGS = new Set(["--input-format", "--output-format", "--print-timeout", "--conversation", "--json-schema", "--project", "--settings"]);
@@ -57,6 +59,7 @@ export function agySpawnPlan(args: readonly string[]): AgySpawnPlan {
   let effort: string | undefined;
   let mode: string | undefined;
   const allowPermissions = args.includes("--dangerously-skip-permissions");
+  const mcpConfigFiles: string[] = [];
   const rest: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -72,6 +75,7 @@ export function agySpawnPlan(args: readonly string[]): AgySpawnPlan {
     else if (flag === "--model") model = value();
     else if (flag === "--effort") effort = value();
     else if (flag === "--mode") mode = value();
+    else if (flag === "--mcp-config") mcpConfigFiles.push(value());
     else if (arg === "--dangerously-skip-permissions") continue;
     else if (AGY_PRINT_ONLY_VALUE_FLAGS.has(flag)) value();
     else if (AGY_PRINT_ONLY_BOOLEAN_FLAGS.has(flag)) continue;
@@ -84,6 +88,7 @@ export function agySpawnPlan(args: readonly string[]): AgySpawnPlan {
     ...(effort ? { effort } : {}),
     ...(mode ? { mode } : {}),
     allowPermissions,
+    ...(mcpConfigFiles.length > 0 ? { mcpConfigFiles } : {}),
   };
 }
 
@@ -241,7 +246,7 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
   const setupMethod = opts.resumeSessionId ? "session/resume" : "session/new";
   const setupLine = acpRequest(AGY_ACP_SETUP_ID, setupMethod, {
     cwd: opts.cwd,
-    mcpServers: opts.mcpServers?.map((server) => agyMcpServer(server)) ?? [],
+    mcpServers: [...(opts.mcpServers ?? []).map((server) => agyMcpServer(server)), ...(opts.bridgedMcpServers ?? []).map((server) => ({ ...server, args: [...server.args], env: server.env.map((entry) => ({ ...entry })) }))],
     ...(opts.resumeSessionId ? { sessionId: opts.resumeSessionId } : {}),
   });
 
