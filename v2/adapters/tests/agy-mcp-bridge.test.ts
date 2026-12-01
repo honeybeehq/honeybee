@@ -273,3 +273,39 @@ test("agy MCP bridge: a slow server, a server that is gone, a stream that ends w
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("agy MCP http bridge: the script still runs after the release build bundles this module", async () => {
+  const { build } = await import("esbuild");
+  const { pathToFileURL, fileURLToPath } = await import("node:url");
+  const remote = await kernel("sse");
+  const config = configFile(remote.url);
+  const dir = mkdtempSync(join(tmpdir(), "agy-mcp-bridge-bundle-"));
+  try {
+    const outfile = join(dir, "bundle.mjs");
+    await build({ entryPoints: [fileURLToPath(new URL("../src/agyMcpSchema.ts", import.meta.url))], outfile, bundle: true, platform: "node", format: "esm", target: "node22", minify: false, logLevel: "silent" });
+    const bundled = await import(pathToFileURL(outfile).href) as { AGY_MCP_HTTP_BRIDGE_SCRIPT: string };
+    assert.notEqual(bundled.AGY_MCP_HTTP_BRIDGE_SCRIPT, AGY_MCP_HTTP_BRIDGE_SCRIPT, "the bundle really rewrote the source");
+    const child = spawn(process.execPath, ["-e", bundled.AGY_MCP_HTTP_BRIDGE_SCRIPT, "--", config.path, "apiary-kernel"], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => { out += chunk; });
+    child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+    for (const line of conversation.slice(0, 3)) {
+      child.stdin.write(`${JSON.stringify(line)}\n`);
+      const want = conversation.slice(0, conversation.indexOf(line) + 1).filter((row) => "id" in row).length;
+      const deadline = Date.now() + 10_000;
+      while (out.split("\n").filter(Boolean).length < want && child.exitCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    child.stdin.end();
+    await new Promise((resolve) => child.on("exit", resolve));
+    assert.equal(stderr, "");
+    const list = out.trim().split("\n").map((line) => JSON.parse(line) as { id: number; result: { tools?: Array<{ inputSchema: unknown }> } }).find((row) => row.id === 2)!;
+    assert.deepEqual(list.result.tools!.map((tool) => tool.inputSchema), [{ type: "object", properties: {} }, sanitizeGeminiToolSchema(foundationImport.inputSchema)]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    config.cleanup();
+    await remote.close();
+  }
+});

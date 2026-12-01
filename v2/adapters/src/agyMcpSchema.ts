@@ -186,8 +186,7 @@ export function agyMcpServer(server: GrokMcpServerStdio, nodePath: string = proc
   return { name: server.name, command: nodePath, args: ["-e", AGY_MCP_SCHEMA_FILTER_SCRIPT, "--", server.command, ...server.args], env };
 }
 
-export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown): void {
-  const { readFileSync } = require("node:fs") as typeof import("node:fs");
+export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, readFileSync: typeof import("node:fs").readFileSync): void {
   const [configPath, serverName] = process.argv.slice(1);
   const configuredTimeout = Number(process.env.HIVE_AGY_MCP_BRIDGE_TIMEOUT_MS);
   const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 600_000;
@@ -331,7 +330,7 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown): vo
   });
 }
 
-export const AGY_MCP_HTTP_BRIDGE_SCRIPT = `(${agyMcpHttpBridgeMain.toString()})(${sanitizeGeminiToolSchema.toString()})`;
+export const AGY_MCP_HTTP_BRIDGE_SCRIPT = `(${agyMcpHttpBridgeMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:fs").readFileSync)`;
 
 export function agyLoopbackHttpUrl(value: string): boolean {
   let target: URL;
