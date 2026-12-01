@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { OpenQuestion } from "../src/roster.ts";
 import { RpcError, type ViewResult } from "../../daemon/src/protocol.ts";
-import { App, REEXEC_EXIT } from "../src/app.ts";
+import { App, MAX_ROWS, REEXEC_EXIT, SessionState, TRIM_BATCH } from "../src/app.ts";
 import type { HivedLink } from "../src/link.ts";
 import { listFrame } from "../src/listView.ts";
 import { Roster } from "../src/roster.ts";
@@ -532,4 +532,17 @@ test("r5: a carried draft is printed when the restarted client quits before it c
   const { text } = captureStderr(() => screen.type("q"));
   assert.equal(await run, 0);
   assert.match(text, /half a reply/);
+});
+
+test("r5: at the row cap skep trims a batch at once, so the next appends do not re-render everything", () => {
+  const session = new SessionState("b", false, []);
+  session.layout(80);
+  const row = (line: number) => ({ line, events: [{ kind: "message" as const, ts: "t", role: "assistant" as const, text: `row ${line}` }] });
+  session.add(Array.from({ length: MAX_ROWS }, (_, index) => row(index)), "reset");
+  session.add([row(MAX_ROWS)], "append");
+  assert.equal(session.rows.length, MAX_ROWS - TRIM_BATCH);
+  const linesBefore = session.lines;
+  session.add([row(MAX_ROWS + 1)], "append");
+  assert.equal(session.lines, linesBefore, "a later append extends the rendered lines instead of rebuilding them");
+  assert.equal(session.rows.length, MAX_ROWS - TRIM_BATCH + 1);
 });

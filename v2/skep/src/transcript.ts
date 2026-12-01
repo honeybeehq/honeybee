@@ -43,6 +43,11 @@ export function lightEvents(events: TranscriptProjectedEvent[]): TranscriptProje
       const value = out[field];
       if (typeof value === "string" && value.length > FIELD_MAX_CHARS) out = { ...out, [field]: boundText(value) };
     }
+    if (event.kind === "tool_call" && event.input !== undefined && event.input !== null && typeof event.input === "object") {
+      const json = JSON.stringify(event.input) ?? "";
+      if (json.length > FIELD_MAX_CHARS) out = { ...out, input: boundText(json) };
+    }
+    if (event.kind === "tool_call" && typeof event.input === "string" && event.input.length > FIELD_MAX_CHARS) out = { ...out, input: boundText(event.input) };
     if (event.kind === "tool_result" && event.images?.length) out = { ...out, images: event.images.map((image) => ({ mimeType: image.mimeType, data: `${Math.round((image.data.length * 3) / 4)}` })) };
     if (event.kind === "file_edit" && Array.isArray(event.files) && event.files.some((file) => typeof file.diff === "string" && file.diff.length > FIELD_MAX_CHARS)) {
       out = { ...out, files: event.files.map((file) => (typeof file.diff === "string" ? { ...file, diff: boundText(file.diff) } : file)) };

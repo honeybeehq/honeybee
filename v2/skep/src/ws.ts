@@ -65,8 +65,11 @@ export function decodeFrames(input: Buffer): Decoded {
 
 export class WsClient {
   private socket: Socket | null = null;
-  private buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private total = 0;
   private message: Buffer[] = [];
+  private messageBytes = 0;
+  private handshake = Buffer.alloc(0);
   private messageOpcode = 0;
   private closed = false;
   private readonly handlers: WsHandlers;
@@ -91,12 +94,19 @@ export class WsClient {
         socket.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
       });
       socket.on("data", (chunk: Buffer) => {
-        this.buffer = Buffer.concat([this.buffer, chunk]);
         if (!upgraded) {
-          const end = this.buffer.indexOf("\r\n\r\n");
+          this.handshake = Buffer.concat([this.handshake, chunk]);
+          if (this.handshake.length > 64 * 1024) {
+            clearTimeout(timer);
+            socket.destroy();
+            resolve(false);
+            return;
+          }
+          const end = this.handshake.indexOf("\r\n\r\n");
           if (end < 0) return;
-          const head = this.buffer.subarray(0, end).toString("latin1");
-          this.buffer = this.buffer.subarray(end + 4);
+          const head = this.handshake.subarray(0, end).toString("latin1");
+          const rest = Buffer.from(this.handshake.subarray(end + 4));
+          this.handshake = Buffer.alloc(0);
           const accept = /\r\nsec-websocket-accept:\s*(\S+)/i.exec(head)?.[1];
           if (!/^HTTP\/1\.1 101/.test(head) || accept !== acceptFor(key)) {
             clearTimeout(timer);
@@ -107,6 +117,9 @@ export class WsClient {
           upgraded = true;
           clearTimeout(timer);
           resolve(true);
+          if (rest.length > 0) this.take(rest);
+        } else {
+          this.take(chunk);
         }
         this.pump();
       });
@@ -147,27 +160,80 @@ export class WsClient {
     this.handlers.close();
   }
 
+  private take(chunk: Buffer): void {
+    this.chunks.push(chunk);
+    this.total += chunk.length;
+  }
+
+  private peek(count: number): Buffer {
+    const parts: Buffer[] = [];
+    let need = count;
+    for (const chunk of this.chunks) {
+      if (need <= 0) break;
+      parts.push(chunk.subarray(0, need));
+      need -= chunk.length;
+    }
+    return Buffer.concat(parts);
+  }
+
+  private consume(count: number): Buffer {
+    const out = this.peek(count);
+    let left = count;
+    while (left > 0 && this.chunks.length > 0) {
+      const first = this.chunks[0]!;
+      if (first.length <= left) {
+        this.chunks.shift();
+        left -= first.length;
+      } else {
+        this.chunks[0] = first.subarray(left);
+        left = 0;
+      }
+    }
+    this.total -= count;
+    return out;
+  }
+
   private pump(): void {
-    const decoded = decodeFrames(this.buffer);
-    this.buffer = Buffer.from(decoded.rest);
-    for (const frame of decoded.frames) {
-      if (frame.opcode === 0x9) this.socket?.write(encodeFrame(0xa, frame.payload));
-      else if (frame.opcode === 0xa) this.handlers.pong();
-      else if (frame.opcode === 0x8) return this.close();
-      else if (frame.opcode === 0x1 || frame.opcode === 0x2 || frame.opcode === 0x0) {
-        if (frame.opcode !== 0x0) {
-          this.message = [];
-          this.messageOpcode = frame.opcode;
-        }
-        this.message.push(frame.payload);
-        if (this.message.reduce((sum, part) => sum + part.length, 0) > MAX_MESSAGE_BYTES) return this.close();
-        if (frame.fin) {
-          const whole = Buffer.concat(this.message);
-          this.message = [];
-          if (this.messageOpcode === 0x1) this.handlers.text(whole.toString("utf8"));
+    for (;;) {
+      if (this.total < 2) return;
+      const size = frameSize(this.peek(Math.min(this.total, 14)));
+      if (size === "invalid") return this.close();
+      if (size === null || size > this.total) return;
+      const decoded = decodeFrames(this.consume(size));
+      if (decoded.error) return this.close();
+      for (const frame of decoded.frames) {
+        if (frame.opcode === 0x9) this.socket?.write(encodeFrame(0xa, frame.payload));
+        else if (frame.opcode === 0xa) this.handlers.pong();
+        else if (frame.opcode === 0x8) return this.close();
+        else if (frame.opcode === 0x1 || frame.opcode === 0x2 || frame.opcode === 0x0) {
+          if (frame.opcode !== 0x0) {
+            this.message = [];
+            this.messageBytes = 0;
+            this.messageOpcode = frame.opcode;
+          }
+          this.message.push(frame.payload);
+          this.messageBytes += frame.payload.length;
+          if (this.messageBytes > MAX_MESSAGE_BYTES) return this.close();
+          if (frame.fin) {
+            const whole = Buffer.concat(this.message);
+            this.message = [];
+            this.messageBytes = 0;
+            if (this.messageOpcode === 0x1) this.handlers.text(whole.toString("utf8"));
+          }
         }
       }
     }
-    if (decoded.error) this.close();
   }
+}
+
+export function frameSize(head: Buffer): number | "invalid" | null {
+  if (head.length < 2) return null;
+  if ((head[1]! & 0x80) !== 0) return "invalid";
+  const length = head[1]! & 0x7f;
+  if (length < 126) return 2 + length;
+  if (length === 126) return head.length < 4 ? null : 4 + head.readUInt16BE(2);
+  if (head.length < 10) return null;
+  const big = head.readBigUInt64BE(2);
+  if (big > BigInt(MAX_MESSAGE_BYTES)) return "invalid";
+  return 10 + Number(big);
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MAX_MESSAGE_BYTES, acceptFor, decodeFrames, encodeFrame } from "../src/ws.ts";
+import { MAX_MESSAGE_BYTES, acceptFor, decodeFrames, encodeFrame, frameSize } from "../src/ws.ts";
 
 function unmask(frame: Buffer): Buffer {
   const length = frame[1]! & 0x7f;
@@ -36,4 +36,12 @@ test("server frames decode across reads, and oversized or masked ones are refuse
 
 test("the upgrade answer is checked against RFC 6455's example", () => {
   assert.equal(acceptFor("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+});
+
+test("a frame's size is known from its header, so a large frame is joined once, not on every read", () => {
+  assert.equal(frameSize(Buffer.from([0x81])), null);
+  assert.equal(frameSize(Buffer.from([0x81, 5])), 7);
+  assert.equal(frameSize(Buffer.from([0x81, 126])), null);
+  assert.equal(frameSize(Buffer.from([0x81, 126, 0x01, 0x00])), 260);
+  assert.equal(frameSize(Buffer.from([0x81, 0x85])), "invalid");
 });

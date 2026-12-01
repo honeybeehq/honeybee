@@ -33,6 +33,7 @@ export const ACT_LINES = 4;
 export const LEAVE_AGAIN_MS = 3000;
 export const CONFIRM_MS = 10_000;
 export const MAX_ROWS = 4000;
+export const TRIM_BATCH = 500;
 
 export type ActState = "sending" | "done" | "refused" | "unsent" | "unconfirmed" | "taken";
 
@@ -127,7 +128,7 @@ export class SessionState {
     }
     for (const row of rows) this.rows.push(row);
     if (this.rows.length > MAX_ROWS) {
-      this.rows = this.rows.slice(-MAX_ROWS);
+      this.rows = this.rows.slice(-(MAX_ROWS - TRIM_BATCH));
       this.dropped = true;
       this.rebuild();
       return;
