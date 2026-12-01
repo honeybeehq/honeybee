@@ -785,7 +785,7 @@ export const ACCOUNT_RECIPES: Readonly<Record<string, IdentityRecipe>> = {
     },
   },
   agy: {
-    skillsDir: "skills",
+    skillsDir: ".gemini/config/skills",
     credentialFiles: [AGY_AUTH_FILE, AGY_OAUTH_TOKEN_FILE, AGY_ADC_FILE],
     configFiles: [".gemini/antigravity/antigravity_state.pbtxt"],
     extraEnv: {

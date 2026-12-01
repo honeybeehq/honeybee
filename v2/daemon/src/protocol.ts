@@ -929,7 +929,8 @@ export interface SkillTreeEntry {
  * keeps its own copy under `<dataDir>/skills/<digest>/`, writes the tree into
  * the directory each account's harness reads skills from (the recipe's
  * `skillsDir` under the home: `<home>/skills/` for most harnesses,
- * `<home>/muse/skills/` for Muse, whose home is its XDG_CONFIG_HOME) of every
+ * `<home>/muse/skills/` for Muse, whose home is its XDG_CONFIG_HOME,
+ * `<home>/.gemini/config/skills/` for agy, whose HOME is the account home) of every
  * Honeybee-owned account home that exists (native vendor homes are never
  * written), and installs it into every home activated later; each home entry's
  * `dir` names that directory. `<dir>/.hive-skills.json` records the digest and
