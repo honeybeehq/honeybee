@@ -105,8 +105,7 @@ export function sanitizeGeminiToolSchema(input: unknown): Record<string, unknown
   return top;
 }
 
-export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown): void {
-  const { spawn } = require("node:child_process") as typeof import("node:child_process");
+export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown, spawn: typeof import("node:child_process").spawn): void {
   const [command, ...args] = process.argv.slice(1);
   if (!command) {
     process.stderr.write("agy MCP schema filter: no server command\n");
@@ -179,7 +178,7 @@ export function agyMcpSchemaFilterMain(sanitize: (schema: unknown) => unknown): 
   });
 }
 
-export const AGY_MCP_SCHEMA_FILTER_SCRIPT = `(${agyMcpSchemaFilterMain.toString()})(${sanitizeGeminiToolSchema.toString()})`;
+export const AGY_MCP_SCHEMA_FILTER_SCRIPT = `(${agyMcpSchemaFilterMain.toString()})(${sanitizeGeminiToolSchema.toString()}, require("node:child_process").spawn)`;
 
 export function agyMcpServer(server: GrokMcpServerStdio, nodePath: string = process.execPath): GrokMcpServerStdio {
   const env = server.env.map((entry) => ({ ...entry }));

@@ -172,3 +172,35 @@ test("agy ACP: every MCP server handed to agy runs behind the schema filter, wit
   const setup = lines.map((line) => JSON.parse(line) as { method?: string; params: { mcpServers: unknown } }).find((row) => row.method === "session/new")!;
   assert.deepEqual(setup.params.mcpServers, [{ name: "foundation", command: process.execPath, args: ["-e", AGY_MCP_SCHEMA_FILTER_SCRIPT, "--", "/usr/local/bin/foundation", "mcp", "--flag"], env: [{ name: "A", value: "1" }] }]);
 });
+
+test("agy MCP schema wrapper: the script still runs after the release build bundles this module", async () => {
+  const { build } = await import("esbuild");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { pathToFileURL, fileURLToPath } = await import("node:url");
+  const dir = mkdtempSync(join(tmpdir(), "agy-mcp-bundle-"));
+  try {
+    const outfile = join(dir, "bundle.mjs");
+    await build({ entryPoints: [fileURLToPath(new URL("../src/agyMcpSchema.ts", import.meta.url))], outfile, bundle: true, platform: "node", format: "esm", target: "node22", minify: false, logLevel: "silent" });
+    const bundled = await import(pathToFileURL(outfile).href) as { AGY_MCP_SCHEMA_FILTER_SCRIPT: string };
+    assert.notEqual(bundled.AGY_MCP_SCHEMA_FILTER_SCRIPT, AGY_MCP_SCHEMA_FILTER_SCRIPT, "the bundle really rewrote the source");
+    const child = spawn(process.execPath, ["-e", bundled.AGY_MCP_SCHEMA_FILTER_SCRIPT, "--", process.execPath, "-e", FAKE_SERVER], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, TOOL: JSON.stringify(foundationImport) } });
+    let out = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => { out += chunk; });
+    child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+    const deadline = Date.now() + 10_000;
+    while (!out.includes("\n") && child.exitCode === null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    child.stdin.end();
+    await new Promise((resolve) => child.on("exit", resolve));
+    assert.equal(stderr, "");
+    const tools = (JSON.parse(out.split("\n")[0]!) as { result: { tools: Array<{ inputSchema: unknown }> } }).result.tools;
+    assert.deepEqual(tools[0]!.inputSchema, sanitizeGeminiToolSchema(foundationImport.inputSchema));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
