@@ -222,6 +222,19 @@ The bridge reads the headers (the token) from the file itself, so they appear in
 no argv, environment, ACP message or log. `${VAR}` in a header is filled in from
 the bridge's environment.
 
+The bridge runs on the daemon's own node, `process.execPath`. It connects only
+to a loopback `http` URL (`127.x.x.x`, `localhost` or `[::1]`, without
+credentials), and refuses anything else both when the file is read and inside
+the bridge. It never follows redirects. Every request agy makes gets an answer:
+- a slow server gives `no answer within <ms> ms` (default 10 minutes,
+  `HIVE_AGY_MCP_BRIDGE_TIMEOUT_MS`);
+- a refused or dropped connection gives `request failed (<code>)`;
+- an HTTP error gives `HTTP <status>`;
+- a reply that ends without the answer gives `…without answering this request`;
+- a crash of the bridge itself answers every waiting request before it exits.
+Errors are redacted: the configured header values never appear in them, and an
+unreadable config file is reported without its contents.
+
 The background limits sweep only checks that the account's files are present.
 It never runs agy. `hive account verify <selector>` runs one sign-in check
 (`agy models` in the account home), which also lets agy refresh its Google

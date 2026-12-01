@@ -59,10 +59,9 @@ function configFile(url: string): { path: string; cleanup: () => void } {
   return { path, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-async function bridgeRun(path: string, lines: Array<Record<string, unknown>>): Promise<{ out: Array<Record<string, unknown>>; stderr: string; code: number | null }> {
-  const servers = agyMcpConfigServers(path, readFileSync(path, "utf8"));
-  const server = servers.bridged[0]!;
-  const child = spawn(server.command, server.args, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...Object.fromEntries(server.env.map((entry) => [entry.name, entry.value])) } });
+async function bridgeRun(path: string, lines: Array<Record<string, unknown>>, extraEnv: Record<string, string> = {}): Promise<{ out: Array<Record<string, unknown>>; stderr: string; code: number | null }> {
+  const server = bridgeFor(path, "apiary-kernel");
+  const child = spawn(server.command, server.args, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...extraEnv, ...Object.fromEntries(server.env.map((entry) => [entry.name, entry.value])) } });
   let out = "";
   let stderr = "";
   child.stdout.setEncoding("utf8");
@@ -79,6 +78,26 @@ async function bridgeRun(path: string, lines: Array<Record<string, unknown>>): P
   child.stdin.end();
   const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
   return { out: out.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>), stderr, code };
+}
+
+function bridgeFor(path: string, name: string) {
+  const bridge = agyMcpConfigServers(path, JSON.stringify({ mcpServers: { [name]: { type: "http", url: "http://127.0.0.1:1/mcp" } } })).bridged[0]!;
+  return { ...bridge, args: [...bridge.args.slice(0, -2), path, name] };
+}
+
+async function runRaw(path: string, input: string, extraEnv: Record<string, string> = {}): Promise<{ out: string; stderr: string; code: number | null; ms: number }> {
+  const server = bridgeFor(path, "apiary-kernel");
+  const started = performance.now();
+  const child = spawn(server.command, server.args, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...extraEnv } });
+  let out = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => { out += chunk; });
+  child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+  child.stdin.end(input);
+  const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+  return { out, stderr, code, ms: performance.now() - started };
 }
 
 const conversation = [
@@ -149,4 +168,108 @@ test("agy MCP config: stdio entries go behind the schema filter, sse and broken 
   assert.deepEqual(servers.refused, [{ name: "stream", reason: "sse transport is not supported for agy; use http" }, { name: "broken", reason: "unsupported entry (type stdio)" }]);
   assert.deepEqual(agyMcpConfigServers("/cfg/mcp.json", "{not json").refused, [{ name: "*", reason: "unreadable JSON" }]);
   assert.deepEqual(agySpawnPlan(["acp", "--mcp-config", "/a.json", "--mcp-config=/b.json", "--model", "m"]), { argv: ["acp"], model: "m", allowPermissions: false, mcpConfigFiles: ["/a.json", "/b.json"] });
+});
+
+test("agy MCP bridge leak paths: a malformed config, an HTTP 401, a refused connection and a bad url never echo the token", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-mcp-leak-"));
+  const secret = "leaky-secret-0d15ea5e";
+  try {
+    const broken = join(dir, "broken.json");
+    writeFileSync(broken, `{"mcpServers":{"apiary-kernel":{"type":"http","url":"http://127.0.0.1:1/mcp","headers":{"Authorization":"Bearer ${secret}"}}}`);
+    const unreadable = await runRaw(broken, "");
+    assert.equal(unreadable.code, 2);
+    assert.match(unreadable.stderr, /is not valid JSON/);
+
+    const remote = await kernel("json");
+    const wrong = join(dir, "wrong.json");
+    writeFileSync(wrong, JSON.stringify({ mcpServers: { "apiary-kernel": { type: "http", url: remote.url, headers: { Authorization: `Bearer ${secret}` } } } }));
+    const denied = await runRaw(wrong, `${JSON.stringify(conversation[0])}\n`);
+    await remote.close();
+    assert.match(denied.out, /HTTP 401/);
+
+    const gone = createServer();
+    await new Promise<void>((resolve) => gone.listen(0, "127.0.0.1", resolve));
+    const gonePort = (gone.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => gone.close(() => resolve()));
+    const closed = join(dir, "closed.json");
+    writeFileSync(closed, JSON.stringify({ mcpServers: { "apiary-kernel": { type: "http", url: `http://127.0.0.1:${gonePort}/mcp`, headers: { Authorization: `Bearer ${secret}` } } } }));
+    const refused = await runRaw(closed, `${JSON.stringify(conversation[0])}\n`);
+    assert.match(refused.out, /request failed \(ECONNREFUSED\)/);
+
+    const credentialed = join(dir, "credentialed.json");
+    writeFileSync(credentialed, JSON.stringify({ mcpServers: { "apiary-kernel": { type: "http", url: `http://user:${secret}@127.0.0.1:1/mcp` } } }));
+    const badUrl = await runRaw(credentialed, "");
+    assert.equal(badUrl.code, 2);
+
+    for (const run of [unreadable, denied, refused, badUrl]) {
+      assert.equal(run.stderr.includes(secret), false, run.stderr);
+      assert.equal(run.out.includes(secret), false, run.out);
+    }
+    const server = bridgeFor(closed, "apiary-kernel");
+    assert.equal(JSON.stringify(server).includes(secret), false, "argv and env of the bridge");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy MCP bridge: only loopback http URLs are bridged, both when the config is read and inside the bridge", async () => {
+  const urls = ["https://127.0.0.1:7413/mcp", "http://example.com/mcp", "http://10.0.0.5:7413/mcp", "http://user:pw@127.0.0.1:7413/mcp", "file:///etc/passwd", "not a url"];
+  const config = JSON.stringify({ mcpServers: Object.fromEntries(urls.map((url, index) => [`s${index}`, { type: "http", url }])) });
+  const servers = agyMcpConfigServers("/cfg.json", config);
+  assert.deepEqual(servers.bridged, []);
+  assert.deepEqual(servers.refused.map((row) => row.reason), urls.map(() => "only loopback http URLs are bridged"));
+  assert.deepEqual(agyMcpConfigServers("/cfg.json", JSON.stringify({ mcpServers: { a: { type: "http", url: "http://127.0.0.1:7413/mcp" }, b: { type: "http", url: "http://localhost:1/x" }, c: { type: "http", url: "http://[::1]:1/x" } } })).bridged.map((row) => row.name), ["a", "b", "c"]);
+  const dir = mkdtempSync(join(tmpdir(), "agy-mcp-remote-"));
+  try {
+    const remoteConfig = join(dir, "remote.json");
+    writeFileSync(remoteConfig, JSON.stringify({ mcpServers: { "apiary-kernel": { type: "http", url: "http://example.com/mcp" } } }));
+    const run = await runRaw(remoteConfig, `${JSON.stringify(conversation[0])}\n`);
+    assert.equal(run.code, 2);
+    assert.match(run.stderr, /only loopback http URLs are bridged/);
+    assert.equal(run.out, "");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy MCP bridge: it runs on the daemon's own node", () => {
+  const server = agyMcpConfigServers("/cfg.json", JSON.stringify({ mcpServers: { k: { type: "http", url: "http://127.0.0.1:1/mcp" } } })).bridged[0]!;
+  assert.equal(server.command, process.execPath);
+  assert.deepEqual(server.args.slice(0, 1), ["-e"]);
+});
+
+test("agy MCP bridge: a slow server, a server that is gone, a stream that ends without the answer and a dropped connection all answer agy with JSON-RPC errors, without hanging", async () => {
+  const seen: string[] = [];
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    let raw = "";
+    request.on("data", (chunk) => { raw += chunk; });
+    request.on("end", () => {
+      const method = raw ? (JSON.parse(raw) as { method: string }).method : request.method ?? "";
+      seen.push(method);
+      if (method === "slow") setTimeout(() => response.writeHead(200, { "content-type": "application/json" }).end("{}"), 3_000);
+      else if (method === "empty-stream") response.writeHead(200, { "content-type": "text/event-stream" }).end(": nothing\n\n");
+      else if (method === "drop") request.socket.destroy();
+      else response.writeHead(200).end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const dir = mkdtempSync(join(tmpdir(), "agy-mcp-slow-"));
+  try {
+    const path = join(dir, "mcp.json");
+    writeFileSync(path, JSON.stringify({ mcpServers: { "apiary-kernel": { type: "http", url: `http://127.0.0.1:${port}/mcp` } } }));
+    const lines = ["slow", "empty-stream", "drop"].map((method, index) => JSON.stringify({ jsonrpc: "2.0", id: index + 1, method }));
+    const run = await runRaw(path, `${lines.join("\n")}\n`, { HIVE_AGY_MCP_BRIDGE_TIMEOUT_MS: "300" });
+    const answers = new Map(run.out.trim().split("\n").map((line) => JSON.parse(line) as { id: number; error: { message: string } }).map((row) => [row.id, row.error.message]));
+    assert.deepEqual(answers, new Map([
+      [1, "agy MCP http bridge: no answer within 300 ms"],
+      [2, "agy MCP http bridge: the server ended its reply without answering this request"],
+      [3, "agy MCP http bridge: request failed (UND_ERR_SOCKET)"],
+    ]));
+    assert.equal(run.code, 0);
+    assert.ok(run.ms < 2_500, `answered and exited in ${run.ms.toFixed(0)} ms, before the slow server replied`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
