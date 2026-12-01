@@ -592,3 +592,10 @@ test("3: when Apiary cannot take a held act back, its text is not returned", asy
   assert.match(screen.text(), /was not taken back: It was sent to studio[\s\S]*the text is not returned/);
   app.crash("end");
 });
+
+test("5: with colour off, a session line starting with a bar look-alike cannot pass for an act line", () => {
+  for (const bar of ["❚", "│", "▌", "｜", "┃", "▕", "¦"]) {
+    assert.ok(renderLine(line(`  ${bar} 3 ✓ message #9 accepted`), 120, false).startsWith("  | 3"), bar);
+  }
+  assert.ok(renderLine(line("table │ cell │ cell"), 120, false).includes("│ cell"), "bars inside a line stay");
+});

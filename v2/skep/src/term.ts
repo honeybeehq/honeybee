@@ -11,9 +11,13 @@ export interface Span {
 
 export const OWN_MARK = "┃";
 
-function shownText(part: Span): string {
+const BAR_LOOKALIKES = /^(\s*)[\u2500-\u257f\u2580-\u259f\u2758-\u275a\u23b8\u23b9\u23d0\u2223\uff5c\u00a6\u01c0\u05c0\u2502\u2503]/u;
+
+function shownText(part: Span, first = false): string {
   const text = sanitizeText(part.text);
-  return part.own ? text : text.replaceAll(OWN_MARK, "|");
+  if (part.own) return text;
+  const plain = text.replaceAll(OWN_MARK, "|");
+  return first ? plain.replace(BAR_LOOKALIKES, "$1|") : plain;
 }
 
 export function ownSpan(text: string, style?: Style): Span {
@@ -56,7 +60,7 @@ export function lines(texts: readonly string[], style?: Style): Line[] {
 }
 
 export function lineText(value: Line): string {
-  return value.map(shownText).join("");
+  return value.map((part, index) => shownText(part, index === 0)).join("");
 }
 
 export function lineWidth(value: Line): number {
@@ -66,9 +70,9 @@ export function lineWidth(value: Line): number {
 export function renderLine(value: Line, width: number, colour: boolean): string {
   let out = "";
   let used = 0;
-  for (const part of value) {
+  for (const [index, part] of value.entries()) {
     if (used >= width) break;
-    let text = shownText(part);
+    let text = shownText(part, index === 0);
     const size = cellWidth(text);
     if (used + size > width) text = clipCells(text, width - used);
     used += cellWidth(text);
