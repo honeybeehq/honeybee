@@ -59,8 +59,8 @@ test("a half escape (Alt-[ or Alt-O) times out instead of blocking the paste rul
 
 test("lines before a bracketed paste marker are a paste too, and Ctrl-C or a stall ends a paste", () => {
   const keys = new KeyParser();
-  assert.deepEqual(keys.push("before\r/stop\r\x1b[200~inside", 1000), [{ type: "paste", text: "before\n/stop\n" }]);
-  assert.deepEqual(keys.push("\x03", 1100), [{ type: "paste", text: "inside" }, { type: "key", name: "ctrl-c" }]);
+  assert.deepEqual(keys.push("before\r/stop\r\x1b[200~inside", 1000), []);
+  assert.deepEqual(keys.push("\x03", 1100), [{ type: "paste", text: "before\n/stop\ninside" }, { type: "key", name: "ctrl-c" }]);
   assert.deepEqual(keys.push("\x1b[200~stuck", 2000), []);
   assert.deepEqual(keys.push("x", 5000), [{ type: "paste", text: "stuck" }, { type: "text", text: "x" }]);
 });
@@ -76,4 +76,19 @@ test("a one-line paste that arrives as text and then a lone Enter does not submi
 test("bytes after the end of a bracketed paste in the same read stay part of the paste", () => {
   const keys = new KeyParser();
   assert.deepEqual(keys.push("\x1b[200~one\x1b[201~\r/stop\r", 1000), [{ type: "paste", text: "one\n/stop\n" }]);
+});
+
+test("2: within one read that holds any paste marker nothing submits, even a crafted end-then-start", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("A\x1b[201~\r/interrupt\r\x1b[200~B\x1b[201~", 1000), [{ type: "paste", text: "A\n/interrupt\nB" }]);
+  assert.deepEqual(keys.push("\x1b[200~x\x1b[201~\r/stop\r/stop\r", 5000), [{ type: "paste", text: "x\n/stop\n/stop\n" }]);
+  assert.deepEqual(keys.push("\x1b[201~\r/stop\r", 9000), [{ type: "paste", text: "\n/stop\n" }]);
+});
+
+test("6: a paste split as text, Enter, Enter in three reads does not send", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("first line", 1000), [{ type: "text", text: "first line" }]);
+  assert.deepEqual(keys.push("\r", 1010), [{ type: "paste", text: "\n" }]);
+  assert.deepEqual(keys.push("\r", 1020), [{ type: "paste", text: "\n" }]);
+  assert.deepEqual(keys.push("\r", 2000), [{ type: "key", name: "enter" }]);
 });

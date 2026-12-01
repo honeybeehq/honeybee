@@ -54,9 +54,16 @@ export class KeyParser {
     }
     if (this.pending !== "" && this.paste === null && now - this.lastAt > PENDING_MS) this.pending = "";
     this.lastAt = now;
+    const combined = this.pending + chunk;
+    if (this.paste !== null || combined.includes(PASTE_START) || combined.includes(PASTE_END)) {
+      this.pending = "";
+      for (const event of this.markedRead(combined, now)) events.push(event);
+      return events;
+    }
     if (this.paste === null && this.pending === "") {
       if ((chunk === "\r" || chunk === "\n") && wasArmed && now - this.lastPasteAt <= PASTE_QUIET_MS) {
         this.lastPasteAt = now;
+        this.armed = true;
         events.push({ type: "paste", text: "\n" });
         return events;
       }
@@ -148,6 +155,35 @@ export class KeyParser {
     }
     flushText();
     return events;
+  }
+
+  private markedRead(input: string, now: number): KeyEvent[] {
+    let open = this.paste !== null;
+    let buffer = this.paste ?? "";
+    let at = 0;
+    for (;;) {
+      const start = input.indexOf(PASTE_START, at);
+      const end = input.indexOf(PASTE_END, at);
+      const next = [start, end].filter((index) => index !== -1).sort((a, b) => a - b)[0];
+      if (next === undefined) {
+        const rest = input.slice(at);
+        const keep = Math.max(partialSuffix(rest, PASTE_START), partialSuffix(rest, PASTE_END));
+        buffer += pastedText(rest.slice(0, rest.length - keep));
+        this.pending = rest.slice(rest.length - keep);
+        break;
+      }
+      buffer += pastedText(input.slice(at, next));
+      open = next === start;
+      at = next + (open ? PASTE_START.length : PASTE_END.length);
+    }
+    if (open || this.pending !== "") {
+      this.paste = buffer;
+      return [];
+    }
+    this.paste = null;
+    this.lastPasteAt = now;
+    this.armed = true;
+    return buffer.length > 0 ? [{ type: "paste", text: buffer }] : [];
   }
 
   flushPending(): KeyEvent[] {
