@@ -316,13 +316,24 @@ A stop reason or error that Honeybee does not recognise ends the turn with
 `turnStop.reason: "unknown_stop_reason"`. It is never treated as a normal turn
 end, and nothing is held.
 
+agy sometimes reports a backend error as the whole assistant reply and ends
+the prompt with `end_turn`. One example is
+`⚠ INVALID_ARGUMENT (code 400): * GenerateContentRequest…`. When the turn's
+entire reply is one such envelope, it ends the turn with
+`turnStop.reason: "provider_error"`. The envelope is ⚠, a gRPC status name, then
+`(code NNN):`, and the reply is at most 4,000 characters. The stop carries
+`errorCode` and the text in `detail`, and nothing is held. A
+`RESOURCE_EXHAUSTED` or 429 envelope is `rate_limited` instead, and
+`UNAUTHENTICATED` also flags `auth_needed`. Prose that merely mentions such an
+error, or a reply with anything around the envelope, is a normal turn.
+
 #### agy RPC shapes
 
 Bee view (`view`, `list`, snapshot), absent when it does not apply:
 
 ```ts
 turnStop?: {
-  reason: "rate_limited" | "refusal" | "unknown_stop_reason";
+  reason: "rate_limited" | "refusal" | "provider_error" | "unknown_stop_reason";
   stopReason: string | null;
   errorCode: number | null;
   detail: string;

@@ -175,6 +175,28 @@ function agyRateLimited(stop: TurnStop): AdapterSignal[] {
   ];
 }
 
+const AGY_REPLY_ERROR_STATUSES = new Set([
+  "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED",
+  "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED",
+]);
+const AGY_REPLY_ERROR_ENVELOPE = /^\u26a0\ufe0f?[ \t]*([A-Z][A-Z_]+) \(code (\d{3})\): ?([\s\S]*)$/u;
+export const AGY_REPLY_ERROR_MAX_CHARS = 4000;
+
+export function agyReplyErrorSignals(reply: string): AdapterSignal[] | null {
+  const text = reply.trim();
+  if (text.length === 0 || text.length > AGY_REPLY_ERROR_MAX_CHARS) return null;
+  const match = AGY_REPLY_ERROR_ENVELOPE.exec(text);
+  if (!match || !AGY_REPLY_ERROR_STATUSES.has(match[1]!)) return null;
+  const status = match[1]!;
+  const errorCode = Number(match[2]);
+  const detail = text.slice(0, 500);
+  if (status === "RESOURCE_EXHAUSTED" || errorCode === 429) {
+    return agyRateLimited({ reason: "rate_limited", stopReason: "end_turn", errorCode, detail: `matched reply error ${status} (code ${errorCode}): ${match[3]!.trim()}`.slice(0, 500) });
+  }
+  const auth: AdapterSignal[] = status === "UNAUTHENTICATED" || isAuthNeededMessage(text) ? [{ kind: "flag", flag: "auth_needed", action: "set", detail }] : [];
+  return [...auth, { kind: "turn_ended", stop: { reason: "provider_error", stopReason: "end_turn", errorCode, detail } }];
+}
+
 export function agyPromptEndSignals(row: Record<string, unknown>): AdapterSignal[] {
   const error = asObject(row.error) ?? ("error" in row ? { message: String(row.error) } : undefined);
   if (error) {
@@ -214,6 +236,8 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
     ...(opts.effort ? [["thought_level", opts.effort] as [AgyAcpConfigStep, string]] : []),
     ...(opts.mode ? [["mode", opts.mode] as [AgyAcpConfigStep, string]] : []),
   ];
+  let turnReply = "";
+  let turnReplyOverflowed = false;
   const setupMethod = opts.resumeSessionId ? "session/resume" : "session/new";
   const setupLine = acpRequest(AGY_ACP_SETUP_ID, setupMethod, {
     cwd: opts.cwd,
@@ -230,7 +254,15 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
 
   function responseSignals(row: Record<string, unknown>): AdapterSignal[] {
     const error = "error" in row ? String(asObject(row.error)?.message ?? "agy ACP request failed") : undefined;
-    if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE) return agyPromptEndSignals(row);
+    if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE) {
+      const reply = turnReply;
+      const replyOverflowed = turnReplyOverflowed;
+      turnReply = "";
+      turnReplyOverflowed = false;
+      const ended = asObject(row.result)?.stopReason;
+      const replyError = !("error" in row) && (ended === "end_turn" || ended === undefined) && !replyOverflowed ? agyReplyErrorSignals(reply) : null;
+      return replyError ?? agyPromptEndSignals(row);
+    }
     if (row.id === AGY_ACP_INITIALIZE_ID) {
       if (error !== undefined) return acpFailure(error, true);
       if (opts.resumeSessionId) {
@@ -278,7 +310,18 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
     if (row.method !== "session/update") return [];
     const params = asObject(row.params);
     if (asObject(params?._meta)?.isReplay === true) return [];
-    const kind = asObject(params?.update)?.sessionUpdate;
+    const update = asObject(params?.update);
+    const kind = update?.sessionUpdate;
+    if (kind === "agent_message_chunk") {
+      const content = asObject(update?.content);
+      if (content?.type === "text" && typeof content.text === "string" && !turnReplyOverflowed) {
+        turnReply += content.text;
+        if (turnReply.length > AGY_REPLY_ERROR_MAX_CHARS) {
+          turnReply = "";
+          turnReplyOverflowed = true;
+        }
+      }
+    }
     return kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "tool_call" || kind === "tool_call_update"
       ? [{ kind: "turn_started" }]
       : [];
@@ -299,6 +342,8 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
       return typeof row.method === "string" ? methodSignals(row) : responseSignals(row);
     },
     encodeMessage(body: string, ctx: EncodeContext): string | null {
+      turnReply = "";
+      turnReplyOverflowed = false;
       return ctx.sessionId
         ? acpRequest(AGY_ACP_PROMPT_ID_BASE + ctx.messageId, "session/prompt", { sessionId: ctx.sessionId, prompt: [{ type: "text", text: body }] })
         : null;

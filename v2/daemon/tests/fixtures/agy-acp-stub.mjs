@@ -108,6 +108,9 @@ function stoppedPrompt(message, shape) {
       return fail({ code: -32603, message: shape.message ?? "Internal error" });
     case "auth_error":
       return fail({ code: -32000, message: "Authentication required" });
+    case "reply_error":
+      update(message.params?.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: shape.text } });
+      return send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } });
     default:
       return fail({ code: -32603, message: `stub: unknown stop shape ${shape.shape}` });
   }

@@ -148,7 +148,7 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
   }
 });
 
-test("a stated reset is recorded but never resumes by itself; refusal holds without an account limit; unknown stops and auth errors surface typed", { timeout: 240_000 }, async () => {
+test("a stated reset is recorded but never resumes by itself; refusal holds without an account limit; unknown stops, provider errors sent as the reply, and auth errors surface typed", { timeout: 240_000 }, async () => {
   const { client, daemon, dir, log, cleanup, account } = await rig();
   try {
     const a = await account("a");
@@ -203,6 +203,16 @@ test("a stated reset is recorded but never resumes by itself; refusal holds with
       const stop = (await view(beeId)).view.turnStop;
       return stop?.reason === "unknown_stop_reason" && stop.errorCode === -32603 ? true : null;
     }, "typed unknown error", 60_000);
+
+    const replyError = "\n\u26a0 INVALID_ARGUMENT (code 400): * GenerateContentRequest.tools[0].function_declarations[32].parameters.properties[props].items: missing field.\n";
+    setStop(a.home, { shape: "reply_error", text: replyError });
+    await client.request("send", { beeId, body: "provider error as text" });
+    const provider = await waitFor(async () => (await view(beeId)).view.turnStop?.reason === "provider_error" ? (await view(beeId)).view.turnStop : null, "typed provider error from an error-only reply", 60_000);
+    assert.deepEqual([provider.stopReason, provider.errorCode, provider.detail, provider.held, provider.heldMessageIds], ["end_turn", 400, replyError.trim(), false, []]);
+    assert.equal((await view(beeId)).view.flags.includes("resource_blocked"), false, "a provider error is not a rate limit");
+    setStop(a.home, null);
+    await client.request("send", { beeId, body: "after the provider error" });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop && promptTexts(log).some((text) => text.includes("after the provider error")) ? true : null, "the next turn runs normally", 60_000);
 
     setStop(a.home, { shape: "auth_error" });
     await client.request("send", { beeId, body: "signed out" });
