@@ -35,7 +35,7 @@ export const CONFIRM_MS = 10_000;
 export const MAX_ROWS = 4000;
 export const TRIM_BATCH = 500;
 
-export type ActState = "sending" | "done" | "refused" | "unsent" | "unconfirmed" | "taken";
+export type ActState = "sending" | "done" | "refused" | "unsent" | "unconfirmed" | "taken" | "held";
 
 export interface ActRecord {
   number: number;
@@ -50,6 +50,7 @@ export interface SessionCarry {
   command: boolean;
   urgency: Urgency;
   unconfirmed: KeyedAct[];
+  held?: KeyedAct[];
   returned: string[];
 }
 
@@ -149,7 +150,7 @@ export interface AppDeps {
   carry?: Carry | null;
 }
 
-const ACT_STYLE: Readonly<Record<ActState, Style | undefined>> = { sending: "dim", done: undefined, refused: "red", unsent: "red", unconfirmed: "yellow", taken: "dim" };
+const ACT_STYLE: Readonly<Record<ActState, Style | undefined>> = { sending: "dim", done: undefined, refused: "red", unsent: "red", unconfirmed: "yellow", taken: "dim", held: "yellow" };
 
 export class App {
   private readonly roster = new Roster();
@@ -202,6 +203,8 @@ export class App {
       this.notice = this.carried.reason;
       for (const carried of this.carried.sessions) {
         for (const item of carried.unconfirmed) this.record(carried.beeId, item, "unconfirmed", `? ${describeAct(item.act)} not confirmed before skep restarted`);
+        for (const item of carried.held ?? []) this.record(carried.beeId, item, "held", heldText(item.act, "held"));
+        this.sender.markHanded([...carried.unconfirmed, ...(carried.held ?? [])].map((item) => item.key));
         if (carried.returned.length > 0) this.returned.set(carried.beeId, [...carried.returned]);
       }
     }
@@ -233,10 +236,11 @@ export class App {
     const sessions: SessionCarry[] = [];
     for (const beeId of ids) {
       const unconfirmed = (this.acts.get(beeId) ?? []).filter((record) => record.state === "unconfirmed" || record.state === "sending").map((record) => record.item);
+      const held = (this.acts.get(beeId) ?? []).filter((record) => record.state === "held").map((record) => record.item);
       const returned = this.returned.get(beeId) ?? [];
       const isOpen = open?.beeId === beeId;
-      if (!isOpen && unconfirmed.length === 0 && returned.length === 0) continue;
-      sessions.push({ beeId, draft: isOpen ? open.composer.text : "", command: isOpen ? open.composer.isCommand : false, urgency: isOpen ? open.composer.urgency : "next", unconfirmed, returned });
+      if (!isOpen && unconfirmed.length === 0 && held.length === 0 && returned.length === 0) continue;
+      sessions.push({ beeId, draft: isOpen ? open.composer.text : "", command: isOpen ? open.composer.isCommand : false, urgency: isOpen ? open.composer.urgency : "next", unconfirmed, held, returned });
     }
     return { open: open?.beeId ?? null, sessions, reason };
   }
@@ -252,7 +256,7 @@ export class App {
   }
 
   private allUnsettled(): ActRecord[] {
-    return [...this.acts.values()].flat().filter((record) => record.state === "sending" || record.state === "unconfirmed");
+    return [...this.acts.values()].flat().filter((record) => record.state === "sending" || record.state === "unconfirmed" || record.state === "held");
   }
 
   private carryApplied = false;
@@ -738,6 +742,10 @@ export class App {
       case "resend": {
         const number = Number(arg.replace(/^\[|\]$/g, ""));
         const record = session.acts.find((candidate) => candidate.number === number);
+        if (record?.state === "held") {
+          session.status = `Act ${number} is held by Apiary, which sends it itself when the computer it waits for answers, so skep does not send it again. /take ${number} asks Apiary to take it back.`;
+          return false;
+        }
         if (!record || record.state !== "unconfirmed") {
           session.status = record ? `Act ${number} is ${record.state}, so there is nothing to resend.` : "Say which: /resend <n>, the act's number.";
           return false;
@@ -748,6 +756,10 @@ export class App {
       case "take": {
         const number = Number(arg.replace(/^\[|\]$/g, ""));
         const record = session.acts.find((candidate) => candidate.number === number);
+        if (record && record.state === "held" && record.item.act.kind === "send") {
+          void this.takeBackHeld(session, record);
+          return true;
+        }
         if (!record || record.state !== "unconfirmed" || record.item.act.kind !== "send") {
           session.status = record ? `Act ${number} is not an unconfirmed message, so there is no text to take back.` : "Say which: /take <n>, the act's number.";
           return false;
@@ -807,6 +819,29 @@ export class App {
         session.status = `/${flat(name, 30)} is not a command, so nothing was sent. To send it as a message, start it with //.`;
         return false;
     }
+  }
+
+  private async takeBackHeld(session: SessionState, record: ActRecord): Promise<void> {
+    const act = record.item.act;
+    if (act.kind !== "send") return;
+    if (!this.kernel?.takeBack || !this.kernel.answering) {
+      session.status = `Act ${record.number} stays with Apiary, which sends it when the computer it waits for answers. Apiary is not answering now, so it cannot be asked to take it back.`;
+      return this.draw();
+    }
+    session.status = `Asking Apiary to take act ${record.number} back…`;
+    this.draw();
+    const answer = await this.kernel.takeBack(record.item.key);
+    if ("ok" in answer && answer.ok) {
+      record.state = "taken";
+      record.text = `${describeAct(act)} taken back from Apiary before it was sent; its text is in the composer`;
+      session.status = null;
+      if (this.session === session) restoreText(session.composer, act.body);
+      else this.returned.set(session.beeId, [...(this.returned.get(session.beeId) ?? []), act.body]);
+    } else {
+      const words = "unavailable" in answer ? `${answer.unavailable}.` : answer.error;
+      session.status = `Act ${record.number} was not taken back: ${words} It stays with Apiary, so the text is not returned.`;
+    }
+    this.draw();
   }
 
   private record(beeId: string, item: KeyedAct, state: ActState, text: string): ActRecord {
@@ -869,8 +904,14 @@ function describeAct(act: Act): string {
   return act.kind === "send" ? `${actLabel(act)} “${flat(act.body, 40)}”` : actLabel(act);
 }
 
+function heldText(act: Act, reason: string): string {
+  const waits = reason === "home_unreachable" ? "Home, which does not answer" : reason === "executor_offline" ? "the computer it is for, which is offline" : "the computer it is for";
+  return `⏸ ${describeAct(act)} held by Apiary: it waits for ${waits} and Apiary sends it when that computer answers`;
+}
+
 function describeUnsettled(record: ActRecord): string {
   const act = record.item.act;
+  if (record.state === "held") return `${actLabel(act)} to session ${act.beeId} is held by Apiary and will be sent when the computer it waits for answers (key ${record.item.key})${act.kind === "send" ? `. Its text:\n${act.body}` : ""}`;
   return `${actLabel(act)} to session ${act.beeId} was not confirmed (key ${record.item.key})${act.kind === "send" ? `. Its text:\n${act.body}` : ""}`;
 }
 
@@ -890,6 +931,7 @@ export function outcomeLine(act: Act, outcome: ActOutcome): string {
     return `${accepted} ${through}`;
   }
   if (outcome.status === "unconfirmed") return `? ${label} not confirmed ${through}: ${flat(outcome.message, 100)}`;
+  if (outcome.status === "held") return heldText(act, outcome.message);
   if (outcome.status === "unsent") return `✗ ${label} not sent: ${through} is not answering${act.kind === "send" ? "; the text is back in the composer" : ""}`;
   return `✗ ${label} refused ${through}: ${flat(outcome.message, 100)}${act.kind === "send" ? "; the text is back in the composer" : ""}`;
 }
