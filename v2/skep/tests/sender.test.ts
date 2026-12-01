@@ -89,7 +89,7 @@ test("a hived refusal is reported with its code", async () => {
 test("W1 outcomes parse to done, refused, held or unconfirmed", () => {
   assert.deepEqual(outcomeOf({ type: "outcome", key: "k", phase: "executed", ok: true, result: 1 }), { ok: true, result: 1 });
   assert.deepEqual(outcomeOf({ type: "outcome", key: "k", phase: "executed", ok: false, code: "caller_refused", error: "no" }), { ok: false, code: "caller_refused", error: "no" });
-  assert.deepEqual(outcomeOf({ type: "outcome", key: "k", phase: "held", reason: "home_unreachable" }), { unconfirmed: "held by Apiary (home_unreachable)" });
+  assert.deepEqual(outcomeOf({ type: "outcome", key: "k", phase: "held", reason: "home_unreachable" }), { held: "home_unreachable" });
   assert.deepEqual(outcomeOf({ type: "outcome", key: "k", phase: "executed", ok: true, result: 1, unconfirmed: "not_confirmed" }), { unconfirmed: "not_confirmed" });
   assert.equal(outcomeOf({ type: "patch" }), null);
 });
@@ -149,4 +149,12 @@ test("a key conflict means the other lane already saved the act; a refusal on a 
   const act = keyed({ kind: "send", beeId: "b", body: "y", urgency: "next" });
   assert.equal((await again.run(act)).status, "unconfirmed");
   assert.equal((await again.run(act)).status, "unconfirmed");
+});
+
+test("4: a key carried across a restart counts as already handed, so a refusal on its first resend is not final", async () => {
+  const gone = { live: true, async request(): Promise<never> { throw new RpcError("bee_not_found", "gone"); } };
+  const sender = new Sender(gone, null);
+  const act = keyed({ kind: "send", beeId: "b", body: "x", urgency: "next" });
+  sender.markHanded([act.key]);
+  assert.equal((await sender.run(act)).status, "unconfirmed");
 });

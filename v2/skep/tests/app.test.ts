@@ -546,3 +546,49 @@ test("r5: at the row cap skep trims a batch at once, so the next appends do not 
   assert.equal(session.lines, linesBefore, "a later append extends the rendered lines instead of rebuilding them");
   assert.equal(session.rows.length, MAX_ROWS - TRIM_BATCH + 1);
 });
+
+function heldKernel(takeBack: () => Promise<{ ok: true } | { ok: false; code: string; error: string } | { unavailable: string }>) {
+  const calls: string[] = [];
+  return {
+    calls,
+    kernel: {
+      answering: true,
+      async execute(key: string, type: string) { calls.push(`${type}:${key}`); return { held: "executor_offline" }; },
+      async takeBack(key: string) { calls.push(`take:${key}`); return takeBack(); },
+    },
+  };
+}
+
+test("3: a held act is its own state, is never resent, and its text returns only after Apiary takes it back", async () => {
+  const fake = heldKernel(async () => ({ ok: true }));
+  const { screen, app, sends } = boot(() => ({}), [view("b1")], [], "b1", { kernel: fake.kernel });
+  await tick();
+  screen.type("for the other computer", ENTER);
+  await tick(60);
+  assert.match(screen.text(), /held by Apiary: it waits for the computer it is for, which is offline/);
+  screen.type("/resend 1", ENTER);
+  await tick();
+  assert.match(screen.text(), /held by Apiary, which sends it itself/);
+  assert.equal(fake.calls.filter((call) => call.startsWith("mail.send")).length, 1);
+  assert.equal(sends().length, 0);
+  screen.type("\x15");
+  screen.type("/take 1", ENTER);
+  await tick(60);
+  assert.ok(fake.calls.some((call) => call.startsWith("take:")));
+  assert.equal(app.draft(), "for the other computer");
+  assert.match(screen.text(), /taken back from Apiary before it was sent/);
+  app.crash("end");
+});
+
+test("3: when Apiary cannot take a held act back, its text is not returned", async () => {
+  const fake = heldKernel(async () => ({ ok: false, code: "sent", error: "It was sent to studio and may already be made there, so it can no longer be stopped here." }));
+  const { screen, app } = boot(() => ({}), [view("b1")], [], "b1", { kernel: fake.kernel });
+  await tick();
+  screen.type("for the other computer", ENTER);
+  await tick(60);
+  screen.type("/take 1", ENTER);
+  await tick(60);
+  assert.equal(app.draft(), "");
+  assert.match(screen.text(), /was not taken back: It was sent to studio[\s\S]*the text is not returned/);
+  app.crash("end");
+});

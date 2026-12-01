@@ -23,7 +23,7 @@ export interface KernelEndpoint {
 }
 
 type Frame = Record<string, unknown>;
-export type Outcome = { ok: true; result: unknown } | { ok: false; code: string; error: string } | { unconfirmed: string } | { lost: string };
+export type Outcome = { ok: true; result: unknown } | { ok: false; code: string; error: string } | { unconfirmed: string } | { lost: string } | { held: string };
 
 export function kernelHome(flag: string | undefined, env: Record<string, string | undefined> = process.env): string {
   return flag ?? env.APIARY_KERNEL_HOME ?? join(homedir(), ".apiary", "kernel");
@@ -77,7 +77,7 @@ function processAlive(pid: number): boolean {
 
 export function outcomeOf(frame: Frame): Outcome | null {
   if (frame.type !== "outcome") return null;
-  if (frame.phase === "held") return { unconfirmed: `held by Apiary (${String(frame.reason)})` };
+  if (frame.phase === "held") return { held: typeof frame.reason === "string" ? frame.reason : "held" };
   if (frame.phase !== "executed" && frame.phase !== "recorded") return null;
   if (frame.ok !== true && frame.ambiguous === true) return { unconfirmed: typeof frame.error === "string" ? frame.error : "Apiary could not say whether it happened" };
   if (frame.ok === true) {
@@ -150,6 +150,13 @@ export class KernelLink implements KernelExecution {
       if (this.ready) this.client?.sendText(message);
       else this.armResume();
     });
+  }
+
+  async takeBack(key: string): Promise<{ ok: true } | { ok: false; code: string; error: string } | { unavailable: string }> {
+    if (!this.ready) return { unavailable: "Apiary is not answering" };
+    const outcome = await this.execute(`skep-takeback-${key}`, "fleet.dropHeld", { key });
+    if ("ok" in outcome) return outcome.ok ? { ok: true } : { ok: false, code: outcome.code, error: outcome.error };
+    return { unavailable: "Apiary did not confirm whether it took the act back" };
   }
 
   private async connectSafely(): Promise<void> {

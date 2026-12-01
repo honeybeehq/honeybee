@@ -8,7 +8,8 @@ export interface KernelExecution {
   readonly answering: boolean;
   readonly first?: Promise<void>;
   readonly refusal?: string | null;
-  execute(key: string, type: string, payload: Record<string, unknown>): Promise<{ ok: true; result: unknown } | { ok: false; code: string; error: string } | { unconfirmed: string } | { lost: string }>;
+  execute(key: string, type: string, payload: Record<string, unknown>): Promise<{ ok: true; result: unknown } | { ok: false; code: string; error: string } | { unconfirmed: string } | { lost: string } | { held: string }>;
+  takeBack?(key: string): Promise<{ ok: true } | { ok: false; code: string; error: string } | { unavailable: string }>;
 }
 
 export type HivedRequester = Pick<HivedLink, "request" | "live">;
@@ -28,6 +29,10 @@ export class Sender {
 
   private readonly handed = new Set<string>();
 
+  markHanded(keys: Iterable<string>): void {
+    for (const key of keys) this.handed.add(key);
+  }
+
   async run(keyedAct: KeyedAct): Promise<ActOutcome> {
     if (this.kernel?.first) await this.kernel.first;
     const before = this.handed.has(keyedAct.key);
@@ -45,6 +50,7 @@ export class Sender {
       if (finished.status === "refused" && finished.code !== "idempotency_conflict") return { status: "unconfirmed", lane: "apiary", message: `${outcome.lost}; Honeybee then answered ${finished.code}, which cannot prove the act was not saved` };
       return finished.status === "done" ? { ...finished, resumed: outcome.lost } : finished;
     }
+    if ("held" in outcome) return { status: "held", lane: "apiary", message: outcome.held };
     if ("unconfirmed" in outcome) return { status: "unconfirmed", lane: "apiary", message: outcome.unconfirmed };
     if (outcome.ok) return { status: "done", lane: "apiary", result: outcome.result, deduped: deduped(outcome.result) };
     return { status: "refused", lane: "apiary", code: outcome.code, message: outcome.error };
