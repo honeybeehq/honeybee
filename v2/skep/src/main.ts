@@ -6,6 +6,7 @@ import { KernelLink, kernelHome } from "./kernel.ts";
 import { HivedLink } from "./link.ts";
 import { changes, openQuestions } from "./roster.ts";
 import { CLIENT_NAME } from "./name.ts";
+import { versionLine } from "./version.ts";
 import { TtyScreen } from "./term.ts";
 
 export interface Options {
@@ -56,7 +57,7 @@ export async function runSkep(argv: string[]): Promise<number> {
     return 0;
   }
   if ("version" in parsed) {
-    writeOut(`${CLIENT_NAME} 0.0.1`);
+    writeOut(versionLine());
     return 0;
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) {

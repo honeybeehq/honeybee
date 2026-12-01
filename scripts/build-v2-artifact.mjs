@@ -31,7 +31,8 @@ const runnerHostInputs = [
 ];
 const runnerHostMaxBytes = 32 * 1024;
 await mkdir(outDir, { recursive: true });
-await writeFile(join(root, "dist", "build-identity.json"), `${JSON.stringify(collectBuildIdentity(root), null, 2)}\n`);
+const buildIdentity = collectBuildIdentity(root);
+await writeFile(join(root, "dist", "build-identity.json"), `${JSON.stringify(buildIdentity, null, 2)}\n`);
 await build({
   absWorkingDir: root,
   entryPoints: [join(root, "v2", "cli", "src", "bootstrap.ts")],
@@ -47,6 +48,7 @@ try {
     absWorkingDir: root,
     entryPoints: [join(root, "v2", "skep", "src", "bin.ts")],
     outfile: join(root, "dist", "skep.js"),
+    define: { SKEP_BUILD_IDENTITY: JSON.stringify(JSON.stringify(buildIdentity)) },
     bundle: true,
     platform: "node",
     format: "esm",
