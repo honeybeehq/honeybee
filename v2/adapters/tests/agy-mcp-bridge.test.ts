@@ -309,3 +309,203 @@ test("agy MCP http bridge: the script still runs after the release build bundles
     await remote.close();
   }
 });
+
+interface StatefulKernel {
+  url: string;
+  posts: Array<{ method: string; session: string | undefined; auth: string | undefined; body: Record<string, unknown> | null }>;
+  restart: () => void;
+  forgetEverySession: (on: boolean) => void;
+  acceptToken: (token: string) => void;
+  close: () => Promise<void>;
+}
+
+async function statefulKernel(token: string): Promise<StatefulKernel> {
+  let accepted = token;
+  let sessions = new Set<string>();
+  let counter = 0;
+  let amnesia = false;
+  const posts: StatefulKernel["posts"] = [];
+  const parked = new Map<string, ServerResponse>();
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    let raw = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk: string) => { raw += chunk; });
+    request.on("end", () => {
+      const body = raw ? JSON.parse(raw) as Record<string, unknown> : null;
+      const session = request.headers["mcp-session-id"] as string | undefined;
+      posts.push({ method: String(body?.method ?? (body ? "response" : request.method)), session, auth: request.headers.authorization, body });
+      if (request.headers.authorization !== `Bearer ${accepted}`) { response.writeHead(401).end(); return; }
+      if (request.method === "DELETE") { response.writeHead(200).end(); return; }
+      if (body?.method === "initialize") {
+        const id = `s-${++counter}`;
+        sessions.add(id);
+        response.writeHead(200, { "content-type": "application/json", "mcp-session-id": id }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "kernel", version: String(counter) } } }));
+        return;
+      }
+      if (amnesia || !session || !sessions.has(session)) { response.writeHead(404).end(); return; }
+      if (body && !("method" in body) && "id" in body) {
+        const waiter = parked.get(String(body.id));
+        parked.delete(String(body.id));
+        response.writeHead(202).end();
+        waiter?.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 77, result: { content: [{ type: "text", text: `client said ${JSON.stringify(body.result)}` }] } })}\n\n`);
+        return;
+      }
+      if (body && !("id" in body)) { response.writeHead(202).end(); return; }
+      const name = (body?.params as { name?: string } | undefined)?.name;
+      if (name === "never") return;
+      if (name === "ask_client") {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: "srv-1", method: "roots/list", params: {} })}\n\n`);
+        parked.set("srv-1", response);
+        return;
+      }
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: body!.id, result: { content: [{ type: "text", text: `ok via ${session}` }] } }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    posts,
+    restart: () => { sessions = new Set(); },
+    forgetEverySession: (on) => { amnesia = on; },
+    acceptToken: (next) => { accepted = next; },
+    close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
+  };
+}
+
+function liveBridge(path: string) {
+  const server = bridgeFor(path, "apiary-kernel");
+  const child = spawn(server.command, server.args, { stdio: ["pipe", "pipe", "pipe"] });
+  const rows: Array<Record<string, unknown>> = [];
+  let buffer = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+  child.stdout.on("data", (chunk: string) => {
+    buffer += chunk;
+    let index;
+    while ((index = buffer.indexOf("\n")) >= 0) { rows.push(JSON.parse(buffer.slice(0, index))); buffer = buffer.slice(index + 1); }
+  });
+  const send = (message: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(message)}\n`);
+  const waitFor = async (predicate: (row: Record<string, unknown>) => boolean, label: string): Promise<Record<string, unknown>> => {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const found = rows.find(predicate);
+      if (found) return found;
+      if (Date.now() > deadline || child.exitCode !== null) throw new Error(`timed out waiting for ${label}; got ${JSON.stringify(rows)} ${stderr}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  const call = async (id: number, name: string) => {
+    send({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: {} } });
+    return waitFor((row) => row.id === id, `answer ${id}`);
+  };
+  const end = async (): Promise<{ code: number | null; ms: number }> => {
+    const started = performance.now();
+    child.stdin.end();
+    const code = await new Promise<number | null>((resolve) => child.exitCode !== null ? resolve(child.exitCode) : child.on("exit", resolve));
+    return { code, ms: performance.now() - started };
+  };
+  const open = async () => {
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "agy", version: "0" } } });
+    await waitFor((row) => row.id === 1, "initialize");
+    send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  };
+  return { send, waitFor, call, end, open, rows, stderr: () => stderr };
+}
+
+function writeKernelConfig(dir: string, url: string, token: string): string {
+  const path = join(dir, "mcp.json");
+  writeFileSync(path, JSON.stringify({ mcpServers: { "apiary-kernel": { type: "http", url, headers: { Authorization: `Bearer ${token}` } } } }));
+  return path;
+}
+
+test("agy MCP http bridge: after a kernel restart forgets the session (HTTP 404) it replays initialize and initialized and retries the call once; a second 404 is a stated error", async () => {
+  const kernel = await statefulKernel("tok-aaaaaaaa");
+  const dir = mkdtempSync(join(tmpdir(), "agy-mcp-restart-"));
+  try {
+    const bridge = liveBridge(writeKernelConfig(dir, kernel.url, "tok-aaaaaaaa"));
+    await bridge.open();
+    assert.deepEqual((await bridge.call(2, "bees_self")).result, { content: [{ type: "text", text: "ok via s-1" }] });
+    kernel.restart();
+    assert.deepEqual((await bridge.call(3, "bees_self")).result, { content: [{ type: "text", text: "ok via s-2" }] }, "the call went through on the new session");
+    const inits = kernel.posts.filter((post) => post.method === "initialize");
+    assert.equal(inits.length, 2);
+    assert.deepEqual(inits[1]!.body, inits[0]!.body, "the client's own initialize is replayed");
+    assert.equal(kernel.posts.filter((post) => post.method === "notifications/initialized").length, 2);
+    assert.deepEqual(bridge.rows.map((row) => row.id), [1, 2, 3], "agy never sees the replayed initialize's answer");
+    kernel.forgetEverySession(true);
+    assert.equal(((await bridge.call(4, "bees_self")).error as { message: string }).message, "agy MCP http bridge: the MCP server answered HTTP 404 again after a new session was started");
+    await bridge.end();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await kernel.close();
+  }
+});
+
+test("agy MCP http bridge: a rotated token (HTTP 401) is picked up by re-reading the config file and the call retried once; a token still refused is a stated error", async () => {
+  const kernel = await statefulKernel("tok-first-1111");
+  const dir = mkdtempSync(join(tmpdir(), "agy-mcp-rotate-"));
+  try {
+    const path = writeKernelConfig(dir, kernel.url, "tok-first-1111");
+    const bridge = liveBridge(path);
+    await bridge.open();
+    assert.ok((await bridge.call(2, "bees_self")).result);
+    kernel.acceptToken("tok-second-2222");
+    writeKernelConfig(dir, kernel.url, "tok-second-2222");
+    assert.deepEqual((await bridge.call(3, "bees_self")).result, { content: [{ type: "text", text: "ok via s-1" }] });
+    assert.deepEqual(kernel.posts.filter((post) => post.method === "tools/call").map((post) => post.auth), ["Bearer tok-first-1111", "Bearer tok-first-1111", "Bearer tok-second-2222"]);
+    kernel.acceptToken("tok-third-3333");
+    assert.equal(((await bridge.call(4, "bees_self")).error as { message: string }).message, "agy MCP http bridge: HTTP 401 again after re-reading the MCP config file");
+    await bridge.end();
+    for (const secret of ["tok-first-1111", "tok-second-2222", "tok-third-3333"]) {
+      assert.equal(bridge.stderr().includes(secret), false);
+      assert.equal(JSON.stringify(bridge.rows).includes(secret), false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await kernel.close();
+  }
+});
+
+test("agy MCP http bridge: when agy goes away with a call still pending, the bridge exits within a few seconds instead of waiting out the request timeout", async () => {
+  const kernel = await statefulKernel("tok-pending-99");
+  const dir = mkdtempSync(join(tmpdir(), "agy-mcp-drain-"));
+  try {
+    const bridge = liveBridge(writeKernelConfig(dir, kernel.url, "tok-pending-99"));
+    await bridge.open();
+    bridge.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "never", arguments: {} } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const { code, ms } = await bridge.end();
+    assert.equal(code, 0);
+    assert.ok(ms < 5_000, `exited after ${ms.toFixed(0)} ms`);
+    assert.equal(kernel.posts.at(-1)!.method, "DELETE", "the session is closed on the way out");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await kernel.close();
+  }
+});
+
+test("agy MCP http bridge: a kernel-initiated request reaches agy, agy's response goes back to the kernel, and no error is invented under the kernel's id", async () => {
+  const kernel = await statefulKernel("tok-roundtrip-7");
+  const dir = mkdtempSync(join(tmpdir(), "agy-mcp-roundtrip-"));
+  try {
+    const bridge = liveBridge(writeKernelConfig(dir, kernel.url, "tok-roundtrip-7"));
+    await bridge.open();
+    bridge.send({ jsonrpc: "2.0", id: 77, method: "tools/call", params: { name: "ask_client", arguments: {} } });
+    const asked = await bridge.waitFor((row) => row.id === "srv-1", "the kernel's request");
+    assert.equal(asked.method, "roots/list");
+    bridge.send({ jsonrpc: "2.0", id: "srv-1", result: { roots: [{ uri: "file:///work" }] } });
+    const answer = await bridge.waitFor((row) => row.id === 77, "the tool call's answer");
+    assert.deepEqual(answer.result, { content: [{ type: "text", text: `client said ${JSON.stringify({ roots: [{ uri: "file:///work" }] })}` }] });
+    assert.deepEqual(kernel.posts.find((post) => post.method === "response")?.body, { jsonrpc: "2.0", id: "srv-1", result: { roots: [{ uri: "file:///work" }] } });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(bridge.rows.filter((row) => "error" in row), [], "no bogus error for the kernel's id");
+    await bridge.end();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await kernel.close();
+  }
+});

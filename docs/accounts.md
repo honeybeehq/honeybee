@@ -232,6 +232,15 @@ the bridge. It never follows redirects. Every request agy makes gets an answer:
 - an HTTP error gives `HTTP <status>`;
 - a reply that ends without the answer gives `…without answering this request`;
 - a crash of the bridge itself answers every waiting request before it exits.
+
+If the server has forgotten the session (`404` after a kernel restart), the
+bridge replays agy's own `initialize` and `notifications/initialized` once and
+retries. On `401` it re-reads the config file once, which picks up a rotated
+token, and retries. A second failure is answered with an error naming the
+reason. Only lines with a `method` count as requests; agy's answers to
+server-initiated requests are passed to the server and never answered by the
+bridge. When agy closes the bridge, it waits at most 3 seconds for calls still
+in flight, closes the session and exits.
 Errors are redacted: the configured header values never appear in them, and an
 unreadable config file is reported without its contents.
 

@@ -190,78 +190,97 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
   const [configPath, serverName] = process.argv.slice(1);
   const configuredTimeout = Number(process.env.HIVE_AGY_MCP_BRIDGE_TIMEOUT_MS);
   const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 600_000;
+  const DRAIN_MS = 3_000;
   let secrets: string[] = [];
   const redact = (text: string): string => secrets.reduce((out, secret) => out.split(secret).join("<redacted>"), text);
   const fail = (message: string): never => {
     process.stderr.write(`agy MCP http bridge: ${redact(message)}\n`);
     process.exit(2);
   };
-  if (!configPath || !serverName) fail("usage: <mcp config file> <server name>");
-  let text = "";
+  const isLoopbackHttp = (target: URL): boolean => {
+    const loopback = target.hostname === "localhost" || target.hostname === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(target.hostname);
+    return target.protocol === "http:" && loopback && !target.username && !target.password;
+  };
+  const loadConfig = (): { url: string; headers: Record<string, string> } => {
+    if (!configPath || !serverName) throw new Error("usage: <mcp config file> <server name>");
+    let text: string;
+    try {
+      text = readFileSync(configPath, "utf8");
+    } catch {
+      throw new Error(`cannot read the MCP config file ${configPath}`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error(`the MCP config file ${configPath} is not valid JSON`);
+    }
+    const entry = (parsed as { mcpServers?: Record<string, Record<string, unknown>> } | null)?.mcpServers?.[serverName];
+    if (!entry || typeof entry !== "object" || typeof entry.url !== "string") throw new Error(`no http server ${serverName} in ${configPath}`);
+    const expand = (value: string): string => value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/gu, (_whole, name: string) => process.env[name] ?? "");
+    const headers: Record<string, string> = {};
+    const rawHeaders = entry.headers;
+    if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
+      for (const [name, value] of Object.entries(rawHeaders as Record<string, unknown>)) if (typeof value === "string") headers[name] = expand(value);
+    }
+    secrets = [...new Set([...secrets, ...Object.values(headers).flatMap((value) => [value, ...value.split(/\s+/u)]).filter((value) => value.length >= 8)])].sort((a, b) => b.length - a.length);
+    let target: URL;
+    try {
+      target = new URL(entry.url);
+    } catch {
+      throw new Error(`server ${serverName}: the url is not a valid URL`);
+    }
+    if (!isLoopbackHttp(target)) throw new Error(`server ${serverName}: only loopback http URLs are bridged`);
+    return { url: target.href, headers };
+  };
+  let config: { url: string; headers: Record<string, string> } = { url: "", headers: {} };
   try {
-    text = readFileSync(configPath!, "utf8");
-  } catch {
-    fail(`cannot read the MCP config file ${configPath}`);
+    config = loadConfig();
+  } catch (error) {
+    fail((error as Error).message);
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    fail(`the MCP config file ${configPath} is not valid JSON`);
-  }
-  const entry = (parsed as { mcpServers?: Record<string, Record<string, unknown>> } | null)?.mcpServers?.[serverName!];
-  if (!entry || typeof entry !== "object" || typeof entry.url !== "string") fail(`no http server ${serverName} in ${configPath}`);
-  const expand = (value: string): string => value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/gu, (_whole, name: string) => process.env[name] ?? "");
-  const configured: Record<string, string> = {};
-  const rawHeaders = entry!.headers;
-  if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
-    for (const [name, value] of Object.entries(rawHeaders as Record<string, unknown>)) if (typeof value === "string") configured[name] = expand(value);
-  }
-  secrets = [...new Set(Object.values(configured).flatMap((value) => [value, ...value.split(/\s+/u)]).filter((value) => value.length >= 8))].sort((a, b) => b.length - a.length);
-  let target: URL;
-  try {
-    target = new URL(String(entry!.url));
-  } catch {
-    return fail(`server ${serverName}: the url is not a valid URL`);
-  }
-  const loopback = target.hostname === "localhost" || target.hostname === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u.test(target.hostname);
-  if (target.protocol !== "http:" || !loopback || target.username || target.password) fail(`server ${serverName}: only loopback http URLs are bridged`);
-  const url = target.href;
   let sessionId: string | null = null;
   let protocolVersion: string | null = null;
+  let initializeLine: string | null = null;
+  let initializedLine: string | null = null;
+  let reinitializing: Promise<boolean> | null = null;
   const waiting = new Set<string>();
+  const note = (message: unknown): void => {
+    const row = message as { result?: { protocolVersion?: unknown } } | null;
+    if (row?.result && typeof row.result.protocolVersion === "string") protocolVersion = row.result.protocolVersion;
+  };
   const emit = (message: unknown): void => {
-    const row = message as { id?: unknown; result?: { tools?: unknown; protocolVersion?: unknown }; error?: unknown } | null;
+    const row = message as { id?: unknown; result?: { tools?: unknown }; error?: unknown } | null;
     if (row?.result && Array.isArray(row.result.tools)) {
       for (const tool of row.result.tools) if (tool && typeof tool === "object" && "inputSchema" in tool) (tool as { inputSchema: unknown }).inputSchema = sanitize((tool as { inputSchema: unknown }).inputSchema);
     }
-    if (row?.result && typeof row.result.protocolVersion === "string") protocolVersion = row.result.protocolVersion;
+    note(message);
     if (row && row.id !== undefined && row.id !== null && ("result" in row || "error" in row)) waiting.delete(JSON.stringify(row.id));
     process.stdout.write(`${JSON.stringify(message)}\n`);
-  };
-  const emitAll = (payload: unknown): void => {
-    if (Array.isArray(payload)) for (const message of payload) emit(message);
-    else emit(payload);
   };
   const answerError = (id: unknown, reason: string): void => {
     if (id === undefined || id === null || !waiting.has(JSON.stringify(id))) return;
     emit({ jsonrpc: "2.0", id, error: { code: -32000, message: `agy MCP http bridge: ${redact(reason)}` } });
   };
   const requestHeaders = (): Record<string, string> => ({
-    ...configured,
+    ...config.headers,
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
     ...(sessionId ? { "mcp-session-id": sessionId } : {}),
     ...(protocolVersion ? { "mcp-protocol-version": protocolVersion } : {}),
   });
-  const readEvents = async (body: ReadableStream<Uint8Array>): Promise<void> => {
+  const deliverAll = (payload: unknown, onMessage: (message: unknown) => void): void => {
+    if (Array.isArray(payload)) for (const message of payload) onMessage(message);
+    else onMessage(payload);
+  };
+  const readEvents = async (body: ReadableStream<Uint8Array>, onMessage: (message: unknown) => void): Promise<void> => {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     const flush = (block: string): void => {
       const data = block.split(/\r?\n/u).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /u, "")).join("\n");
       if (data.trim().length === 0) return;
-      try { emitAll(JSON.parse(data)); } catch { process.stderr.write("agy MCP http bridge: an event was not JSON\n"); }
+      try { deliverAll(JSON.parse(data), onMessage); } catch { process.stderr.write("agy MCP http bridge: an event was not JSON\n"); }
     };
     for (;;) {
       const { done, value } = await reader.read();
@@ -275,31 +294,89 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
     }
     flush(buffer);
   };
+  const exchange = async (line: string, onMessage: (message: unknown) => void): Promise<{ status: number; unreadable: boolean }> => {
+    const response = await fetch(config.url, { method: "POST", headers: requestHeaders(), body: line, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+    const assigned = response.headers.get("mcp-session-id");
+    if (assigned) sessionId = assigned;
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { status: response.status, unreadable: false };
+    }
+    const type = response.headers.get("content-type") ?? "";
+    if (type.includes("text/event-stream") && response.body) {
+      await readEvents(response.body, onMessage);
+      return { status: response.status, unreadable: false };
+    }
+    const body = await response.text();
+    if (body.trim().length === 0) return { status: response.status, unreadable: false };
+    try {
+      deliverAll(JSON.parse(body), onMessage);
+      return { status: response.status, unreadable: false };
+    } catch {
+      return { status: response.status, unreadable: true };
+    }
+  };
+  const reinitialize = (): Promise<boolean> => {
+    reinitializing ??= (async () => {
+      if (!initializeLine) return false;
+      sessionId = null;
+      try {
+        const init = await exchange(initializeLine, note);
+        if (init.status < 200 || init.status >= 300 || !sessionId) return false;
+        if (initializedLine) await exchange(initializedLine, note);
+        return true;
+      } catch {
+        return false;
+      }
+    })().finally(() => { setTimeout(() => { reinitializing = null; }, 0); });
+    return reinitializing;
+  };
   const post = async (line: string): Promise<void> => {
     let message: Record<string, unknown> | null = null;
     try { message = JSON.parse(line); } catch { process.stderr.write("agy MCP http bridge: a request from agy was not JSON\n"); return; }
-    const id = message && typeof message === "object" && "id" in message ? message.id : undefined;
-    if (id !== undefined && id !== null) waiting.add(JSON.stringify(id));
+    if (!message || typeof message !== "object") return;
+    const id = "id" in message ? message.id : undefined;
+    const isRequest = typeof message.method === "string" && id !== undefined && id !== null;
+    if (message.method === "initialize") initializeLine = line;
+    if (message.method === "notifications/initialized") initializedLine = line;
+    if (isRequest) waiting.add(JSON.stringify(id));
+    let reinitialized = false;
+    let reread = false;
     try {
-      const response = await fetch(url, { method: "POST", headers: requestHeaders(), body: line, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
-      const assigned = response.headers.get("mcp-session-id");
-      if (assigned) sessionId = assigned;
-      if (!response.ok) {
-        await response.body?.cancel();
-        answerError(id, `HTTP ${response.status}`);
+      for (;;) {
+        const hadSession = sessionId !== null;
+        const result = await exchange(line, emit);
+        if (result.status === 404 && hadSession && message.method !== "initialize") {
+          if (!reinitialized) {
+            reinitialized = true;
+            if (await reinitialize()) continue;
+            answerError(id, "the MCP server no longer knows this session (HTTP 404), and starting a new one failed");
+            return;
+          }
+          answerError(id, "the MCP server answered HTTP 404 again after a new session was started");
+          return;
+        }
+        if (result.status === 401) {
+          if (!reread) {
+            reread = true;
+            try {
+              config = loadConfig();
+            } catch (error) {
+              answerError(id, `HTTP 401, and the MCP config file could not be read again: ${(error as Error).message}`);
+              return;
+            }
+            continue;
+          }
+          answerError(id, "HTTP 401 again after re-reading the MCP config file");
+          return;
+        }
+        if (result.status < 200 || result.status >= 300) answerError(id, `HTTP ${result.status}`);
+        else if (result.unreadable) answerError(id, "the server's reply was not JSON");
+        else answerError(id, "the server ended its reply without answering this request");
         return;
       }
-      const type = response.headers.get("content-type") ?? "";
-      if (type.includes("text/event-stream") && response.body) await readEvents(response.body);
-      else {
-        const body = await response.text();
-        if (body.trim().length > 0) {
-          try { emitAll(JSON.parse(body)); } catch { answerError(id, "the server's reply was not JSON"); }
-        }
-      }
-      answerError(id, "the server ended its reply without answering this request");
     } catch (error) {
-      const failure = error as { name?: string; message?: string; cause?: { code?: string } };
+      const failure = error as { name?: string; cause?: { code?: string } };
       answerError(id, failure.name === "TimeoutError" ? `no answer within ${timeoutMs} ms` : `request failed${failure.cause?.code ? ` (${failure.cause.code})` : ""}`);
     }
   };
@@ -324,8 +401,8 @@ export function agyMcpHttpBridgeMain(sanitize: (schema: unknown) => unknown, rea
     }
   });
   process.stdin.on("end", async () => {
-    await Promise.allSettled([...inflight]);
-    if (sessionId) await fetch(url, { method: "DELETE", headers: requestHeaders(), redirect: "error", signal: AbortSignal.timeout(2_000) }).catch(() => undefined);
+    await Promise.race([Promise.allSettled([...inflight]), new Promise((resolve) => setTimeout(resolve, DRAIN_MS))]);
+    if (sessionId) await fetch(config.url, { method: "DELETE", headers: requestHeaders(), redirect: "error", signal: AbortSignal.timeout(2_000) }).catch(() => undefined);
     process.exit(0);
   });
 }
