@@ -24,10 +24,7 @@ test("a bracketed paste stays one event, even split across chunks, and is never 
   assert.deepEqual(keys.push("a\x1b[20"), [{ type: "text", text: "a" }]);
   assert.deepEqual(keys.push("0~/now line one\r\n\x03line"), []);
   assert.deepEqual(keys.push(" two\x1b[20"), []);
-  assert.deepEqual(keys.push("1~b"), [
-    { type: "paste", text: "/now line one\n\x03line two" },
-    { type: "text", text: "b" },
-  ]);
+  assert.deepEqual(keys.push("1~b"), [{ type: "paste", text: "/now line one\n\x03line twob" }]);
 });
 
 test("unknown escape sequences are dropped, not typed", () => {
@@ -66,4 +63,17 @@ test("lines before a bracketed paste marker are a paste too, and Ctrl-C or a sta
   assert.deepEqual(keys.push("\x03", 1100), [{ type: "paste", text: "inside" }, { type: "key", name: "ctrl-c" }]);
   assert.deepEqual(keys.push("\x1b[200~stuck", 2000), []);
   assert.deepEqual(keys.push("x", 5000), [{ type: "paste", text: "stuck" }, { type: "text", text: "x" }]);
+});
+
+test("a one-line paste that arrives as text and then a lone Enter does not submit; a typed Enter later does", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("/stop the build", 1000), [{ type: "text", text: "/stop the build" }]);
+  assert.deepEqual(keys.push("\r", 1020), [{ type: "paste", text: "\n" }]);
+  assert.deepEqual(keys.push("x", 2000), [{ type: "text", text: "x" }]);
+  assert.deepEqual(keys.push("\r", 2010), [{ type: "key", name: "enter" }]);
+});
+
+test("bytes after the end of a bracketed paste in the same read stay part of the paste", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("\x1b[200~one\x1b[201~\r/stop\r", 1000), [{ type: "paste", text: "one\n/stop\n" }]);
 });

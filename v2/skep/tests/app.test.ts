@@ -33,7 +33,12 @@ class FakeScreen implements Screen {
   onResize(): void {}
   onInput(fn: (chunk: string) => void): void { this.input = fn; }
   suspend<T>(fn: () => T): T { return fn(); }
-  type(...chunks: string[]): void { for (const chunk of chunks) this.input(chunk); }
+  type(...chunks: string[]): void {
+    for (const chunk of chunks) {
+      if (chunk.length > 1 && /^[^\x00-\x1f\x7f]+$/u.test(chunk)) for (const char of chunk) this.input(char);
+      else this.input(chunk);
+    }
+  }
   text(): string { return this.last.lines.map(lineText).join("\n"); }
 }
 
