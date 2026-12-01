@@ -254,8 +254,11 @@ export class App {
     return [...this.acts.values()].flat().filter((record) => record.state === "sending" || record.state === "unconfirmed");
   }
 
+  private carryApplied = false;
+
   unsettledReport(): string[] {
     const out = this.allUnsettled().map((record) => describeUnsettled(record));
+    if (this.carried && !this.carryApplied) for (const carried of this.carried.sessions) if (carried.draft) out.push(`Unsent draft for session ${carried.beeId}, carried over from before skep restarted:\n${carried.draft}`);
     for (const [beeId, texts] of this.returned) for (const text of texts) out.push(`Text for session ${beeId} that was not sent:\n${text}`);
     return out;
   }
@@ -387,12 +390,14 @@ export class App {
       if (found && !this.roster.view(beeId)) this.roster.setView(beeId, found);
       this.openSession(beeId, false);
       const carried = this.carried?.sessions.find((entry) => entry.beeId === beeId);
+      this.carryApplied = true;
       if (carried && this.session) {
         if (carried.draft) this.session.composer.set(carried.draft, carried.command);
         this.session.composer.urgency = carried.urgency;
       }
     } catch (error) {
-      const report = this.carried ? this.carryReport(this.carried) : [];
+      const report = this.carried && !this.carryApplied ? this.carryReport(this.carried) : [];
+      this.carryApplied = true;
       this.done(1);
       writeErr(error instanceof Error ? error.message : String(error));
       for (const text of report) writeErr(text);
