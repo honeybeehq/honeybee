@@ -1457,6 +1457,36 @@ test("unit.7: I1 telemetry — the clock is suspended while a closed-list flag i
   }
 });
 
+test("unit.7b: I1 telemetry — mail held on an archived bee records no violation, and a later send that unarchives it delivers that mail", () => {
+  const rig = makeRig({ i1DeadlineSteps: 200 });
+  try {
+    rig.driver.bootCrash = true;
+    rig.store.createBee({ id: "bee-1", name: "bee-1", agent: "stub", substrate: "hsr", cwd: "/w" });
+    rig.store.enqueueCommand("spawn", "bee-1");
+    const held = rig.store.send("bee-1", "accepted before archive");
+    for (let i = 0; i < 5 && (rig.store.getBee("bee-1")?.spawnFailures ?? 0) === 0; i++) rig.core.step();
+    rig.store.enqueueCommand("archive", "bee-1");
+    rig.core.step();
+    assert.equal(rig.store.getBee("bee-1")?.lifecycle, "archived");
+    rig.clock.now += 5000;
+    rig.core.step();
+    rig.clock.now += 5000;
+    rig.core.step();
+    assert.equal(rig.violations.length, 0, "held mail on an archived bee is not an I1 breach");
+    assert.equal(rig.store.undeliveredMessages("bee-1").length, 1);
+    rig.driver.bootCrash = false;
+    const later = rig.store.send("bee-1", "come back");
+    assert.equal(later.unarchived, true);
+    stepUntilQuiet(rig, 40);
+    assert.deepEqual(rig.store.undeliveredMessages("bee-1"), []);
+    assert.ok(rig.driver.deliveredIds.includes(held.message.id), "the held message is delivered");
+    assert.ok(rig.driver.deliveredIds.includes(later.message.id));
+    assert.equal(rig.violations.length, 0, "the clock restarts at unarchive, not at the original enqueue");
+  } finally {
+    rig.cleanup();
+  }
+});
+
 test("unit.8: continuity (spec 07 §F) — a booted session id is recorded on the bee for the CURRENT generation only; stale/no-bee evidence is skipped", () => {
   const rig = makeRig();
   try {

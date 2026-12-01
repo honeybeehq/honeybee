@@ -472,6 +472,7 @@ export class DaemonCore {
       else if (kind.startsWith("task_supply.")) this.supplyBees.add(change.beeId);
       else if (kind.startsWith("mail.batching.")) this.batchingBees.add(change.beeId);
       else if (kind.startsWith("mail.human_first.")) this.humanFirstBees.add(change.beeId);
+      else if (kind === "bee.unarchived") this.unarchivedAt.set(change.beeId, this.now());
       return;
     }
     if (QUIET_GLOBAL_CHANGE_PREFIXES.some(prefix => change.kind.startsWith(prefix))) return;
@@ -2515,6 +2516,7 @@ export class DaemonCore {
   private readonly reportedHumanWait = new Map<number, string>();
 
   private readonly humanEligibilitySince = new Map<number, { beeId: string; at: number }>();
+  private readonly unarchivedAt = new Map<string, number>();
 
   private humanFirstState(beeId: string, generation = this.store.currentRuntime(beeId)?.generation ?? -1) {
     const policy = this.store.humanFirstPolicy(beeId);
@@ -2584,10 +2586,11 @@ export class DaemonCore {
       const midTurn = rt?.state === "running" && rt.bootEvidence === "real";
       const seedId = humanState.enabled ? this.store.pendingHandoffSeedMessageId(beeId) : null;
       const quotaGate = humanState.enabled ? this.store.quotaDeliveryGate(beeId) : null;
-      if (hasActiveFlag) {
+      if (hasActiveFlag || (rt == null || rt.state === "stopped") && this.store.isArchived(beeId)) {
         for (const message of pending) this.humanEligibilitySince.delete(message.id);
         continue;
       }
+      const resumedAt = this.unarchivedAt.get(beeId) ?? 0;
       if (humanState.enabled && !quotaGate?.held) {
         const trigger = this.store.getBee(beeId)?.lastTurnTrigger;
         const waiting = humanState.head === null ? null : this.store.getMessage(humanState.head);
@@ -2612,7 +2615,7 @@ export class DaemonCore {
         // long turn is exactly what `idle` opted into waiting for, never an
         // I1 violation. While the runtime is running the clock is suspended;
         // once out of `running`, the base is that transition (rt.updatedAt).
-        let base = m.enqueuedAt;
+        let base = Math.max(m.enqueuedAt, resumedAt);
         if (humanState.enabled) {
           seenPolicyMessages.add(m.id);
           const quotaContinuation = quotaGate?.messageIds.includes(m.id) === true;
@@ -2628,7 +2631,7 @@ export class DaemonCore {
           // — idle mail is ELIGIBLE there, so its clock runs (else the churn
           // this rule prevents would also be invisible to I1).
           if (rt?.state === "running" && rt.bootEvidence === "real") return;
-          base = Math.max(base, rt?.updatedAt ?? m.enqueuedAt);
+          base = Math.max(base, rt?.updatedAt ?? base);
         }
         const deadline = base + (pos + 1) * bound;
         if (this.reportedI1.has(m.id)) return;
@@ -2643,6 +2646,7 @@ export class DaemonCore {
     }
     const evaluated = (beeId: string): boolean => scope === null || scope.has(beeId);
     for (const [id, entry] of this.humanEligibilitySince) if (evaluated(entry.beeId) && !seenPolicyMessages.has(id)) this.humanEligibilitySince.delete(id);
+    for (const beeId of this.unarchivedAt.keys()) if (evaluated(beeId) && !present.has(beeId)) this.unarchivedAt.delete(beeId);
     for (const [id, beeId] of this.reportedHumanWait) if (evaluated(beeId) && !seenHumanWait.has(id)) this.reportedHumanWait.delete(id);
   }
 

@@ -88,6 +88,8 @@ export class InvariantChecker {
   private readonly opsTail: () => string[];
   private readonly maxViolations: number;
   private readonly seen = new Set<string>();
+  private readonly unarchivedAt = new Map<string, number>();
+  private auditSeq = 0;
 
   constructor(seed: number, bounds: InvariantBounds, opsTail: () => string[], maxViolations = 25) {
     this.seed = seed;
@@ -111,6 +113,10 @@ export class InvariantChecker {
   /** Run after every simulation step (store open). Covers I1, I2, I6. */
   checkStep(step: number, now: number, store: CoreStore, gt: DeliveryGroundTruth): void {
     const dump = store.dumpState();
+    for (const row of store.auditRows(this.auditSeq)) {
+      this.auditSeq = row.seq;
+      if (row.kind === "bee.unarchived" && row.beeId !== null) this.unarchivedAt.set(row.beeId, row.ts);
+    }
     this.checkModel(step, dump);
     this.checkI1(step, now, dump, gt);
     this.checkQueue(step, now, dump);
@@ -223,6 +229,7 @@ export class InvariantChecker {
       const rt = dump.runtimes
         .filter((r) => r.beeId === bee.id)
         .reduce<(typeof dump.runtimes)[number] | null>((a, b) => (a == null || b.generation > a.generation ? b : a), null);
+      if (bee.lifecycle === "archived" && (rt == null || rt.state === "stopped")) continue;
       const pending = dump.mailbox
         .filter((m) => m.beeId === bee.id && m.deliveredAt == null)
         .sort((a, b) => a.id - b.id);
@@ -230,7 +237,7 @@ export class InvariantChecker {
         // v8 (Q2 amendment): an `idle` message's clock is suspended while the
         // runtime is running and starts when it becomes eligible (the
         // runtime's transition out of `running`) — never a breach mid-turn.
-        let base = Math.max(m.enqueuedAt, lastClear);
+        let base = Math.max(m.enqueuedAt, lastClear, this.unarchivedAt.get(bee.id) ?? 0);
         if (m.urgency === "idle") {
           if (rt?.state === "running") return;
           base = Math.max(base, rt?.updatedAt ?? 0);
@@ -352,7 +359,10 @@ export class InvariantChecker {
     for (const bee of dump.bees) {
       if (activeFlagBees.has(bee.id)) continue; // visibly blocked — the legal terminal
       const undelivered = dump.mailbox.filter((m) => m.beeId === bee.id && m.deliveredAt == null);
-      if (undelivered.length > 0) {
+      const rts = dump.runtimes.filter((r) => r.beeId === bee.id);
+      const current = rts.reduce((a, b) => (b.generation > (a?.generation ?? 0) ? b : a), rts[0]);
+      const held = bee.lifecycle === "archived" && (current == null || current.state === "stopped");
+      if (undelivered.length > 0 && !held) {
         this.report(
           step,
           bee.id,
@@ -361,8 +371,6 @@ export class InvariantChecker {
           `${undelivered.length} message(s) still undelivered after settle (first id ${undelivered[0]?.id})`,
         );
       }
-      const rts = dump.runtimes.filter((r) => r.beeId === bee.id);
-      const current = rts.reduce((a, b) => (b.generation > (a?.generation ?? 0) ? b : a), rts[0]);
       if (!current) continue;
       if (current.state === "booting") {
         this.report(step, bee.id, "I3", `I3:booting:${bee.id}`, `runtime ${current.generation} stuck booting after settle`);

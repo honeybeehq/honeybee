@@ -7182,6 +7182,10 @@ export class CoreStore {
    * listBeeViewRows/listUndeliveredMessages order without hydrating either
    * complete bee rows or mailbox bodies.
    */
+  isArchived(beeId: string): boolean {
+    return this.stmt("SELECT 1 FROM bees WHERE id = ? AND lifecycle = 'archived'").get(beeId) !== undefined;
+  }
+
   readI1PendingSnapshot(beeIds: readonly string[] | null = null): I1PendingBee[] {
     return this.readI1PendingSnapshotData(beeIds).rows;
   }

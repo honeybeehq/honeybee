@@ -4,7 +4,9 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { openCoreStore } from "../../core/src/index.ts";
 import {
+  InvariantChecker,
   Prng,
   SimClock,
   SimDriver,
@@ -176,4 +178,32 @@ test("sim driver v6: interrupt — booting not_ready, idle no-op, mid-turn ends 
   assert.equal(driver.deliver("b", 1, 5, "next").accepted, true, "idle again: takes the next message");
   assert.deepEqual(driver.interrupt("b", 2), { interrupted: false, reason: "no_process" });
   assert.deepEqual(driver.interrupt("nobody", 1), { interrupted: false, reason: "no_process" });
+});
+
+test("checker I1/I3: mail held on an archived bee is not a breach; after a send unarchives it the clock restarts at the unarchive", () => {
+  const dirs = tmpDirs();
+  let t = 1000;
+  const store = openCoreStore(dirs.dbPath("archived-hold"), { now: () => t, ephemeral: true });
+  try {
+    const checker = new InvariantChecker(7, { i1BoundSteps: 10, queueBoundSteps: 1000, maxAttempts: 3 }, () => []);
+    const gt = { consumedGeneration: () => undefined, liveProcesses: () => [] };
+    const { bee } = store.createBee({ name: "held", agent: "sim", substrate: "sim", cwd: "/sim" });
+    store.updateRuntimeState(bee.id, 1, "stopped", { exitCause: "crashed" });
+    store.send(bee.id, "accepted before archive");
+    store.archiveBee(bee.id);
+    t += 500;
+    checker.checkStep(1, t, store, gt);
+    checker.checkSettle(2, store);
+    assert.equal(checker.violations.length, 0, JSON.stringify(checker.violations));
+    store.send(bee.id, "come back");
+    t += 5;
+    checker.checkStep(3, t, store, gt);
+    assert.equal(checker.violations.length, 0, JSON.stringify(checker.violations));
+    t += 50;
+    checker.checkStep(4, t, store, gt);
+    assert.ok(checker.violations.some((v) => v.invariant === "I1"), "an active bee's undelivered mail still breaches I1 past the bound");
+  } finally {
+    store.close();
+    dirs.cleanup();
+  }
 });
