@@ -43,6 +43,7 @@ await build({
   target: "node22",
   logLevel: "silent",
 });
+let skepBuilt = true;
 try {
   await build({
     absWorkingDir: root,
@@ -62,6 +63,7 @@ try {
     external: ["node-pty"],
   });
 } catch (error) {
+  skepBuilt = false;
   await rm(join(root, "dist", "skep.js"), { force: true });
   process.stderr.write(`warning: skep was not built and is left out of this artifact: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}\n`);
 }
@@ -178,5 +180,5 @@ if (runnerHostBytes > runnerHostMaxBytes) {
 }
 
 process.stdout.write(
-  `hive entry staged at dist/cli.js; skep at dist/skep.js; v2 artifacts staged at dist/v2/cli.js, dist/v2/provision-worker.js, dist/v2/pool-worker.js, dist/v2/retention-worker.js, dist/v2/transcript-segment-worker.js, and dist/v2/runner-host.js (${runnerHostBytes} bytes)\n`,
+  `hive entry staged at dist/cli.js; ${skepBuilt ? "skep at dist/skep.js" : "skep NOT built (left out of this artifact)"}; v2 artifacts staged at dist/v2/cli.js, dist/v2/provision-worker.js, dist/v2/pool-worker.js, dist/v2/retention-worker.js, dist/v2/transcript-segment-worker.js, and dist/v2/runner-host.js (${runnerHostBytes} bytes)\n`,
 );
