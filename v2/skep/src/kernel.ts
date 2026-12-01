@@ -13,6 +13,7 @@ export const RECONNECT_MS = 2000;
 export const RESUME_WAIT_MS = 3000;
 export const HEARTBEAT_MS = 2000;
 export const HEARTBEAT_DEADLINE_MS = 1500;
+export const ANSWER_DEADLINE_MS = 15_000;
 
 export interface KernelEndpoint {
   port: number;
@@ -105,9 +106,12 @@ export class KernelLink implements KernelExecution {
   private readonly home: string;
   private readonly onChange: () => void;
 
-  constructor(home: string, onChange: () => void) {
+  private readonly answerDeadlineMs: number;
+
+  constructor(home: string, onChange: () => void, answerDeadlineMs = ANSWER_DEADLINE_MS) {
     this.home = home;
     this.onChange = onChange;
+    this.answerDeadlineMs = answerDeadlineMs;
   }
 
   get answering(): boolean {
@@ -136,7 +140,7 @@ export class KernelLink implements KernelExecution {
         this.pending.delete(key);
         resolve(outcome);
       };
-      deadline = setTimeout(() => settle({ unconfirmed: "Apiary did not answer within two minutes" }), OUTCOME_DEADLINE_MS);
+      deadline = setTimeout(() => settle({ lost: `Apiary answers its heartbeat but did not answer this act within ${Math.round(this.answerDeadlineMs / 1000)} s` }), Math.min(this.answerDeadlineMs, OUTCOME_DEADLINE_MS));
       this.pending.set(key, { key, message, settle });
       if (this.ready) this.client?.sendText(message);
       else this.armResume();

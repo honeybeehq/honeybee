@@ -42,3 +42,34 @@ test("after a listener fails the instanceId check, the token is not sent to that
   assert.equal(link.answering, false);
   assert.equal(link.refusal, "wrong_instance");
 });
+
+test("a kernel that answers pings but never answers an act lets go of it, so skep can finish it on hived with the same key", async () => {
+  const server = createServer();
+  server.on("upgrade", (request, socket) => {
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptFor(String(request.headers["sec-websocket-key"]))}\r\n\r\n`);
+    socket.on("data", (chunk: Buffer) => {
+      if ((chunk[0]! & 0x0f) === 0x9) {
+        socket.write(Buffer.from([0x8a, 0]));
+        return;
+      }
+      const text = unmaskText(chunk);
+      if (!text.includes("hello")) return;
+      const reply = Buffer.from(JSON.stringify({ type: "hello", ok: true, instanceId: "the-kernel" }));
+      socket.write(Buffer.concat([Buffer.from([0x81, reply.length]), reply]));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const home = mkdtempSync(join(tmpdir(), "skep-kernel-"));
+  writeFileSync(join(home, "kernel.endpoint.json"), JSON.stringify({ port, token: "secret", pid: process.pid, instanceId: "the-kernel" }), { mode: 0o600 });
+  const link = new KernelLink(home, () => undefined, 400);
+  link.start();
+  await link.first;
+  assert.equal(link.answering, true);
+  const started = Date.now();
+  const outcome = await link.execute("k1", "mail.send", { beeId: "b", body: "x", urgency: "next" });
+  link.stop();
+  server.close();
+  assert.ok("lost" in outcome, JSON.stringify(outcome));
+  assert.ok(Date.now() - started < 2000);
+});
