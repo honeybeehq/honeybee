@@ -15,18 +15,19 @@ import { versionProbeEnv } from "../src/versionProbe.ts";
 const STUB = fileURLToPath(new URL("./fixtures/agy-acp-stub.mjs", import.meta.url));
 type Client = Awaited<ReturnType<DaemonHandle["client"]>>;
 
-const AGY_FIX = /pin an agy account to the Project or Champion, or pass --account/;
+const AGY_ADD_FIX = /there is no agy account on this node yet; add one \(in Apiary: Add account, then Antigravity; or hive account add agy <label>\)/;
+const AGY_OWN_FIX = /agy never runs on this computer's own agy sign-in; leave the account out to have an agy account chosen/;
 
-async function rejects(fn: () => Promise<unknown>, code: string, message?: RegExp): Promise<void> {
+async function rejects(fn: () => Promise<unknown>, code: string, message?: RegExp): Promise<RpcError> {
   try {
     await fn();
   } catch (err) {
     assert.ok(err instanceof RpcError, `expected RpcError, got ${String(err)}`);
     assert.equal(err.code, code, err.message);
     if (message) assert.match(err.message, message);
-    return;
+    return err;
   }
-  assert.fail(`expected ${code}`);
+  return assert.fail(`expected ${code}`);
 }
 
 function stubLog(path: string): Array<Record<string, unknown>> {
@@ -73,18 +74,34 @@ async function rig(beforeStart?: (dir: string) => void): Promise<{ client: Clien
   return { client, daemon, dir, log, cleanup, account };
 }
 
-test("agy accounts are never chosen automatically: no auto, no rr, no automatic admission", { timeout: 120_000 }, async () => {
+test("agy accounts are chosen like the other harnesses: auto and rr pick a signed-in agy account, no account at all says add one, and the computer's own sign-in is still refused", { timeout: 180_000 }, async () => {
   const { client, daemon, dir, cleanup, account } = await rig();
   try {
-    await rejects(() => client.request("spawn", { name: "agy-none-anywhere", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
-    await rejects(() => client.request("spawn", { name: "agy-null-anywhere", agent: "agy", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_FIX);
-    await account("a");
-    await account("b");
-    await rejects(() => client.request("spawn", { name: "agy-null", agent: "agy", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_FIX);
-    await rejects(() => client.request("spawn", { name: "agy-auto", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
-    await rejects(() => client.request("spawn", { name: "agy-auto2", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "agy_account_required", AGY_FIX);
-    await rejects(() => client.request("spawn", { name: "agy-rr", agent: "agy", cwd: dir, args: ["acp"], account: "rr" }), "invalid_request");
-    await rejects(() => client.request("spawn", { name: "agy-rr2", agent: "agy-rr", cwd: dir, args: ["acp"] }), "invalid_request");
+    assert.ok((await client.request<DeployInfoResult>("deployInfo")).capabilities.includes("agy.auto_account.v1"));
+    const refusal = await rejects(() => client.request("spawn", { name: "agy-none-anywhere", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_ADD_FIX);
+    assert.equal(refusal.details?.fix, "add_account");
+    await rejects(() => client.request("spawn", { name: "agy-auto-none", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "agy_account_required", AGY_ADD_FIX);
+    const own = await rejects(() => client.request("spawn", { name: "agy-null-anywhere", agent: "agy", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_OWN_FIX);
+    assert.equal(own.details?.fix, "choose_account");
+
+    const a = await account("a");
+    const only = await client.request<SpawnResult>("spawn", { name: "agy-only", agent: "agy", cwd: dir, args: ["acp"] });
+    assert.equal(only.account, a.id, "with one agy account and no pin the session runs on it");
+    await waitFor(async () => (await client.request<ViewResult>("view", { beeId: only.beeId })).view.runtimeState === "idle" ? true : null, "it starts on that account", 60_000);
+
+    const b = await account("b");
+    const picked = await client.request<SpawnResult>("spawn", { name: "agy-auto", agent: "agy", cwd: dir, args: ["acp"], account: "auto" });
+    assert.ok([a.id, b.id].includes(picked.account!), "auto picks one of the agy accounts");
+    assert.ok(picked.accountReason, "with the selector's reason, as for the other harnesses");
+    const rr1 = await client.request<SpawnResult>("spawn", { name: "agy-rr-1", agent: "agy", cwd: dir, args: ["acp"], account: "rr" });
+    const rr2 = await client.request<SpawnResult>("spawn", { name: "agy-rr-2", agent: "agy", cwd: dir, args: ["acp"], account: "rr" });
+    assert.deepEqual([rr1.account, rr2.account].sort(), [a.id, b.id].sort(), "rr takes turns across the agy accounts");
+    const embedded = await client.request<SpawnResult>("spawn", { name: "agy-rr-token", agent: "agy-rr", cwd: dir, args: ["acp"] });
+    assert.ok([a.id, b.id].includes(embedded.account!));
+    await client.request("account.pause", { id: a.id });
+    const unpaused = await client.request<SpawnResult>("spawn", { name: "agy-after-pause", agent: "agy", cwd: dir, args: ["acp"] });
+    assert.equal(unpaused.account, b.id, "a paused account is skipped, as for the other harnesses");
+    await rejects(() => client.request("spawn", { name: "agy-null", agent: "agy", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_OWN_FIX);
     await rejects(() => client.request("account.admission.acquire", { harness: "agy", operation: "spawn", idempotencyKey: "acq-1", target: { node: "test-node", workId: "w-1", expectedGeneration: 0 }, allocationContext: { source: "test" } }), "agy_account_required", /pass exactly one agy account in onlyAccountIds/);
   } finally {
     await daemon.stop();
@@ -397,7 +414,8 @@ test("an agy account pinned to a Project or Champion is inherited by its workers
 
     assert.deepEqual(await client.request<AccountPinClearResult>("account.pin.clear", { scope: "champion", id: "kal" }), { cleared: true });
     assert.equal((await client.request<AccountPinClearResult>("account.pin.clear", { scope: "champion", id: "kal" })).cleared, false);
-    await rejects(() => client.request("spawn", { name: "kal-sub-2", agent: "agy", cwd: dir, args: ["acp"], parentId: champion.beeId }), "agy_account_required", AGY_FIX);
+    const unpinnedSub = await client.request<SpawnResult>("spawn", { name: "kal-sub-2", agent: "agy", cwd: dir, args: ["acp"], parentId: champion.beeId });
+    assert.ok([a.id, b.id].includes(unpinnedSub.account!), "with the pin cleared the subagent gets an agy account chosen automatically");
 
     await client.request("account.pin.set", { scope: "champion", id: "vera", account: b.id });
     await client.request("champion.put", { id: "vera", name: "Vera", agent: "agy", idempotencyKey: "champ-vera" });
@@ -407,7 +425,8 @@ test("an agy account pinned to a Project or Champion is inherited by its workers
     const veraSub = await client.request<SpawnResult>("spawn", { name: "vera-sub", agent: "agy", cwd: dir, args: ["acp"], parentId: started.beeId });
     assert.equal(veraSub.account, b.id, "a subagent of a started Champion inherits its pin");
     await client.request("champion.put", { id: "nopin", name: "No Pin", agent: "agy", idempotencyKey: "champ-nopin" });
-    await rejects(() => client.request("champion.start", { id: "nopin", idempotencyKey: "start-nopin" }), "agy_account_required", AGY_FIX);
+    const nopin = await client.request<{ beeId: string }>("champion.start", { id: "nopin", idempotencyKey: "start-nopin" });
+    assert.ok([a.id, b.id].includes((await view(nopin.beeId)).bee!.account!), "a Champion with no pin starts on an automatically chosen agy account");
     const stubWorker = await client.request<SpawnResult>("spawn", { name: "p1-stub-handoff", agent: "stub", cwd: dir, tags: ["apiary:project=p-1"], account: null });
     const stubView = await waitFor(async () => { const v = await view(stubWorker.beeId); return v.view.runtimeState === "idle" ? v : null; }, "stub worker idle", 60_000);
     const handoff = await client.request<{ to?: { account?: string | null } }>("bee.handoff", { beeId: stubWorker.beeId, idempotencyKey: "h-p1", expected: { generation: stubView.runtime!.generation, agent: "stub" }, target: { agent: "agy" } });
@@ -420,7 +439,8 @@ test("an agy account pinned to a Project or Champion is inherited by its workers
     await client.request("account.pin.set", { scope: "project", id: "p-spare", account: spare.id });
     await client.request("account.remove", { id: spare.id });
     assert.deepEqual((await client.request<AccountPinListResult>("account.pin.list", { scope: "project", id: "p-spare" })).pins, [], "removing an account clears its pins");
-    await rejects(() => client.request("spawn", { name: "p-spare-worker", agent: "agy", cwd: dir, args: ["acp"], tags: ["apiary:project=p-spare"] }), "agy_account_required", AGY_FIX);
+    const spareWorker = await client.request<SpawnResult>("spawn", { name: "p-spare-worker", agent: "agy", cwd: dir, args: ["acp"], tags: ["apiary:project=p-spare"] });
+    assert.ok([a.id, b.id].includes(spareWorker.account!), "a pin to a removed account no longer applies; the worker gets an agy account chosen automatically");
   } finally {
     await daemon.stop();
     cleanup();
@@ -479,8 +499,9 @@ test("this computer's own agy sign-in is never used: native add, import and impo
     await rejects(() => client.request("account.import", { harness: "agy" }), "agy_native_import_refused", SIGNIN);
     await rejects(() => client.request("account.add", { harness: "agy", label: "copy-mine", importExisting: true }), "agy_native_import_refused", SIGNIN);
     assert.deepEqual((await client.request<AccountListResult>("account.list", { harness: "agy" })).accounts, [], "no refusal created an account");
-    await rejects(() => client.request("spawn", { name: "agy-own-signin", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
-    await rejects(() => client.request("spawn", { name: "agy-own-auto", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "agy_account_required", AGY_FIX);
+    await rejects(() => client.request("spawn", { name: "agy-own-signin", agent: "agy", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_ADD_FIX);
+    await rejects(() => client.request("spawn", { name: "agy-own-auto", agent: "agy", cwd: dir, args: ["acp"], account: "auto" }), "agy_account_required", AGY_ADD_FIX);
+    await rejects(() => client.request("spawn", { name: "agy-own-none", agent: "agy", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_OWN_FIX);
     await rejects(() => client.request("account.admission.acquire", { harness: "agy", operation: "spawn", idempotencyKey: "acq-own", target: { node: "test-node", workId: "w-own", expectedGeneration: 0 }, allocationContext: { source: "test" } }), "agy_account_required");
   } finally {
     await daemon.stop();
@@ -619,8 +640,8 @@ test("an agent with another name on the agy adapter is held and refused exactly 
     }
   });
   try {
-    await rejects(() => client.request("spawn", { name: "gemini-unbound", agent: "gemini", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_FIX);
-    await rejects(() => client.request("spawn", { name: "gemini-null", agent: "gemini", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_FIX);
+    await rejects(() => client.request("spawn", { name: "gemini-unbound", agent: "gemini", cwd: dir, args: ["acp"] }), "agy_account_required", AGY_ADD_FIX);
+    await rejects(() => client.request("spawn", { name: "gemini-null", agent: "gemini", cwd: dir, args: ["acp"], account: null }), "agy_account_required", AGY_OWN_FIX);
     const gemini = await client.request<ViewResult>("view", { beeId: "old-gemini" });
     assert.equal(gemini.view.accountRequired?.code, "agy_account_required", "the view follows the configured adapter, not the agent name");
     const listed = (await client.request<{ views: ViewResult[] }>("list", {})).views.find((row) => row.bee?.id === "old-gemini");
