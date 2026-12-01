@@ -34,7 +34,7 @@ export const LEAVE_AGAIN_MS = 3000;
 export const CONFIRM_MS = 10_000;
 export const MAX_ROWS = 4000;
 
-export type ActState = "sending" | "done" | "refused" | "unsent" | "unconfirmed";
+export type ActState = "sending" | "done" | "refused" | "unsent" | "unconfirmed" | "taken";
 
 export interface ActRecord {
   number: number;
@@ -148,7 +148,7 @@ export interface AppDeps {
   carry?: Carry | null;
 }
 
-const ACT_STYLE: Readonly<Record<ActState, Style | undefined>> = { sending: "dim", done: undefined, refused: "red", unsent: "red", unconfirmed: "yellow" };
+const ACT_STYLE: Readonly<Record<ActState, Style | undefined>> = { sending: "dim", done: undefined, refused: "red", unsent: "red", unconfirmed: "yellow", taken: "dim" };
 
 export class App {
   private readonly roster = new Roster();
@@ -526,7 +526,7 @@ export class App {
     const shown = session.acts.filter((record, index) => record.state === "sending" || record.state === "unconfirmed" || index >= session.acts.length - ACT_LINES);
     const out: Line[] = shown.map((record) => [ownSpan(`${OWN_MARK} ${record.number}`, "inverse"), span(` ${record.text}`, ACT_STYLE[record.state])]);
     const retry = session.acts.find((record) => record.state === "unconfirmed");
-    if (retry) out.push(line(`  /resend ${retry.number} sends act ${retry.number} again with the same key, so Honeybee keeps one copy.`, "yellow"));
+    if (retry) out.push(line(`  /resend ${retry.number} sends act ${retry.number} again with the same key, so Honeybee keeps one copy · /take ${retry.number} puts its text back in the composer.`, "yellow"));
     return out;
   }
 
@@ -733,11 +733,24 @@ export class App {
         const number = Number(arg.replace(/^\[|\]$/g, ""));
         const record = session.acts.find((candidate) => candidate.number === number);
         if (!record || record.state !== "unconfirmed") {
-          session.status = record ? `[${number}] is ${record.state}, so there is nothing to resend.` : "Say which: /resend <n>, the number in brackets.";
+          session.status = record ? `Act ${number} is ${record.state}, so there is nothing to resend.` : "Say which: /resend <n>, the act's number.";
           return false;
         }
         this.perform(session, record.item);
         return true;
+      }
+      case "take": {
+        const number = Number(arg.replace(/^\[|\]$/g, ""));
+        const record = session.acts.find((candidate) => candidate.number === number);
+        if (!record || record.state !== "unconfirmed" || record.item.act.kind !== "send") {
+          session.status = record ? `Act ${number} is not an unconfirmed message, so there is no text to take back.` : "Say which: /take <n>, the act's number.";
+          return false;
+        }
+        record.state = "taken";
+        record.text = `${describeAct(record.item.act)} taken back into the composer; if it did land, sending it again makes a second copy`;
+        session.composer.clear();
+        restoreText(session.composer, record.item.act.body);
+        return false;
       }
       case "edit":
         session.composer.set(arg);
@@ -782,7 +795,7 @@ export class App {
         return true;
       }
       case "help":
-        session.status = "Tab cycles urgency (next, now, when idle) · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · start with // to send a message that begins with a slash";
+        session.status = "Tab cycles urgency (next, now, when idle) · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /take <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · start with // to send a message that begins with a slash";
         return true;
       default:
         session.status = `/${flat(name, 30)} is not a command, so nothing was sent. To send it as a message, start it with //.`;

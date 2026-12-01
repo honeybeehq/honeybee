@@ -500,3 +500,19 @@ test("r5: with colour off, session text still cannot draw skep's act mark", () =
   assert.ok(!renderLine(imitation, 120, false).includes("┃"));
   assert.ok(renderLine(own, 120, false).startsWith("┃ 3"));
 });
+
+test("r5: /take puts an unconfirmed message's text back in the composer and stops counting it as unconfirmed", async () => {
+  const { screen, app } = boot((verb) => {
+    if (verb === "send") throw new Error("closed");
+    return {};
+  }, [view("b1")]);
+  await tick();
+  screen.type("words to rescue", ENTER);
+  await tick(60);
+  screen.type("/take 1", ENTER);
+  await tick();
+  assert.equal(app.draft(), "words to rescue");
+  assert.match(screen.text(), /taken back into the composer; if it did land, sending it again makes a second copy/);
+  assert.equal(app.unsettledReport().length, 0);
+  app.crash("end");
+});
