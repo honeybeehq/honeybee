@@ -516,3 +516,15 @@ test("r5: /take puts an unconfirmed message's text back in the composer and stop
   assert.equal(app.unsettledReport().length, 0);
   app.crash("end");
 });
+
+test("r5: a carried draft is printed when the restarted client quits before it could reopen the session", async () => {
+  const screen = new FakeScreen();
+  const link = { live: false, start() {}, stop() {}, async request(): Promise<never> { throw new Error("not live"); } };
+  const carry = { open: "b1", reason: "updated", sessions: [{ beeId: "b1", draft: "half a reply", command: false, urgency: "next" as const, unconfirmed: [], returned: [] }] };
+  const app = new App({ screen, link: () => link as unknown as HivedLink, transcriptRoot: "/nonexistent", carry });
+  const run = app.run();
+  await tick();
+  const { text } = captureStderr(() => screen.type("q"));
+  assert.equal(await run, 0);
+  assert.match(text, /half a reply/);
+});
