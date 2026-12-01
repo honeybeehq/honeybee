@@ -1,5 +1,5 @@
 import type { TranscriptProjectedEvent } from "../../adapters/src/transcript.ts";
-import { line, span, type Line, type Style } from "./term.ts";
+import { line, ownSpan, span, type Line, type Style } from "./term.ts";
 import { cellWidth, clipCells, graphemeList, sanitizeBlock, segmentWidth } from "./text.ts";
 import type { Row } from "./transcript.ts";
 
@@ -146,7 +146,7 @@ export class TranscriptRenderer {
       case "message": {
         const text = typeof event.text === "string" ? event.text : "";
         if (event.role === "user") {
-          if (this.last !== "none") out.push(line("─".repeat(Math.max(4, width)), "dim"));
+          if (this.last !== "none") out.push([ownSpan("─".repeat(Math.max(4, width)), "dim")]);
           out.push(line("› you", "you"), ...wrapText(text, width - 2).map((part) => line(`  ${part}`)));
           this.last = "user";
           return out;
