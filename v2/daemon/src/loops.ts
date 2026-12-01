@@ -767,7 +767,7 @@ export class DaemonCore {
       turn: { messageIds, progress: held.progress },
     });
     const recovery = this.store.heldRateLimitedTurn(beeId);
-    if (recovery) this.store.waitQuotaRecovery(recovery.id, null, AGY_HELD_TURN_REASON);
+    if (recovery && stop.reason !== "rate_limited") this.store.waitQuotaRecovery(recovery.id, null, AGY_HELD_TURN_REASON);
     if (stop.reason === "rate_limited" && recovery?.sourceAccount && this.store.getAccount(recovery.sourceAccount)) this.store.touchAccount(recovery.sourceAccount, "agy rate limit held");
     this.log(`turn.held bee=${beeId} gen=${generation} reason=${stop.reason} messages=${messageIds.join(",") || "-"}`);
   }

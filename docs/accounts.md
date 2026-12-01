@@ -270,7 +270,19 @@ hive account add agy <label>), then start again". `account: null`
 (`--account none`) asks for this computer's own agy sign-in and is refused
 (`details.fix: "choose_account"`), even under a pin. `account.admission.acquire`
 for agy still needs exactly one agy account in `onlyAccountIds`. Rotation after
-a rate limit and weekly-ceiling moves still leave agy out.
+a rate limit is handled below; weekly-ceiling moves leave agy out (agy has no
+limit readings).
+
+A `rate_limited` turn stop rotates the session the way the other harnesses
+rotate. If another agy account is signed in, not paused and not marked
+limited, the session moves to it, chosen by the normal automatic pick among
+those accounts. The held message is replayed once, on a fresh agy session
+without the earlier context, exactly like an explicit move. The limited account
+stays marked until it serves a turn again, so two limited accounts never take
+turns. A `refusal` never rotates, because it is not about the account. A bee
+tagged or started with `autoswap=false` never rotates. With no account left,
+the turn stays held where it is (`account.rotate … skipped=no_candidate`) until
+a new message, an explicit move or a retry.
 
 An agy session stored without an account, such as one created by an older
 runtime, is held. It cannot start (revive, a wake or a send). If its runtime is

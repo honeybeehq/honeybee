@@ -109,13 +109,13 @@ test("agy accounts are chosen like the other harnesses: auto and rr pick a signe
   }
 });
 
-test("an agy rate limit ends the turn typed, holds the message, never rotates, and an explicit move replays it on another account", { timeout: 240_000 }, async () => {
+test("an agy rate limit ends the turn typed and holds the message; with autoswap=false it never rotates, and an explicit move replays it on another account", { timeout: 240_000 }, async () => {
   const { client, daemon, dir, log, cleanup, account } = await rig();
   try {
     const a = await account("a");
     const b = await account("b");
     const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
-    const { beeId } = await client.request<SpawnResult>("spawn", { name: "agy-held", agent: "agy", cwd: dir, args: ["acp", "--dangerously-skip-permissions"], account: a.id });
+    const { beeId } = await client.request<SpawnResult>("spawn", { name: "agy-held", agent: "agy", cwd: dir, args: ["acp", "--dangerously-skip-permissions"], account: a.id, tags: ["autoswap=false"] });
     await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "agy booted on account a", 60_000);
     const firstSession = (await view(beeId)).bee?.providerSessionId;
     assert.match(String(firstSession), /^agy-session-/);
@@ -141,7 +141,7 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
 
     await new Promise((resolve) => setTimeout(resolve, 1500));
     assert.equal(promptTexts(log).filter((text) => text.includes("held message one")).length, 1, "nothing resends the held message by itself");
-    assert.equal((await view(beeId)).bee?.account, a.id, "no automatic rotation to account b");
+    assert.equal((await view(beeId)).bee?.account, a.id, "autoswap=false: no automatic rotation to account b");
     await waitFor(() => putsOfA().some((event) => event.payload.reason === "agy rate limit held") ? true : null, "a held rate limit re-publishes the account after the hold (with its reset) exists", 10_000);
     watch.close();
     const limited = await client.request<AccountGetResult>("account.get", { id: a.id });
@@ -159,6 +159,65 @@ test("an agy rate limit ends the turn typed, holds the message, never rotates, a
     assert.equal(after.bee?.account, b.id);
     assert.notEqual(after.bee?.providerSessionId, firstSession, "a new agy session on account b: a's session lives in a's home");
     await waitFor(async () => (await view(beeId)).view.flags.includes("resource_blocked") ? null : true, "a normal turn on b clears resource_blocked", 30_000);
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("an agy rate limit rotates the session to another agy account like the other harnesses: the held message is replayed once on a fresh session; refusal never rotates; with every account limited the turn stays held", { timeout: 300_000 }, async () => {
+  const { client, daemon, dir, log, cleanup, account } = await rig();
+  try {
+    const a = await account("a");
+    const b = await account("b");
+    const c = await account("c");
+    const homes = new Map([[a.id, a.home], [b.id, b.home], [c.id, c.home]]);
+    const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
+    const sentCount = (text: string) => promptTexts(log).filter((prompt) => prompt.includes(text)).length;
+    const { beeId } = await client.request<SpawnResult>("spawn", { name: "agy-rotates", agent: "agy", cwd: dir, args: ["acp"], account: a.id });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "agy booted on a", 60_000);
+    const sessionOnA = (await view(beeId)).bee?.providerSessionId;
+
+    setStop(a.home, { shape: "refusal" });
+    const refused = await client.request<SendRpcResult>("send", { beeId, body: "refuse on a" });
+    await waitFor(async () => (await view(beeId)).view.turnStop?.reason === "refusal" ? true : null, "refusal held", 60_000);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal((await view(beeId)).bee?.account, a.id, "a refusal is not account-specific, so it never rotates");
+    assert.deepEqual((await view(beeId)).view.turnStop?.heldMessageIds, [refused.messageId]);
+    setStop(a.home, null);
+    await client.request<SwapAccountResult>("bee.swapAccount", { beeId, account: a.id });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop ? true : null, "refusal released explicitly", 60_000);
+
+    setStop(a.home, { shape: "rate_limit_error" });
+    await client.request<SendRpcResult>("send", { beeId, body: "limited on a" });
+    const second = await waitFor(async () => {
+      const current = await view(beeId);
+      return current.bee?.account !== a.id && current.view.runtimeState === "idle" && !current.view.turnStop && sentCount("limited on a") === 2 ? current : null;
+    }, "rotated away from a and replayed the held message", 90_000);
+    assert.ok([b.id, c.id].includes(second.bee!.account!), "rotated to another agy account");
+    assert.notEqual(second.bee?.providerSessionId, sessionOnA, "a fresh agy session on the new account");
+    assert.notEqual((await client.request<AccountGetResult>("account.get", { id: a.id })).rateLimit, null, "a keeps its limit");
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    assert.equal(sentCount("limited on a"), 2, "the held message is replayed exactly once");
+
+    const secondAccount = second.bee!.account!;
+    const third = secondAccount === b.id ? c.id : b.id;
+    setStop(homes.get(secondAccount)!, { shape: "rate_limit_error" });
+    await client.request<SendRpcResult>("send", { beeId, body: "limited again" });
+    await waitFor(async () => {
+      const current = await view(beeId);
+      return current.bee?.account === third && current.view.runtimeState === "idle" && !current.view.turnStop && sentCount("limited again") === 2 ? true : null;
+    }, "rotated to the third account, never back to the limited a", 90_000);
+
+    setStop(homes.get(third)!, { shape: "rate_limit_error" });
+    const last = await client.request<SendRpcResult>("send", { beeId, body: "everyone is limited" });
+    const stuck = await waitFor(async () => (await view(beeId)).view.turnStop?.held ? (await view(beeId)) : null, "held when every account is limited", 60_000);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal((await view(beeId)).bee?.account, third, "no candidate left: the turn stays held where it is");
+    assert.deepEqual([stuck.view.turnStop?.reason, stuck.view.turnStop?.heldMessageIds], ["rate_limited", [last.messageId]]);
+    assert.equal(sentCount("everyone is limited"), 1);
+    assert.match(readFileSync(join(dir, "hived.log"), "utf8"), new RegExp(`account\\.rotate bee=${beeId} account=${third} skipped=no_candidate`));
+    for (const home of homes.values()) setStop(home, null);
   } finally {
     await daemon.stop();
     cleanup();

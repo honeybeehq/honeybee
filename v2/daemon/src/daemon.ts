@@ -8860,8 +8860,8 @@ export class HiveDaemon {
     const bee = store.getBee(beeId) as BeeRow;
     const selector = this.param(params, "account");
     const onlyAccountIds = this.admissionAccountIdsParam(params, "onlyAccountIds");
-    if (this.isAgyAgent(bee.agent) && (selector === "auto" || selector === "rr")) {
-      throw new RpcError("invalid_request", "bee.swapAccount: agy accounts are chosen explicitly; name the agy account to move this session to");
+    if (this.isAgyAgent(bee.agent) && (selector === "auto" || selector === "rr") && typeof params.quotaRecoveryId !== "string") {
+      throw new RpcError("invalid_request", "bee.swapAccount: name the agy account to move this session to");
     }
     const recoveryId = typeof params.quotaRecoveryId === "string" ? params.quotaRecoveryId
       : this.isAgyAgent(bee.agent) ? store.heldRateLimitedTurn(bee.id)?.id : undefined;
@@ -9332,6 +9332,32 @@ export class HiveDaemon {
     this.mustStore().waitQuotaRecovery(row.id, null, AGY_HELD_TURN_REASON);
   }
 
+  private rotateAgyHeldTurn(row: import("../../core/src/index.ts").QuotaRecoveryRow, bee: BeeRow): void {
+    const store = this.mustStore();
+    const accounts = this.mustAccounts();
+    const why = row.quota?.providerCategory !== "acp_rate_limit_error" ? "not_a_rate_limit"
+      : autoswapDisabled(bee) ? "autoswap_disabled"
+      : !row.sourceAccount || row.sourceAccount !== bee.account ? "moved"
+      : accounts.allocationMode() === "active" ? "allocation_owner_required"
+      : null;
+    const candidates = why === null
+      ? store.listAccounts({ harness: bee.agent }).filter((account) => account.id !== row.sourceAccount && account.pausedAt == null && account.exhaustedAt == null && accounts.readiness(account).ready)
+      : [];
+    if (why !== null || candidates.length === 0) {
+      this.log(`account.rotate bee=${bee.id} account=${row.sourceAccount ?? "-"} skipped=${why ?? "no_candidate"} recovery=${row.id} — the agy turn stays held`);
+      this.parkAgyHeldTurn(row);
+      return;
+    }
+    try {
+      const result = this.rpcSwapAccount({ beeId: bee.id, account: "auto", quotaRecoveryId: row.id, onlyAccountIds: candidates.map((account) => account.id), idempotencyKey: `quota:${row.id}:${row.attempt}` });
+      this.log(`quota.rotate recovery=${row.id} harness=agy from=${row.sourceAccount} to=${result.to} transcript=${result.transcript}`);
+      this.requestTick();
+    } catch (error) {
+      this.log(`account.rotate bee=${bee.id} account=${row.sourceAccount} skipped=swap_refused recovery=${row.id} (${error instanceof Error ? error.message : String(error)}) — the agy turn stays held`);
+      this.parkAgyHeldTurn(row);
+    }
+  }
+
   private async recoverQuota(id: string): Promise<void> {
     const store = this.mustStore();
     const accounts = this.mustAccounts();
@@ -9339,7 +9365,7 @@ export class HiveDaemon {
     if (!row || row.state !== "waiting" || !store.quotaRecoveryValid(row)) return;
     let bee = store.getBee(row.beeId)!;
     if (this.isAgyAgent(bee.agent)) {
-      this.parkAgyHeldTurn(row);
+      this.rotateAgyHeldTurn(row, bee);
       return;
     }
     if (row.trigger === "proactive" && accounts.proactiveOwnerWaitExpired(row.createdAt)) {
