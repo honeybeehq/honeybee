@@ -1399,6 +1399,10 @@ export class DaemonCore {
       case "spawn":
       case "revive":
       case "send_wake": {
+        if (cmd.verb === "send_wake" && this.store.getBee(cmd.beeId)?.lifecycle === "archived") {
+          this.log(`cmd.send_wake id=${cmd.id} bee=${cmd.beeId} noop=archived`);
+          return true;
+        }
         const interruption = typeof cmd.args.authDeathRecoveryId === "number" ? this.store.getAuthInterruption(cmd.args.authDeathRecoveryId) : null;
         const authRecovery = interruption?.beeId === cmd.beeId && interruption.deathRecovery?.commandId === cmd.id && interruption.deathRecovery.claimedAt !== null;
         if (cmd.verb === "revive" && !authRecovery) {

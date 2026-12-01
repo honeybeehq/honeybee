@@ -23,6 +23,7 @@ import { dirname, extname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readRunnerStatus, removeRunnerSocket, RUNNER_SOCKET_FILE, type RunnerHostConfig } from "./runner-host.ts";
 import {legacyRunnerCommandProof} from "./legacyRunnerProof.ts";
+import { NonRetryableStartError } from "../../harness/src/driver.ts";
 import type {
   DeliverOutcome,
   DeliveryConfirmationPlan,
@@ -182,6 +183,7 @@ interface Runtime {
   socketBroken: boolean;
   spawnError: string | null;
   commandResolution: SpawnCommandResolution | null;
+  executablePath: string | null;
   realEvidence: boolean;
 }
 
@@ -537,7 +539,7 @@ export class RuntimeHost implements RuntimeDriver {
       try {
         this.launch(beeId, generation, pending.execution ?? null);
       } catch (error) {
-        this.events.push({ beeId, generation, kind: "exited", exitCause: "crashed", detail: error instanceof Error ? error.message : String(error) });
+        this.events.push({ beeId, generation, kind: "exited", exitCause: "crashed", detail: error instanceof Error ? error.message : String(error), ...(error instanceof NonRetryableStartError ? { retryable: false } : {}) });
       }
     }
     this.notify();
@@ -557,6 +559,13 @@ export class RuntimeHost implements RuntimeDriver {
     }
     if (start) this.cfg.execution!.check(start,"spawn_spec");
     const spec = this.cfg.resolve(beeId, generation);
+    if (spec.commandResolution?.source === "not_found") {
+      const detail = `spawn refused: ${executableNotFoundDetail(spec.commandResolution.executable)}`;
+      if (start) throw new NonRetryableStartError(detail);
+      this.events.push({ beeId, generation, kind: "exited", exitCause: "crashed", detail, retryable: false });
+      this.notify();
+      return;
+    }
     if (process.env.HIVE_SPAWN_TRACE) {
       appendFileSync(process.env.HIVE_SPAWN_TRACE, JSON.stringify({ command: spec.command, args: spec.args, cwd: spec.cwd, envKeys: Object.keys(spec.env ?? {}).length, at: Date.now() }) + "\n");
     }
@@ -611,6 +620,7 @@ export class RuntimeHost implements RuntimeDriver {
       exited: false,
       spawnError: null,
       commandResolution: spec.commandResolution ?? null,
+      executablePath: spec.command.includes("/") ? resolvePath(spec.cwd ?? process.cwd(), spec.command) : null,
       realEvidence: false,
       agentPid: null,
       socket: null,
@@ -1479,6 +1489,7 @@ export class RuntimeHost implements RuntimeDriver {
             exited: false,
             spawnError: null,
             commandResolution: null,
+            executablePath: null,
             realEvidence: false,
             agentPid: typeof status.agentPid === "number" ? status.agentPid : null,
             socket: null,
@@ -1529,6 +1540,7 @@ export class RuntimeHost implements RuntimeDriver {
       exited: false,
       spawnError: null,
       commandResolution: null,
+      executablePath: null,
       realEvidence: false,
       agentPid: null,
       socket: null,
@@ -1902,15 +1914,15 @@ export class RuntimeHost implements RuntimeDriver {
     this.dirty.delete(p);
     this.procs.delete(p.beeId);
     const cause = p.stopCause ?? (code === 0 ? "clean" : "crashed");
-    const notFound = p.spawnError && p.commandResolution?.source === "not_found"
-      ? ` — ${executableNotFoundDetail(p.commandResolution.executable)}`
-      : "";
+    const missing = this.missingExecutable(p);
+    const notFound = missing === null ? "" : ` — ${missing}`;
     this.events.push({
       beeId: p.beeId,
       generation: p.generation,
       kind: "exited",
       exitCause: cause,
       ...(p.spawnError ? { detail: `spawn error: ${p.spawnError}${notFound}` } : {}),
+      ...(missing !== null && p.stopCause == null ? { retryable: false } : {}),
     });
     const pending = this.pendingStarts.get(p.beeId);
     if (pending && !pending.cancel) {
@@ -1919,9 +1931,17 @@ export class RuntimeHost implements RuntimeDriver {
         this.launch(p.beeId, pending.generation, pending.execution ?? null);
       } catch (error) {
         if (pending.execution) this.appendSidecar(p.beeId,"deferred execution start held; reconcile original binding\n");
+        else if (error instanceof NonRetryableStartError) this.events.push({ beeId: p.beeId, generation: pending.generation, kind: "exited", exitCause: "crashed", detail: error.message, retryable: false });
         else throw error;
       }
     }
+  }
+
+  private missingExecutable(p: Runtime): string | null {
+    if (!p.spawnError) return null;
+    if (p.commandResolution?.source === "not_found") return executableNotFoundDetail(p.commandResolution.executable);
+    if (!/\bENOENT\b/.test(p.spawnError) || p.executablePath === null || existsSync(p.executablePath)) return null;
+    return executableNotFoundDetail(p.executablePath, { configured: true });
   }
 
   private appendSidecar(beeId: string, text: string): void {

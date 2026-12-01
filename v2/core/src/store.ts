@@ -633,7 +633,7 @@ export interface WakeResult {
    * fenced     — an in-flight Cell→checkout move holds delivery/start
    * mailbox_only — the bee has no runtime by design; mail waits for a poller
    */
-  outcome: "enqueued" | "pending" | "live" | "no_mail" | "suppressed" | "fenced" | "mailbox_only";
+  outcome: "enqueued" | "pending" | "live" | "no_mail" | "suppressed" | "fenced" | "mailbox_only" | "archived";
 }
 
 export interface DeleteResult {
@@ -3504,7 +3504,17 @@ export class CoreStore {
     const at = this.now();
     this.stmt("UPDATE bees SET lifecycle = 'archived', archived_at = ? WHERE id = ?").run(at, beeId);
     this.audit("bee.archived", beeId, { beeId, archivedAt: at });
+    this.mootQueuedWakes(beeId, "superseded_by_archive");
     return this.mustGetBee(beeId);
+  }
+
+  private mootQueuedWakes(beeId: string, reason: string): void {
+    const finishedAt = this.now();
+    for (const row of this.stmt("SELECT * FROM commands WHERE bee_id = ? AND status = 'queued' AND verb = 'send_wake' ORDER BY id").all(beeId) as Row[]) {
+      const pending = mapCommand(row);
+      this.stmt("UPDATE commands SET status = 'done', finished_at = ? WHERE id = ?").run(finishedAt, pending.id);
+      this.audit("command.moot", beeId, { commandId: pending.id, verb: pending.verb, targetGeneration: pending.targetGeneration, finishedAt, reason });
+    }
   }
 
   unarchiveBee(beeId: string): BeeRow {
@@ -3994,6 +4004,7 @@ export class CoreStore {
   private applyWakeIfNeeded(beeId: string, opts: { freshMail?: boolean } = {}): WakeResult {
     const bee = this.mustGetBee(beeId);
     if (isInboxAgent(bee.agent)) return { command: null, outcome: "mailbox_only" };
+    if (bee.lifecycle === "archived") return { command: null, outcome: "archived" };
     if (!this.batchingWakeEligible(beeId)) return { command: null, outcome: "no_mail" };
     const current = this.currentRuntime(beeId);
     const targetGeneration = current?.generation ?? 0;
@@ -6103,14 +6114,7 @@ export class CoreStore {
       }
       const isRuntimeVerb = RUNTIME_VERBS.includes(verb as Verb);
       const targetGeneration = isRuntimeVerb ? (this.currentRuntime(beeId)?.generation ?? 0) : null;
-      if (verb === "archive" && this.threadWriterLockEpisode(beeId, this.currentRuntime(beeId))?.lastStop) {
-        const finishedAt = this.now();
-        for (const row of this.stmt("SELECT * FROM commands WHERE bee_id = ? AND status = 'queued' AND verb = 'send_wake' ORDER BY id").all(beeId) as Row[]) {
-          const pending = mapCommand(row);
-          this.stmt("UPDATE commands SET status = 'done', finished_at = ? WHERE id = ?").run(finishedAt, pending.id);
-          this.audit("command.moot", beeId, { commandId: pending.id, verb: pending.verb, targetGeneration: pending.targetGeneration, finishedAt, reason: "superseded_by_archive" });
-        }
-      }
+      if (verb === "archive" && this.threadWriterLockEpisode(beeId, this.currentRuntime(beeId))?.lastStop) this.mootQueuedWakes(beeId, "superseded_by_archive");
       if (verb === "archive" || verb === "stop" && args.cause === "stopped_by_user") this.applyClearThreadWriterLocked(beeId, `operator ${verb}`);
       if (verb === "stop" && args.cause === "stopped_by_user") {
         const pendingStarts = this.stmt(

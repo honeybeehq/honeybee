@@ -142,6 +142,9 @@ export function resolveSpawnCommand(
  * must name the executable and the node-local cause, never restyle the
  * crashed/spawn_failed mechanics around it.
  */
-export function executableNotFoundDetail(executable: string): string {
-  return `executable '${executable}' was not found on this node (searched PATH and the standard install dirs); install it or point the agent config at its absolute path`;
+export function executableNotFoundDetail(executable: string, opts: { configured?: boolean } = {}): string {
+  if (opts.configured === true) {
+    return `executable '${executable}' was not found on this node; install the harness at that path or point the agent config at where it is installed`;
+  }
+  return `executable '${executable}' was not found on this node (searched PATH and the standard install dirs); install the '${executable}' harness on this node or point the agent config at its absolute path`;
 }

@@ -217,6 +217,7 @@ test("boot crash (exit before ready) and unspawnable binary → exited(crashed),
     rig.driver.start("bee-h", 1);
     const events = await drainUntil(rig.driver, (e) => ofKind(e, "exited").length > 0);
     assert.equal(ofKind(events, "exited")[0]!.exitCause, "crashed");
+    assert.equal(ofKind(events, "exited")[0]!.retryable, undefined, "a boot crash stays retryable on the backoff budget");
     assert.equal(ofKind(events, "booted").length, 0);
   } finally {
     rig.cleanup();
@@ -234,22 +235,23 @@ test("boot crash (exit before ready) and unspawnable binary → exited(crashed),
   try {
     driver.start("bee-i", 1);
     const events = await drainUntil(driver, (e) => ofKind(e, "exited").length > 0);
-    assert.equal(ofKind(events, "exited")[0]!.exitCause, "crashed");
+    const exited = ofKind(events, "exited")[0]!;
+    assert.equal(exited.exitCause, "crashed");
+    assert.equal(exited.retryable, false, "a configured path that does not exist is not retried");
+    assert.match(exited.detail ?? "", /spawn error: .*ENOENT/);
+    assert.match(exited.detail ?? "", /no-such-binary' was not found on this node/);
   } finally {
     driver.disposeAll();
     rig2.cleanup();
   }
 });
 
-test("F8: a bare command the resolver found nowhere crashes with a detail naming the executable", async () => {
+test("F8: a bare command the resolver found nowhere is refused before any spawn and exits with an error a retry cannot fix", async () => {
   const rig = makeRig();
   const driver = new RuntimeHost({
     sessionLogDir: join(rig.dir, "logs-f8"),
     resolve: () => ({
       adapter: stubAdapter,
-      // Unresolved-but-attempted (core resolveSpawnCommand found nothing):
-      // the bare name spawns, the OS says ENOENT, and the resolution fact
-      // upgrades the detail into an operator-actionable sentence.
       command: "hb-test-no-such-cli",
       args: [],
       commandResolution: { executable: "hb-test-no-such-cli", path: null, source: "not_found" },
@@ -257,11 +259,14 @@ test("F8: a bare command the resolver found nowhere crashes with a detail naming
   });
   try {
     driver.start("bee-f8", 1);
+    assert.equal(driver.hasProcess("bee-f8", 1), false);
     const events = await drainUntil(driver, (e) => ofKind(e, "exited").length > 0);
     const exited = ofKind(events, "exited")[0]!;
     assert.equal(exited.exitCause, "crashed");
-    assert.match(exited.detail ?? "", /spawn error: .*ENOENT/);
-    assert.match(exited.detail ?? "", /'hb-test-no-such-cli' was not found on this node/);
+    assert.equal(exited.retryable, false);
+    assert.match(exited.detail ?? "", /^spawn refused: executable 'hb-test-no-such-cli' was not found on this node/);
+    assert.match(exited.detail ?? "", /install the 'hb-test-no-such-cli' harness/);
+    assert.equal(existsSync(join(rig.dir, "logs-f8", "bee-f8.stderr.log")), false, "no runner host was launched");
   } finally {
     driver.disposeAll();
     rig.cleanup();

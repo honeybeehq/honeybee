@@ -1694,6 +1694,49 @@ test("budget.5d: an exited observation marked not retryable during boot exhausts
   }
 });
 
+test("budget.5e: archiving a bee that crashes during boot cancels its queued wakes; it never revives from them", () => {
+  const rig = makeRig({ i1DeadlineSteps: 200 });
+  try {
+    rig.driver.bootCrash = true;
+    rig.store.createBee({ id: "bee-1", name: "bee-1", agent: "stub", substrate: "hsr", cwd: "/nope" });
+    rig.store.enqueueCommand("spawn", "bee-1");
+    rig.store.send("bee-1", "probe prompt");
+    for (let i = 0; i < 5 && (rig.store.getBee("bee-1")?.spawnFailures ?? 0) === 0; i++) rig.core.step();
+    assert.equal(rig.driver.starts.length, 1);
+    assert.equal(rig.store.getBee("bee-1")?.spawnFailures, 1);
+    const queued = rig.store.listCommands({ beeId: "bee-1", status: "queued" });
+    assert.ok(queued.some((c) => c.verb === "send_wake"), "a backed-off wake is queued");
+    rig.store.enqueueCommand("archive", "bee-1");
+    stepUntilQuiet(rig, 40);
+    assert.equal(rig.store.getBee("bee-1")?.lifecycle, "archived");
+    assert.equal(rig.driver.starts.length, 1, "no revive after archive");
+    assert.equal(rig.store.currentRuntime("bee-1")?.generation, 1);
+    assert.deepEqual(rig.store.listCommands({ beeId: "bee-1", status: "queued" }), []);
+    assert.equal(rig.store.undeliveredMessages("bee-1").length, 1, "the mail stays durable");
+  } finally {
+    rig.cleanup();
+  }
+});
+
+test("budget.5f: a send_wake already claimed when the bee is archived settles without reviving it", () => {
+  const rig = makeRig({ i1DeadlineSteps: 200 });
+  try {
+    rig.driver.bootCrash = true;
+    rig.store.createBee({ id: "bee-1", name: "bee-1", agent: "stub", substrate: "hsr", cwd: "/nope" });
+    rig.store.enqueueCommand("spawn", "bee-1");
+    rig.store.send("bee-1", "probe prompt");
+    for (let i = 0; i < 5 && (rig.store.getBee("bee-1")?.spawnFailures ?? 0) === 0; i++) rig.core.step();
+    rig.store.archiveBee("bee-1");
+    rig.store.enqueueCommand("send_wake", "bee-1");
+    stepUntilQuiet(rig, 40);
+    assert.equal(rig.driver.starts.length, 1, "no revive of an archived bee from a wake");
+    assert.equal(rig.store.getBee("bee-1")?.lifecycle, "archived");
+    assert.ok(rig.ops.some((o) => o.includes("noop=archived")));
+  } finally {
+    rig.cleanup();
+  }
+});
+
 test("budget.6: an explicit operator revive retries regardless of spawn_failed and clears it on success; the mail then flows", () => {
   const rig = makeRig();
   try {
