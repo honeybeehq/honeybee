@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { createTranscriptProjector } from "../../adapters/src/transcripts.ts";
 import { compressSegment, encodeProjectedSegment, lineDigest } from "../../core/src/transcriptSegment.ts";
@@ -213,10 +214,29 @@ test("11: the log is opened once and checked through its handle; a link out of H
   writeFileSync(join(outside, "b.jsonl"), `${user("outside")}\n`);
   symlinkSync(join(outside, "b.jsonl"), join(dataDir, "logs", "link.jsonl"));
   const opened = openInside(join(dataDir, "logs", "a.jsonl"), dataDir);
-  assert.ok(opened !== "outside");
+  assert.ok(opened !== "outside" && opened !== "not_regular");
   const tail = new LogTail({ path: join(dataDir, "logs", "a.jsonl"), byteOffset: 0, lineNo: 0, projector: createTranscriptProjector("claude"), skipped: false }, opened.fd);
   const rows = tail.read();
   assert.ok(Array.isArray(rows) && rows.length === 1);
   tail.close();
   assert.equal(openInside(join(dataDir, "logs", "link.jsonl"), dataDir), "outside");
+});
+
+test("1: a log replaced by a FIFO with no writer is refused at once instead of freezing skep", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "skep-data-"));
+  const fifo = join(dataDir, "log.jsonl");
+  execFileSync("mkfifo", [fifo]);
+  const started = Date.now();
+  assert.equal(openInside(fifo, dataDir), "not_regular");
+  assert.equal(openInside(fifo, null), "not_regular");
+  assert.ok(Date.now() - started < 1000);
+  assert.throws(() => new LogTail({ path: fifo, byteOffset: 0, lineNo: 0, projector: createTranscriptProjector("claude"), skipped: false }), /not a regular file/);
+});
+
+test("1: a path outside the data folder is refused before it is opened", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "skep-data-"));
+  const outside = mkdtempSync(join(tmpdir(), "skep-elsewhere-"));
+  const fifo = join(outside, "trap");
+  execFileSync("mkfifo", [fifo]);
+  assert.equal(openInside(fifo, dataDir), "outside");
 });

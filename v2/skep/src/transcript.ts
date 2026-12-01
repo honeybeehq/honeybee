@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
 import { sep } from "node:path";
 import type { TranscriptProjectedEvent, TranscriptProjector } from "../../adapters/src/transcript.ts";
 import { createTranscriptProjector, restoreTranscriptProjector } from "../../adapters/src/transcripts.ts";
@@ -93,7 +93,7 @@ export class LogTail {
   skippedLongLines = 0;
   readonly path: string;
 
-  constructor(start: TailStart, fd: number = openSync(start.path, "r")) {
+  constructor(start: TailStart, fd: number = regularOrThrow(start.path)) {
     this.path = start.path;
     this.offset = start.byteOffset;
     this.lineNo = start.lineNo;
@@ -173,14 +173,35 @@ export class LogTail {
   }
 }
 
-export function openInside(path: string, folder: string | null): { fd: number; size: number } | "outside" {
-  const fd = openSync(path, "r");
+export const SAFE_OPEN_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
+
+export function openRegular(path: string): number | "not_regular" {
+  const fd = openSync(path, SAFE_OPEN_FLAGS);
+  try {
+    if (!fstatSync(fd).isFile()) {
+      closeSync(fd);
+      return "not_regular";
+    }
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+export function openInside(path: string, folder: string | null): { fd: number; size: number } | "outside" | "not_regular" {
+  let real: string | null = null;
+  if (folder !== null) {
+    real = realpathSync(path);
+    if (!insideFolder(real, folder)) return "outside";
+  }
+  const fd = openRegular(real ?? path);
+  if (fd === "not_regular") return "not_regular";
   try {
     const opened = fstatSync(fd);
-    if (folder !== null) {
-      const real = realpathSync(path);
+    if (real !== null) {
       const named = statSync(real);
-      if (!insideFolder(real, folder) || named.dev !== opened.dev || named.ino !== opened.ino) {
+      if (named.dev !== opened.dev || named.ino !== opened.ino) {
         closeSync(fd);
         return "outside";
       }
@@ -193,6 +214,14 @@ export function openInside(path: string, folder: string | null): { fd: number; s
 }
 
 class OutsideError extends Error {}
+
+class NotRegularError extends Error {}
+
+function regularOrThrow(path: string): number {
+  const fd = openRegular(path);
+  if (fd === "not_regular") throw new NotRegularError(`${path} is not a regular file`);
+  return fd;
+}
 
 export function insideFolder(path: string, folder: string): boolean {
   try {
@@ -249,6 +278,7 @@ export class TranscriptFeed {
       try {
         const opened = openInside(sessionLogPath, this.dataDir);
         if (opened === "outside") throw new OutsideError();
+        if (opened === "not_regular") throw new NotRegularError();
         const start = tailStart(this.harness, sessionLogPath, page.cursor, opened.size);
         if (start.skipped) note = "Honeybee has not cut this session's first turn yet; showing its last 8 MiB.";
         this.tail = new LogTail(start, opened.fd);
@@ -257,7 +287,7 @@ export class TranscriptFeed {
         if (tailRows !== "shrunk") for (const row of tailRows) if (row.line > last) rows.push(row);
         if (this.tail.skippedLongLines > 0) note = `${this.tail.skippedLongLines} log line${this.tail.skippedLongLines === 1 ? " was" : "s were"} over 32 MiB and skipped.`;
       } catch (error) {
-        note = error instanceof OutsideError ? "This session's log is outside Honeybee's data folder, so skep does not read it; showing what Honeybee has cut." : "The session log is not readable from here; showing what Honeybee has cut.";
+        note = error instanceof OutsideError ? "This session's log is outside Honeybee's data folder, so skep does not read it; showing what Honeybee has cut." : error instanceof NotRegularError ? "This session's log is not a plain file, so skep does not read it; showing what Honeybee has cut." : "The session log is not readable from here; showing what Honeybee has cut.";
       }
     }
     this.listener.note(note);
