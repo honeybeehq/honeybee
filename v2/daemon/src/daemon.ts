@@ -4062,7 +4062,11 @@ export class HiveDaemon {
   }
 
   private agyAccountRequired(operation: string): RpcError {
-    return new RpcError("agy_account_required", `${operation}: agy runs only on a named agy account; pin an agy account to the Project or Champion, or pass --account <agy account> (hive account pin <project|champion> <id> <account>)`, { harness: "agy" });
+    return new RpcError("agy_account_required", `${operation}: there is no agy account on this node yet; add one (in Apiary: Add account, then Antigravity; or hive account add agy <label>), then start again`, { harness: "agy", fix: "add_account" });
+  }
+
+  private agyOwnSignInRefused(operation: string): RpcError {
+    return new RpcError("agy_account_required", `${operation}: agy never runs on this computer's own agy sign-in; leave the account out to have an agy account chosen, or pass --account <agy account>`, { harness: "agy", fix: "choose_account" });
   }
 
   private unboundAgyHolds(): ReadonlySet<string> {
@@ -4210,21 +4214,20 @@ export class HiveDaemon {
   ): { account: AccountRow | null; reason: string | null; allocation?: AccountAllocationReceipt; reservationId?: string; claim?: AccountAdmissionClaim } {
     const store = this.mustStore();
     if (request === null) {
-      if (this.isAgyAgent(agent)) throw this.agyAccountRequired(operation);
+      if (this.isAgyAgent(agent)) throw this.agyOwnSignInRefused(operation);
       return { account: null, reason: null };
     }
     let pinReason: string | null = null;
     if (this.isAgyAgent(agent) && (request === "auto" || request === "rr") && !this.allocationClaimParam(params)) {
-      if (request === "rr") throw new RpcError("invalid_request", `${operation}: agy accounts are chosen explicitly; 'rr' is not available for agy`);
       const tags = Array.isArray(params.tags) ? params.tags.filter((tag): tag is string => typeof tag === "string") : [];
       const pin = store.accountPinOf({ agent, tags, parentId: typeof params.parentId === "string" ? params.parentId : null });
       if (pin) {
         if (!store.getAccount(pin.account)) {
-          throw new RpcError("agy_account_required", `${operation}: the agy account ${pin.account} pinned to ${pin.scope} ${pin.id} no longer exists; pin an agy account to the Project or Champion, or pass --account`, { harness: agent, pin });
+          throw new RpcError("agy_account_required", `${operation}: the agy account ${pin.account} pinned to ${pin.scope} ${pin.id} no longer exists; pin another agy account, clear the pin, or pass --account <agy account>`, { harness: agent, pin });
         }
         request = pin.account;
         pinReason = `pinned to ${pin.scope} ${pin.id}`;
-      } else {
+      } else if (store.listAccounts({ harness: agent }).length === 0) {
         throw this.agyAccountRequired(operation);
       }
     }
@@ -4265,6 +4268,7 @@ export class HiveDaemon {
       return { account, reason: "allocator owner claim", allocation: claim.allocation, claim };
     }
     if (!this.accounts || (!unisolated && store.listAccounts({ harness: agent }).length === 0)) {
+      if (this.isAgyAgent(agent)) throw this.agyAccountRequired(operation);
       // A caller that bound the pick to an allowlist never gets an unbound bee running on daemon-default credentials.
       if (onlyAccountIds) throw new RpcError("account_unavailable", `No ${agent} account matches the allowed ids on this node`, { onlyAccountIds: [...onlyAccountIds] });
       return { account: null, reason: null };

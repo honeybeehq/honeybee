@@ -254,20 +254,23 @@ still refreshes a Google sign-in that is near expiry (see
 
 #### Choosing an agy account
 
-Honeybee never picks an agy account by itself. `--account auto`, `--account
-rr`, `agy-auto`, `agy-rr`, automatic admission (`account.admission.acquire`
-without exactly one account in `onlyAccountIds`), rotation after a rate limit
-and weekly-ceiling moves all leave agy out.
-
-agy runs only on a named agy account. An agy spawn, `champion.start`,
+An agy account is chosen the way the other harnesses' accounts are (daemon
+capability `agy.auto_account.v1`). An agy spawn, `champion.start`,
 `bee.handoff` or `bee.import` without an explicit account uses the account
-pinned to its Project or Champion. Without a pin it is refused with the typed
-error `agy_account_required`: "pin an agy account to the Project or Champion,
-or pass --account <agy account>". This holds on every node, however many agy
-accounts it has. `account: null` (`--account none`) is refused for agy even
-under a pin, because it asks for no account. `account.admission.acquire` for
-agy returns the same error unless `onlyAccountIds` holds exactly one agy
-account. There is no unbound agy and no daemon setting that allows one.
+pinned to its Project or Champion. Without a pin, it gets the normal automatic
+pick among the node's agy accounts: signed in, not paused, not known to be
+limited. `--account auto`, `--account rr`, `agy-auto` and `agy-rr` work the
+same way. An explicit account wins over a pin, and a pin wins over the
+automatic pick.
+
+When the node has no agy account at all, the start is refused with the typed
+error `agy_account_required`, `details.fix: "add_account"`: "there is no agy
+account on this node yet; add one (in Apiary: Add account, then Antigravity; or
+hive account add agy <label>), then start again". `account: null`
+(`--account none`) asks for this computer's own agy sign-in and is refused
+(`details.fix: "choose_account"`), even under a pin. `account.admission.acquire`
+for agy still needs exactly one agy account in `onlyAccountIds`. Rotation after
+a rate limit and weekly-ceiling moves still leave agy out.
 
 An agy session stored without an account, such as one created by an older
 runtime, is held. It cannot start (revive, a wake or a send). If its runtime is
