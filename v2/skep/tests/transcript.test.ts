@@ -197,3 +197,10 @@ test("11: missing and unreadable segments are said on screen, and the rest still
   assert.equal(shown.length, 1);
   assert.match(notes.at(-1) ?? "", /1 part is missing[\s\S]*1 part could not be read/);
 });
+
+test("10: a tool call's input is bounded too", () => {
+  const [event] = lightEvents([{ kind: "tool_call", ts: "t", callId: "c", name: "Write", input: { file_path: "/a", content: "z".repeat(FIELD_MAX_CHARS + 50_000) } }]);
+  assert.ok(event?.kind === "tool_call");
+  assert.equal(typeof event.input, "string");
+  assert.ok(String(event.input).length < FIELD_MAX_CHARS + 1000);
+});
