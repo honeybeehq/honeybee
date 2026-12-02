@@ -5091,6 +5091,7 @@ export function serviceEnv(
     if (value !== undefined) inherited[key] = value;
   }
   return { HIVE_V2_DATA_DIR: dataDir, ...inherited,
+    ...(env.HIVE_V2_SERVICE_LABEL ? { HIVE_V2_SERVICE_LABEL: env.HIVE_V2_SERVICE_LABEL } : {}),
     ...nodePinEnv(resolveNodePin(dataDir, env, interpreter, true)) };
 }
 

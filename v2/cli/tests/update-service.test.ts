@@ -2,14 +2,15 @@ import "../../core/tests/hostBeeEnv.ts";
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import os, { tmpdir } from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
-import { createServiceManager } from "../../daemon/src/service.ts";
+import { createServiceManager, renderLaunchdPlist, renderSystemdUnit } from "../../daemon/src/service.ts";
 import { nodePinEnv, probeNativeNode, persistNodePin } from "../../core/src/nodeRuntime.ts";
 import { runV2Cli, serviceEnv, serviceExecArgs } from "../src/main.ts";
+import { SCHEMA_VERSION } from "../../core/src/schema.ts";
 
 test("service environment records native pin and drops Electron mode", () => {
   assert.deepEqual(serviceEnv("/data", { PATH: "/bin", ELECTRON_RUN_AS_NODE: "1", HIVE_NODE_PATH: process.execPath }),
@@ -175,5 +176,78 @@ test("hive daemon stop on a scratch data dir signals only that daemon, by its ow
     await exited;
     sb.restore();
     rmSync(daemonHome, { recursive: true, force: true });
+  }
+});
+
+function unitEnvironment(unit: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const match of unit.matchAll(/^Environment="((?:[^"\\]|\\.)*)"$/gm)) {
+    const pair = match[1]!.replaceAll('\\"', '"').replaceAll("\\\\", "\\");
+    const at = pair.indexOf("=");
+    env[pair.slice(0, at)] = pair.slice(at + 1);
+  }
+  return env;
+}
+
+function runtimeFixture(runtimeRoot: string, sha: string, schema?: number): void {
+  const dist = join(runtimeRoot, sha, "dist");
+  mkdirSync(join(dist, "v2"), { recursive: true });
+  writeFileSync(join(dist, "cli.js"), "fixture");
+  writeFileSync(join(dist, "build-identity.json"), JSON.stringify({ schemaVersion: 1, component: "honeybee", version: "0.0.0-dev", packageVersion: "0.0.0", sourceRevision: sha, dirty: false, release: false, target: `${process.platform}-${process.arch}` }));
+  if (schema !== undefined) writeFileSync(join(dist, "v2", "cli.js"), `var SCHEMA_VERSION = ${schema};\n`);
+}
+
+test("service environment carries a custom service label into the unit and the plist, and leaves the default unchanged", () => {
+  const pin = nodePinEnv(probeNativeNode(process.execPath));
+  const custom = serviceEnv("/data", { PATH: "/bin", HIVE_V2_SERVICE_LABEL: "dev.apiary.member.hived", HIVE_NODE_PATH: process.execPath });
+  assert.deepEqual(custom, { HIVE_V2_DATA_DIR: "/data", PATH: "/bin", HIVE_V2_SERVICE_LABEL: "dev.apiary.member.hived", ...pin });
+  const spec = { label: "dev.apiary.member.hived", execArgs: [process.execPath, "v2", "daemon", "run"], logPath: "/data/hived.log", env: custom };
+  assert.equal(unitEnvironment(renderSystemdUnit(spec)).HIVE_V2_SERVICE_LABEL, "dev.apiary.member.hived");
+  assert.match(renderLaunchdPlist(spec), /<key>EnvironmentVariables<\/key>\s*<dict>[\s\S]*<key>HIVE_V2_SERVICE_LABEL<\/key>\s*<string>dev\.apiary\.member\.hived<\/string>[\s\S]*<\/dict>/);
+  const plain = serviceEnv("/data", { PATH: "/bin", HIVE_NODE_PATH: process.execPath });
+  assert.deepEqual(plain, { HIVE_V2_DATA_DIR: "/data", PATH: "/bin", ...pin });
+  const defaultSpec = { ...spec, label: "dev.honeybee.hive.v2", env: plain };
+  assert.doesNotMatch(renderSystemdUnit(defaultSpec), /HIVE_V2_SERVICE_LABEL/);
+  assert.doesNotMatch(renderLaunchdPlist(defaultSpec), /HIVE_V2_SERVICE_LABEL/);
+});
+
+test("daemon install under a custom label writes the label into the unit, and a daemon started from that unit finds its own unit", { skip: process.platform !== "linux" || !existsSync(join(REPO_ROOT, "dist", "v2", "peercred", `${process.platform}-${process.arch}`, "peercred.node")), timeout: 60_000 }, async () => {
+  const sb = serviceSandbox();
+  const runtimeRoot = join(dirname(sb.nodeDir), "runtime");
+  const from = "a".repeat(40), to = "b".repeat(40);
+  runtimeFixture(runtimeRoot, from);
+  runtimeFixture(runtimeRoot, to, SCHEMA_VERSION);
+  symlinkSync(from, join(runtimeRoot, "current"));
+  let daemon: ReturnType<typeof spawn> | null = null;
+  let exited: Promise<number | null> = Promise.resolve(null);
+  let output = "";
+  try {
+    const installed = await cli(["daemon", "install", "--data-dir", sb.nodeDir]);
+    assert.equal(installed.code, 0, installed.err);
+    assert.equal(installed.json.servicePath, join(sb.units, "hb.guard.test.service"));
+    const unitEnv = unitEnvironment(readFileSync(join(sb.units, "hb.guard.test.service"), "utf8"));
+    assert.equal(unitEnv.HIVE_V2_SERVICE_LABEL, "hb.guard.test");
+    assert.equal(unitEnv.HIVE_V2_DATA_DIR, sb.nodeDir);
+    sb.resetCalls();
+    daemon = spawn(process.execPath, [join(REPO_ROOT, "v2", "cli", "src", "bin.ts"), "daemon", "run", "--data-dir", sb.nodeDir], {
+      env: { ...unitEnv, HIVE_V2_SERVICE_DIR: sb.units, HIVE_TEST_REAP_RUNTIMES_ON_SHUTDOWN: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const child = daemon;
+    child.stdout?.on("data", chunk => { output += String(chunk); });
+    child.stderr?.on("data", chunk => { output += String(chunk); });
+    exited = new Promise<number | null>(resolveExit => child.once("exit", code => resolveExit(code)));
+    const record = join(sb.nodeDir, "hived.endpoint.json");
+    for (let i = 0; i < 300 && !existsSync(record); i++) await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
+    assert.ok(existsSync(record), `daemon never published its endpoint record:\n${output}`);
+    const activated = await cli(["runtime", "activate", to, "--data-dir", sb.nodeDir]);
+    assert.equal(activated.code, 0, `${activated.err}\n${JSON.stringify(activated.json)}\n${output}`);
+    assert.deepEqual(activated.json.service, { platform: "systemd", label: "hb.guard.test" });
+    for (let i = 0; i < 100 && !sb.calls().some(line => line.includes("restart")); i++) await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
+    assert.deepEqual(sb.calls(), ["systemctl --user restart --no-block hb.guard.test.service"]);
+  } finally {
+    if (daemon && daemon.exitCode === null) daemon.kill("SIGTERM");
+    await exited;
+    sb.restore();
   }
 });
