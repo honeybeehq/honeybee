@@ -23,8 +23,8 @@ held by the node's daemon:
 
 A bee spawned with `--account <selector>`, `--account auto` or `--account rr`
 (or the `claude-auto` / `codex-rr` shorthand) runs on one account. An account
-selector is the account id or its label. agy accounts are never chosen
-automatically: see [Choosing an agy account](#choosing-an-agy-account).
+selector is the account id or its label. agy also honours Project and Champion
+pins: see [Choosing an agy account](#choosing-an-agy-account).
 
 ## Adding an account and signing in
 
@@ -208,6 +208,19 @@ stdin and stderr. Only the `tools/list` reply is rewritten:
 Every other line passes through unchanged. The filter adds about 25 ms to a
 server's start and about 0.03 ms to a tool call.
 
+agy evicts the largest MCP tools once all servers' tool definitions, skills and
+plugins together pass one shared budget, and over ACP an evicted tool is gone.
+So the filter (and the http bridge below) also limits what a server lists:
+- A server that marks no tools and whose tools total 1,500 bytes or less is
+  listed whole.
+- A server that marks tools with `_meta: {"honeybee/direct": true}` lists those
+  tools directly, up to 11,000 bytes. A server that marks none lists its
+  smallest tools, up to 1,500 bytes. The mark is removed before agy sees it.
+- Every other tool is reached through two tools the filter adds: `tool_search`
+  (`{query}`) answers the best matches with their descriptions and input
+  schemas, within 8,000 bytes, and `tool_call` (`{name, arguments}`) runs one
+  and returns the server's own answer unchanged.
+
 An agy bee also takes `--mcp-config <file>` in Claude's format, the per-bee file
 Apiary writes (daemon capability `agy.mcp_config.v1`). The flag never reaches
 agy. At `session/new`, each entry is handled by type:
@@ -253,6 +266,9 @@ own `--append-system-prompt` values, then the placement note after a move,
 joined by blank lines. The flag is stored in the bee's args, so a revive, a move
 and `swap-account` (which starts a fresh agy session) send it again. An agy that
 does not advertise it gets no `_meta`.
+
+Installed skills go to `.gemini/config/skills/` in each agy account home, where
+agy reads global skills.
 
 The background limits sweep only checks that the account's files are present.
 It never runs agy. `hive account verify <selector>` runs one sign-in check
@@ -354,8 +370,8 @@ holds the turn the same way, but it sets no flag and no limit on the account.
 
 `hive bee swap-account <bee> <agy account>` (`bee.swapAccount`) moves that one
 session. With a held turn, the move claims it and replays the held messages. `bee.swapAccount` to the bee's own account is the
-explicit retry: it resumes the same agy session. `account: "auto"` is refused
-for agy.
+explicit retry: it resumes the same agy session. `account: "auto"` and `"rr"`
+are refused for an agy move.
 
 A move to another account starts a fresh agy session and replays the held
 message, but it does not carry the earlier context (`transcript: "fresh"`),
@@ -427,10 +443,12 @@ held start of an agy bee stored without an account; the message names the
 fix); `agy_native_import_refused` (`account.import` for agy, and
 `account.add --import-existing` that would copy the computer's own agy
 sign-in); `agy_native_unsupported` (`account.add --native` for agy, until
-HON-54); `invalid_request` for `rr` or `auto` on an agy spawn or move. The bee
+HON-54); `invalid_request` for `rr` or `auto` on an agy move
+(`bee.swapAccount`). The bee
 view adds `accountRequired` for an agy bee with no account.
 
-Capabilities: `agy.acp.v1`, `agy.turn_stop.v1`, `agy.account_pin.v1`.
+Capabilities: `agy.acp.v1`, `agy.mcp_config.v1`, `agy.system_prompt.v1`,
+`agy.auto_account.v1`, `agy.turn_stop.v1`, `agy.account_pin.v1`.
 
 Leases of agy accounts are covered under [Leasing](#leasing-accounts-to-other-nodes).
 
