@@ -38,7 +38,7 @@ export type AdapterSignal =
    * ready-for-input has an empty initial turn — its adapter emits `booted`
    * immediately followed by `turn_ended`, landing the store on `idle`.
    */
-  | { kind: "booted"; sessionId?: string }
+  | { kind: "booted"; sessionId?: string; harnessVersion?: string }
   /**
    * `turnId`: the harness-native turn id when the stream carries one (codex
    * turn/started) — needed to interrupt it. `threadId` scopes lifecycle from

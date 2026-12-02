@@ -267,9 +267,11 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
     ...(systemPromptAccepted && opts.systemPromptAppend ? { _meta: { antigravity: { systemPrompt: { append: opts.systemPromptAppend } } } } : {}),
   });
 
+  let harnessVersion: string | undefined;
+
   function configureFrom(index: number, sessionId: string): AdapterSignal[] {
     const step = steps[index];
-    if (!step) return bootedToIdle(sessionId);
+    if (!step) return bootedToIdle(sessionId).map((signal) => (signal.kind === "booted" && harnessVersion !== undefined ? { ...signal, harnessVersion } : signal));
     const [configId, value] = step;
     return [{ kind: "respond", lines: [acpRequest(`${AGY_ACP_CONFIG_PREFIX}${index}:${sessionId}`, "session/set_config_option", { sessionId, configId, value })] }];
   }
@@ -288,6 +290,8 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
     if (row.id === AGY_ACP_INITIALIZE_ID) {
       if (error !== undefined) return acpFailure(error, true);
       systemPromptAccepted = agyAdvertisesSystemPromptAppend(row.result);
+      const reported = asObject(asObject(row.result)?.agentInfo)?.version;
+      if (typeof reported === "string" && reported.length > 0) harnessVersion = reported;
       if (opts.resumeSessionId) {
         const result = asObject(row.result);
         const caps = asObject(result?.agentCapabilities);

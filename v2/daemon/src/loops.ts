@@ -181,6 +181,7 @@ export interface SessionEvidenceLike {
   beeId: string;
   generation: number;
   sessionId: string;
+  harnessVersion?: string;
 }
 
 /** Applied cursor candidate from a generation-scoped runner observation journal. */
@@ -1078,6 +1079,7 @@ export class DaemonCore {
       // another provider's conversation).
       const { applied } = this.store.recordProviderSessionId(ev.beeId, ev.sessionId, ev.generation);
       if (applied) this.log(`session.recorded bee=${ev.beeId} gen=${ev.generation} id=${ev.sessionId}`);
+      if (ev.harnessVersion !== undefined && this.store.recordRuntimeHarnessVersion(ev.beeId, ev.generation, ev.harnessVersion)) this.log(`harness.version bee=${ev.beeId} gen=${ev.generation} version=${ev.harnessVersion}`);
     }
   }
 

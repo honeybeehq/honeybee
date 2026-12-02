@@ -1430,6 +1430,7 @@ export const MAIL_HISTORY_BEE_INDEX_SQL = "CREATE INDEX IF NOT EXISTS mail_histo
 
 export const RUNTIMES_ADDITIVE_COLUMNS: ReadonlyArray<readonly [name: string, ddl: string]> = [
   ["credential_stamp", "credential_stamp TEXT"],
+  ["harness_version", "harness_version TEXT"],
   ["boot_evidence", "boot_evidence TEXT CHECK (boot_evidence IN ('synthetic','real'))"],
 ];
 

@@ -293,6 +293,7 @@ export const AUTH_DEATH_WINDOW_MS = 10 * 60_000;
 
 export interface RuntimeRow {
   credentialStamp?: RuntimeCredentialStamp;
+  harnessVersion?: string;
   beeId: string;
   generation: number;
   state: RuntimeState;

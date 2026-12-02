@@ -1607,6 +1607,7 @@ function mapDaemonLiveRuntime(r: Row): DaemonLiveRuntime {
 function mapRuntime(r: Row): RuntimeRow {
   return {
     ...(r.credential_stamp ? { credentialStamp: JSON.parse(String(r.credential_stamp)) } : {}),
+    ...(typeof r.harness_version === "string" && r.harness_version.length > 0 ? { harnessVersion: r.harness_version } : {}),
     beeId: r.bee_id as string,
     generation: Number(r.generation),
     state: r.state as RuntimeState,
@@ -8674,6 +8675,18 @@ export class CoreStore {
   // -------------------------------------------------------------------------
   // v33 — turns cut off by an authentication failure
   // -------------------------------------------------------------------------
+
+  recordRuntimeHarnessVersion(beeId: string, generation: number, version: string): boolean {
+    const text = version.trim().slice(0, 120);
+    if (text.length === 0) return false;
+    return this.tx(() => {
+      const runtime = this.currentRuntime(beeId);
+      if (!runtime || runtime.generation !== generation || runtime.state === "stopped" || runtime.harnessVersion === text) return false;
+      this.stmt("UPDATE runtimes SET harness_version = ? WHERE bee_id = ? AND generation = ?").run(text, beeId, generation);
+      this.audit("runtime.updated", beeId, { runtime: this.currentRuntime(beeId)! });
+      return true;
+    });
+  }
 
   stampRuntimeCredential(beeId: string, generation: number, stamp: import("./types.ts").RuntimeCredentialStamp): void {
     this.tx(() => {

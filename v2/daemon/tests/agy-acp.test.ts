@@ -125,6 +125,7 @@ test("a live agy ACP bee maps tools, permission requests and usage, interrupts, 
     const boot = stubLog(log);
     assert.deepEqual(boot[0], { argv: ["acp"], autoUpdateDisabled: "true", authMethodEnv: "" }, "an OAuth agy account names no ACP auth method; the competing env is blanked");
     assert.equal(boot.some((m) => m.method === "authenticate"), false, "stored login: no authenticate");
+    await waitFor(async () => (await view(beeId)).runtime?.harnessVersion === "1.5.18" ? true : null, "the runtime row carries the version agy reported at initialize", 10_000);
     const placed = boot.find((m) => "geminiDir" in m) as { geminiDir: string; home: string } | undefined;
     assert.equal(placed?.geminiDir, join(added.account.homePath, ".gemini"), "agy keeps its own files in the account home, named by --gemini-dir");
     assert.notEqual(placed?.home, added.account.homePath, "the session's HOME stays the person's, though the bee's stored env still names the account home as bees started before this change do");

@@ -122,6 +122,7 @@ export interface SessionEvidence {
   beeId: string;
   generation: number;
   sessionId: string;
+  harnessVersion?: string;
 }
 
 export interface UsageEvidence {
@@ -159,6 +160,7 @@ interface Runtime {
   degraded: boolean;
   phase: "booting" | "running" | "idle";
   sessionId: string | null;
+  harnessVersion?: string;
   turnId: string | null;
   turn: TurnTrack;
   quiet: TurnQuiet | null;
@@ -1789,10 +1791,12 @@ export class RuntimeHost implements RuntimeDriver {
       case "booted": {
         this.cfg.onRuntimeReady?.(p.beeId, p.agentPid ?? (p.statusPath ? readRunnerStatus(p.statusPath)?.agentPid : null) ?? null);
         if (signal.sessionId) {
-          if (p.sessionId !== signal.sessionId) {
-            this.sessions.push({ beeId: p.beeId, generation: p.generation, sessionId: signal.sessionId });
+          const versionLearned = signal.harnessVersion !== undefined && p.harnessVersion !== signal.harnessVersion;
+          if (p.sessionId !== signal.sessionId || versionLearned) {
+            this.sessions.push({ beeId: p.beeId, generation: p.generation, sessionId: signal.sessionId, ...(signal.harnessVersion === undefined ? {} : { harnessVersion: signal.harnessVersion }) });
           }
           p.sessionId = signal.sessionId;
+          if (signal.harnessVersion !== undefined) p.harnessVersion = signal.harnessVersion;
         }
         if (p.phase !== "booting") return;
         p.phase = "running";
