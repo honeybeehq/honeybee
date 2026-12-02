@@ -46,7 +46,7 @@ function specFor(): SpawnSpec {
         command: "agy",
         args: ["acp"],
         cwd,
-        env: { ...(process.env as Record<string, string>), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+        env: { ...(process.env as Record<string, string>), AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
       };
     case "claude":
       return {

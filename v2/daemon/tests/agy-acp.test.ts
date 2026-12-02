@@ -29,7 +29,7 @@ test("agy always runs over ACP, with or without the acp subcommand in the bee's 
   assert.deepEqual(acp.args, ["acp", "--add-dir", "/extra"], "print plumbing and lifted flags never reach agy acp");
   assert.equal(acp.model, "gemini-4-neon");
   assert.equal(JSON.parse(acp.adapter!.bootLines()[0]!).method, "initialize");
-  assert.equal(spec.env?.AGY_CLI_DISABLE_AUTO_UPDATE, "1", "the ACP path inherits the agent spec env");
+  assert.equal(spec.env?.AGY_CLI_DISABLE_AUTO_UPDATE, "true", "the ACP path inherits the agent spec env");
 });
 
 test("an agy ACP bee answers permissions from its args, never from the old print-mode plumbing", () => {
@@ -101,7 +101,7 @@ function project(logPath: string): TranscriptProjectedEvent[] {
 test("a live agy ACP bee maps tools, permission requests and usage, interrupts, and resumes its session", { timeout: 180_000 }, async () => {
   const { dir, cleanup } = makeDaemonDir();
   const log = join(dir, "agy-stub.ndjson");
-  const agents = { agy: { ...BUILTIN_AGENTS.agy!, command: wrapper(dir), env: { ...BUILTIN_AGENTS.agy!.env, AGY_STUB_LOG: log } } };
+  const agents = { agy: { ...BUILTIN_AGENTS.agy!, command: wrapper(dir), env: { AGY_CLI_DISABLE_AUTO_UPDATE: "1", AGY_STUB_LOG: log } } };
   const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as { agents?: Record<string, unknown> };
   writeFileSync(join(dir, "config.json"), JSON.stringify({ ...config, agents: { ...config.agents, ...agents } }));
   let daemon: DaemonHandle | null = null;
@@ -123,7 +123,7 @@ test("a live agy ACP bee maps tools, permission requests and usage, interrupts, 
     await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "agy ACP booted to idle", 60_000);
 
     const boot = stubLog(log);
-    assert.deepEqual(boot[0], { argv: ["acp"], autoUpdateDisabled: "1", authMethodEnv: "" }, "an OAuth agy account names no ACP auth method; the competing env is blanked");
+    assert.deepEqual(boot[0], { argv: ["acp"], autoUpdateDisabled: "true", authMethodEnv: "" }, "an OAuth agy account names no ACP auth method; the competing env is blanked");
     assert.equal(boot.some((m) => m.method === "authenticate"), false, "stored login: no authenticate");
     const placed = boot.find((m) => "geminiDir" in m) as { geminiDir: string; home: string } | undefined;
     assert.equal(placed?.geminiDir, join(added.account.homePath, ".gemini"), "agy keeps its own files in the account home, named by --gemini-dir");

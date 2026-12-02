@@ -369,7 +369,7 @@ export function agyAuthUsesOauth(doc: AgyAuthDocument): boolean {
 function agyTerminalLogin(method: "oauth-personal" | "oauth-business"): LoginCliSpec {
   return {
     tty: false,
-    env: { BROWSER: "true", AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+    env: { BROWSER: "true", AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
     cues: { url: AGY_AUTH_URL, prompts: [AGY_CODE_PROMPT], failure: AGY_FAILURE },
     landing: "home_mtime",
     landsAt: AGY_OAUTH_TOKEN_FILE,

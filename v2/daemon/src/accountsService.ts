@@ -678,7 +678,7 @@ export type AgySignInCheck = (env: Record<string, string>) => Promise<AgySignInR
 
 export function defaultAgySignInCheck(command: string, timeoutMs: number): AgySignInCheck {
   return async (env) => {
-    const childEnv = { ...(process.env as Record<string, string>), ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" };
+    const childEnv = { ...(process.env as Record<string, string>), ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
     const resolved = resolveExecutable(command, { env: childEnv })?.path ?? command;
     try {
       await execFileP(resolved, ["models"], { cwd: tmpdir(), env: childEnv, timeout: Math.max(timeoutMs, 30_000), maxBuffer: 1 << 20 });

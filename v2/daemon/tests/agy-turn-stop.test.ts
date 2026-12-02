@@ -624,7 +624,7 @@ test("an agy bee given --append-system-prompt sends it as agy's system prompt on
 
 test("the node.harnesses version probe runs agy --version with agy's auto-update disabled", () => {
   const env = versionProbeEnv(["agy"], { PATH: "/usr/bin" }, "/scratch");
-  assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+  assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
   assert.equal(env.HOME, "/scratch/home");
   assert.equal(versionProbeEnv(["claude"], {}, "/scratch").AGY_CLI_DISABLE_AUTO_UPDATE, undefined);
 });

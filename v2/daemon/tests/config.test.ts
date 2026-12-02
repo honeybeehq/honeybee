@@ -67,7 +67,7 @@ test("config.1: absent file resolves to pure defaults (the file may be absent)",
       command: "agy",
       args: ["acp"],
       adapter: "agy",
-      env: { AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+      env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
     });
     assert.deepEqual(cfg.agents.muse, {
       command: "muse",

@@ -566,7 +566,7 @@ export const BUILTIN_AGENTS: Record<string, AgentSpecConfig> = {
     command: "agy",
     args: ["acp"],
     adapter: "agy",
-    env: { AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+    env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
   },
   claude: {
     command: "claude",

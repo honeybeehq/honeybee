@@ -12,7 +12,7 @@ export function versionProbeEnv(kinds: readonly string[], env: Readonly<Record<s
   for (const name of XDG_DIRS) out[name] = join(scratch, name.toLowerCase());
   for (const name of Object.values(HARNESS_HOME_ENV)) out[name] = home;
   for (const kind of kinds) Object.assign(out, recipeEnvFor(kind, home));
-  if (kinds.includes("agy")) out.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
+  if (kinds.includes("agy")) out.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
   return out;
 }
 

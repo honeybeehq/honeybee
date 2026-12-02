@@ -6238,6 +6238,7 @@ export class HiveDaemon {
       ...beeEnv,
       ...accountEnv,
     };
+    if ((spec.adapter ?? bee.agent) === "agy") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
     return { ...env, ...beeIdentityEnv(bee, this.cfg.dataDir, resolve(this.cfg.socketPath)) };
   }
 
