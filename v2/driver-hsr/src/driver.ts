@@ -882,7 +882,7 @@ export class RuntimeHost implements RuntimeDriver {
     if (!p || p.generation !== generation || p.exited) return null;
     if (p.authFailureSince !== undefined && this.now() - p.authFailureSince >= 30_000) return "host_auth_failed";
     if (body === undefined) return null;
-    const line = p.adapter?.encodeMessage(body, { sessionId: p.sessionId, messageId, deliveryId: deliveryIdOf(p.beeId, p.generation, messageId), turnActive: p.phase === "running", turnId: p.turnId });
+    const line = p.adapter?.encodeMessage(body, { sessionId: p.sessionId, messageId, deliveryId: deliveryIdOf(p.beeId, p.generation, messageId), turnActive: p.phase === "running", turnId: p.turnId, probe: true });
     if (line == null) return null;
     return this.deliveryFrameOversized(p, messageId, line) ? "message_too_large" : null;
   }

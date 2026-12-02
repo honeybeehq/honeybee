@@ -92,6 +92,7 @@ export function deliveryIdOf(beeId: string, generation: number, messageId: numbe
 
 export interface EncodeContext {
   freshTurn?: boolean;
+  probe?: boolean;
   deliveryId?: string;
   /** Provider session/thread id learned from the `booted` signal, if any. */
   sessionId: string | null;
