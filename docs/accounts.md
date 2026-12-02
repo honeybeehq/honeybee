@@ -179,7 +179,8 @@ person's own `HOME`. agy then keeps all of its own files (sign-in, config,
 skills, MCP tool schemas, conversations) in the account home, and everything
 else in the session (git, gh, ssh, package caches, the `hive` command) reads the
 person's home. A bee whose stored environment still names the account home as
-`HOME`, from before this arrangement, runs the same way.
+`HOME`, from before this arrangement, runs the same way. A session with MCP
+servers names a folder of its own in the account home instead; see below.
 
 Honeybee's own account work (the sign-in, the sign-in check, the token refresh)
 still runs agy with `HOME=<account home>`. The four methods are agy's own ACP
@@ -203,69 +204,54 @@ Every agy bee runs `agy acp` (the Agent Client Protocol), whatever its sign-in
 method. Print-mode flags left in older bees' args are dropped. Session logs
 written in print mode still project.
 
-Gemini accepts only a subset of JSON Schema in tool declarations, so one MCP tool
-with, say, an array that has no `items` fails the whole turn with
-`INVALID_ARGUMENT (code 400)`. Every stdio MCP server Honeybee hands agy in
-`session/new` therefore runs behind a small filter started with the daemon's
-node: `node -e <filter> -- <server command> <args>`. The server keeps agy's
-stdin and stderr. Only the `tools/list` reply is rewritten:
-- An array with no `items` gets `items: {}`.
-- Local `$ref`s are inlined.
-- `oneOf` becomes `anyOf`, `allOf` is merged, `const` becomes `enum`, and a
-  type list becomes `nullable` or `anyOf`.
-- Anything outside the Vertex Schema subset (`$schema`, `additionalProperties`,
-  unknown formats, non-string enums, …) is dropped.
-Every other line passes through unchanged. The filter adds about 25 ms to a
-server's start and about 0.03 ms to a tool call.
+agy loads MCP tools on demand for servers listed in its own
+`config/mcp_config.json`: the model reads a tool's definition from a file and
+runs it with agy's `call_mcp_tool`. Servers passed in ACP `session/new` do not
+get this. agy loads all of their tools up front and silently drops the largest
+once tool definitions, skills and plugins together pass one shared budget
+([google-antigravity/antigravity-cli#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530)).
+A tool loaded up front also fails the whole turn with `INVALID_ARGUMENT (code
+400)` when its schema is outside the subset Gemini accepts, such as an array
+with no `items`; a tool loaded on demand does not.
 
-agy evicts the largest MCP tools once all servers' tool definitions, skills and
-plugins together pass one shared budget, and over ACP an evicted tool is gone.
-So the filter (and the http bridge below) also limits what a server lists:
-- A server that marks no tools and whose tools total 1,500 bytes or less is
-  listed whole.
-- A server that marks tools with `_meta: {"honeybee/direct": true}` lists those
-  tools directly, up to 11,000 bytes. A server that marks none lists its
-  smallest tools, up to 1,500 bytes. The mark is removed before agy sees it.
-- Every other tool is reached through two tools the filter adds: `tool_search`
-  (`{query}`) answers the best matches with their descriptions and input
-  schemas, within 8,000 bytes, and `tool_call` (`{name, arguments}`) runs one
-  and returns the server's own answer unchanged.
+So Honeybee hands agy no server in `session/new`. A session with MCP servers
+runs in a folder of its own, `<account home>/.gemini-sessions/<bee id>`, named
+with `--gemini-dir`:
+- Everything in the account's `.gemini` is linked into it, and everything in
+  `.gemini/config` except `mcp_config.json`. Sign-in, conversations, skills and
+  settings stay the account's, so a conversation started in the account's
+  folder resumes in the session's.
+- `config/mcp_config.json` is written for the session (mode `0600`): the
+  servers in the account's own `mcp_config.json`, then the session's, which win
+  a shared name. The account's file is never written.
+- The folder is made again at every start of the session and removed when the
+  bee is deleted. A file agy itself wrote there is kept.
+A session with no MCP servers runs in the account's `.gemini`, as before.
 
-An agy bee also takes `--mcp-config <file>` in Claude's format, the per-bee file
-Apiary writes (daemon capability `agy.mcp_config.v1`). The flag never reaches
-agy. At `session/new`, each entry is handled by type:
-- A stdio entry runs behind the same filter.
-- An `http` entry runs through a small stdio bridge, `node -e <bridge> -- <file> <server name>`,
-  because agy accepts only stdio MCP servers over ACP. The bridge sends each
-  request as a Streamable-HTTP POST, keeps `Mcp-Session-Id` and the protocol
-  version, reads JSON or SSE replies, sanitises `tools/list`, and closes the
-  session when agy goes away.
-- An `sse` entry is refused and logged as `agy.mcp_config.refused`.
-The bridge reads the headers (the token) from the file itself, so they appear in
-no argv, environment, ACP message or log. `${VAR}` in a header is filled in from
-the bridge's environment.
+Two sessions of one account never start at the same moment. agy writes each
+server's tool definitions under the account's shared
+`antigravity-cli/mcp/<server>/` when it starts, and of two sessions starting at
+once one can come up with its tools loaded up front and the largest dropped. So
+a session whose account has another agy session still booting waits for it, at
+most 30 seconds (`runtime.start.held … code=agy_account_starting` in the daemon
+log). Sessions of different accounts do not wait for each other.
 
-The bridge runs on the daemon's own node, `process.execPath`. It connects only
-to a loopback `http` URL (`127.x.x.x`, `localhost` or `[::1]`, without
-credentials), and refuses anything else both when the file is read and inside
-the bridge. It never follows redirects. Every request agy makes gets an answer:
-- a slow server gives `no answer within <ms> ms` (default 10 minutes,
-  `HIVE_AGY_MCP_BRIDGE_TIMEOUT_MS`);
-- a refused or dropped connection gives `request failed (<code>)`;
-- an HTTP error gives `HTTP <status>`;
-- a reply that ends without the answer gives `…without answering this request`;
-- a crash of the bridge itself answers every waiting request before it exits.
+The session's servers are Honeybee's own gateways, as stdio entries, and those
+in `--mcp-config <file>`: the per-bee file Apiary writes, in Claude's format
+(daemon capability `agy.mcp_config.v1`). The flag never reaches agy. Each entry
+is handled by type:
+- A stdio entry (`command`, `args`, `env`) is written as it is.
+- An `http` entry (`url`, `headers`) is written as it is; agy speaks Streamable
+  HTTP itself. The URL must be `http` or `https` without credentials. `${VAR}`
+  in a header is filled in from the session's environment.
+- An `sse` entry, or one that is neither, is refused and logged as
+  `agy.mcp_config.refused`.
+The headers (the token) are in the session's `mcp_config.json` and nowhere
+else: no argv, environment, ACP message or log.
 
-If the server has forgotten the session (`404` after a kernel restart), the
-bridge replays agy's own `initialize` and `notifications/initialized` once and
-retries. On `401` it re-reads the config file once, which picks up a rotated
-token, and retries. A second failure is answered with an error naming the
-reason. Only lines with a `method` count as requests; agy's answers to
-server-initiated requests are passed to the server and never answered by the
-bridge. When agy closes the bridge, it waits at most 3 seconds for calls still
-in flight, closes the session and exits.
-Errors are redacted: the configured header values never appear in them, and an
-unreadable config file is reported without its contents.
+A server may mark a tool with `_meta: {"antigravity/alwaysLoad": true}` to have
+agy load it up front. Marked tools share the budget above: mark more than fit
+and agy drops the largest of them. Their schemas must be ones Gemini accepts.
 
 An agy bee takes `--append-system-prompt <text>` like Claude (daemon capability
 `agy.system_prompt.v1`); it may be repeated. The flag never reaches agy. When
