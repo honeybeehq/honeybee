@@ -6,7 +6,7 @@
  * pinned, deterministic environment (no user global/system config, no hooks).
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { devNull } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { LocalRepoIdentity } from "../../core/src/types.ts";
@@ -318,4 +318,78 @@ export function porcelainStatus(repo: string): string {
 /** Full ref set of a repo (`git for-each-ref`), for bit-identical assertions. */
 export function refSet(repo: string): string {
   return git(repo, ["for-each-ref", "--format=%(refname) %(objectname)"]);
+}
+
+function gitDirOf(spaceDir: string): string | null {
+  const dotGit = join(spaceDir, ".git");
+  try {
+    if (lstatSync(dotGit).isDirectory()) return dotGit;
+    const pointer = readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+    return pointer ? resolve(spaceDir, pointer) : null;
+  } catch {
+    return null;
+  }
+}
+
+function entriesOf(dir: string): Dirent[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+function lockUnder(dir: string, rel: string, depth: number): string | null {
+  for (const entry of entriesOf(dir)) {
+    const path = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.name.endsWith(".lock")) return path;
+    if (entry.isDirectory() && depth > 0) {
+      const found = lockUnder(join(dir, entry.name), path, depth - 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+export function gitWriteInProgress(spaceDir: string): string | null {
+  const gitDir = gitDirOf(spaceDir);
+  if (gitDir == null || !existsSync(gitDir)) return null;
+  for (const entry of entriesOf(gitDir)) {
+    if (entry.name.endsWith(".lock") || entry.name === "gc.pid") return `.git/${entry.name}`;
+  }
+  const refLock = lockUnder(join(gitDir, "refs"), "refs", 16);
+  if (refLock) return `.git/${refLock}`;
+  for (const entry of entriesOf(join(gitDir, "objects"))) {
+    if (entry.name.startsWith("incoming-") || entry.name.endsWith(".lock")) return `.git/objects/${entry.name}`;
+  }
+  for (const entry of entriesOf(join(gitDir, "objects", "pack"))) {
+    if (entry.name.startsWith("tmp_") || entry.name.startsWith(".tmp-") || entry.name.endsWith(".lock")) return `.git/objects/pack/${entry.name}`;
+  }
+  const infoLock = lockUnder(join(gitDir, "objects", "info"), "objects/info", 2);
+  return infoLock ? `.git/${infoLock}` : null;
+}
+
+export function gitLastWrite(spaceDir: string): { path: string; at: number } | null {
+  const gitDir = gitDirOf(spaceDir);
+  if (gitDir == null || !existsSync(gitDir)) return null;
+  let latest: { path: string; at: number } | null = null;
+  const consider = (abs: string, rel: string) => {
+    try {
+      const at = lstatSync(abs).mtimeMs;
+      if (latest == null || at >= latest.at) latest = { path: rel, at };
+    } catch {}
+  };
+  consider(gitDir, ".git");
+  for (const entry of entriesOf(gitDir)) {
+    if (entry.isFile()) consider(join(gitDir, entry.name), `.git/${entry.name}`);
+  }
+  for (const sub of ["refs", "refs/heads", "refs/remotes", "refs/tags", "logs", "logs/refs", "logs/refs/heads", "objects", "objects/pack", "objects/info"]) consider(join(gitDir, sub), `.git/${sub}`);
+  consider(join(gitDir, "logs", "HEAD"), ".git/logs/HEAD");
+  for (const entry of entriesOf(join(gitDir, "objects"))) {
+    if (entry.isDirectory() && entry.name.length === 2) consider(join(gitDir, "objects", entry.name), `.git/objects/${entry.name}`);
+  }
+  for (const entry of entriesOf(join(gitDir, "refs", "remotes"))) {
+    if (entry.isDirectory()) consider(join(gitDir, "refs", "remotes", entry.name), `.git/refs/remotes/${entry.name}`);
+  }
+  return latest;
 }

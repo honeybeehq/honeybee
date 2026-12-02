@@ -40,6 +40,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { BeeRow, CellRow, CoreStore, NodeCapacity, RuntimeRow } from "../../core/src/index.ts";
 import {
   CellDeleteRefused,
+  CellGitActiveError,
   CellHeadMovedError,
   cellEnvRootForCells,
   cellFingerprint,
@@ -264,6 +265,7 @@ function summaryFrom(raw: Record<string, unknown> | null): CellGcPassSummary | n
 
 const TRIM_BLOCKING_REASONS: ReadonlySet<CellGcReason> = new Set([
   "runtime_live",
+  "git_active",
   "op_in_flight",
   "move_in_flight",
   "handoff_in_flight",
@@ -311,6 +313,7 @@ function verdictOf(reason: CellGcReason): CellGcVerdict {
     case "op_in_flight":
     case "move_in_flight":
     case "handoff_in_flight":
+    case "git_active":
     case "already_evicted":
     case "already_removed":
       return "keep";
@@ -352,6 +355,7 @@ export class CellRetentionService {
   private readonly wipBlocked = new Map<string, number>();
   private readonly wipConfirmedForEviction = new Map<string, string>();
   private readonly operatorEvicting = new Set<string>();
+  private passQuiet = false;
   private readonly workBundledForEviction = new Map<string, { record: WorkBundleRecord; fingerprint: string | null }>();
   private readonly wipLastPushAt = new Map<string, number>();
   private readonly wipTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -765,6 +769,15 @@ export class CellRetentionService {
   }
 
   private async pass(opts: { dryRun: boolean; measure?: boolean; kind: CellGcPassKind }): Promise<CellGcResult> {
+    this.passQuiet = opts.kind !== "manual";
+    try {
+      return await this.passNow(opts);
+    } finally {
+      this.passQuiet = false;
+    }
+  }
+
+  private async passNow(opts: { dryRun: boolean; measure?: boolean; kind: CellGcPassKind }): Promise<CellGcResult> {
     const startedAt = this.deps.now();
     const before = this.readDisk();
     try {
@@ -896,6 +909,15 @@ export class CellRetentionService {
    * are never evicted and never forced.
    */
   private async pressurePass(disk: DiskReading): Promise<CellGcResult> {
+    this.passQuiet = true;
+    try {
+      return await this.pressurePassNow(disk);
+    } finally {
+      this.passQuiet = false;
+    }
+  }
+
+  private async pressurePassNow(disk: DiskReading): Promise<CellGcResult> {
     const startedAt = this.deps.now();
     const policy = this.deps.policy;
     const idleAfter = policy.pressureIdleAfterMs;
@@ -1265,6 +1287,11 @@ export class CellRetentionService {
     if (this.deps.opInFlight(c.cell.id) || (this.operatorEvicting.has(c.cell.id) && !operator)) return "op_in_flight";
     if (c.bee?.activeMoveId) return "move_in_flight";
     if (c.bee?.activeHandoffId) return "handoff_in_flight";
+    const active = inspection.gitWrite ?? (this.passQuiet && !operator && inspection.gitLastWrite != null && inspection.gitLastWrite.at > now - policy.gitQuietMs ? inspection.gitLastWrite.path : null);
+    if (active != null) {
+      this.deps.log(`cell.retention.git_active cell=${c.cell.id} bee=${c.beeId} path=${active}`);
+      return "git_active";
+    }
     const report = inspection.report;
     const wipCovers = policy.evictionRequiresWip && c.cell.state === "active" && inspection.dirtySubmodules.length === 0;
     const work = inspection.work;
@@ -1446,7 +1473,7 @@ export class CellRetentionService {
     if (gate === "absent") return { outcome: { ...refused().outcome, status: "absent", reason: null }, item };
     if (!(await this.wipGate(item))) return refused();
     if (!(await this.workGate(item))) return refused();
-    return { outcome: this.applyOne(item), item };
+    return { outcome: this.applyOne(item, false), item };
   }
 
   /** The eviction will save a work bundle: policy on, an active Cell, work present, nothing a bundle cannot carry (populated dirty submodules, a stash, an unknown origin, a refusal). */
@@ -1867,7 +1894,7 @@ export class CellRetentionService {
   }
 
   /** One eviction, preconditions re-checked synchronously at the moment of the rename. */
-  private applyOne(item: CellGcItem): CellGcOutcome {
+  private applyOne(item: CellGcItem, quiet = this.passQuiet): CellGcOutcome {
     const store = this.deps.store();
     const outcome = (status: CellGcOutcome["status"], reason: string | null, envFiles: string[] = [], keptPaths: string[] = []): CellGcOutcome => ({
       cellId: item.cellId, beeId: item.beeId, wrapperDir: item.wrapperDir, status, reason, bytes: item.bytes, envFiles, keptPaths,
@@ -1903,6 +1930,7 @@ export class CellRetentionService {
     const workBundle = bundled == null ? null : { sha: bundled.record.work?.sha ?? null, bytes: bundled.record.bundleBytes, commits: bundled.record.commits, paths: bundled.record.paths };
     try {
       const parked = evictCellWrapper(this.deps.cellsRoot, item.wrapperDir, {
+        quietSince: quiet ? this.deps.now() - this.deps.policy.gitQuietMs : null,
         force: wipConfirmed,
         covered: bundled != null ? item.report : null,
         expectedHead: item.head,
@@ -1938,6 +1966,10 @@ export class CellRetentionService {
       if (bundled != null) this.dropWork(cell.id, "park_failed");
       if (err instanceof CellDeleteRefused) return outcome("refused", "dirty");
       if (err instanceof CellHeadMovedError) return outcome("refused", "head_moved");
+      if (err instanceof CellGitActiveError) {
+        this.deps.log(`cell.retention.git_active cell=${cell.id} bee=${item.beeId} path=${err.path}`);
+        return outcome("refused", "git_active");
+      }
       const detail = err instanceof Error ? err.message : String(err);
       this.deps.log(`cell.retention.failed cell=${cell.id} bee=${item.beeId} err=${JSON.stringify(detail)}`);
       return outcome("failed", detail);

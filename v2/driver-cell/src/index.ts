@@ -35,6 +35,7 @@ export {
 export { landingTargets, unlandedCommitsByTip, type LandingReceipt, type UnlandedCommit } from "./landed.ts";
 export { DEFAULT_LEFTOVER_PATTERNS, isLeftoverPath, leftoverTopLevels, matchesLeftoverPattern, partitionLeftovers, validLeftoverPattern } from "./leftovers.ts";
 export {
+  CellGitActiveError,
   CellHeadMovedError,
   DEFAULT_TRIM_PATTERNS,
   EVICTING_DIR,

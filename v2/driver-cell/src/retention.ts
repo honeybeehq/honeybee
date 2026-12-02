@@ -34,7 +34,7 @@
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, opendirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { GitError, revParse, tryGit } from "./git.ts";
+import { GitError, gitLastWrite, gitWriteInProgress, revParse, tryGit } from "./git.ts";
 import { DEFAULT_TRIM_PATTERNS } from "./trimPatterns.ts";
 import { DEFAULT_LEFTOVER_PATTERNS, isLeftoverPath } from "./leftovers.ts";
 import { CELL_SPACE_DIRECTORY, looksLikeCellWrapper } from "./layout.ts";
@@ -84,6 +84,8 @@ export interface CellWrapperInspection {
   fingerprint: string | null;
   /** Fastest wall-clock cost of this inspection, for pass telemetry. */
   elapsedMs: number;
+  gitWrite?: string | null;
+  gitLastWrite?: { path: string; at: number } | null;
 }
 
 export interface PathBytes {
@@ -741,7 +743,7 @@ export function inspectCellWrapper(
     return { path, bytes: measured.bytes, sharedBytes: measured.sharedBytes };
   });
   const bytes = measure ? measureDirectoryBytes(target) : null;
-  return { wrapperDir: target, envFiles: ignored.env, present: true, provisioned, head, report, dirtySubmodules, workingTree: provisioned ? workingTree : null, headUnlanded, work, bytes, trim: sized(ignored.trim), install: sized(ignored.install), keep: sized(ignored.keep), disposable: sized(ignored.disposable), fingerprint: cellFingerprint(spaceDir), elapsedMs: Date.now() - started };
+  return { wrapperDir: target, envFiles: ignored.env, present: true, provisioned, head, report, dirtySubmodules, workingTree: provisioned ? workingTree : null, headUnlanded, work, bytes, trim: sized(ignored.trim), install: sized(ignored.install), keep: sized(ignored.keep), disposable: sized(ignored.disposable), fingerprint: cellFingerprint(spaceDir), elapsedMs: Date.now() - started, gitWrite: provisioned ? gitWriteInProgress(spaceDir) : null, gitLastWrite: provisioned ? gitLastWrite(spaceDir) : null };
 }
 
 /**
@@ -784,6 +786,23 @@ export interface EvictResult {
   keptPaths: string[];
 }
 
+export class CellGitActiveError extends Error {
+  readonly path: string;
+  constructor(wrapperDir: string, path: string) {
+    super(`cell ${wrapperDir} has a git write in progress (${path}); refusing to evict it`);
+    this.name = "CellGitActiveError";
+    this.path = path;
+  }
+}
+
+export function gitActivity(spaceDir: string, quietSince: number | null): string | null {
+  const writing = gitWriteInProgress(spaceDir);
+  if (writing != null) return writing;
+  if (quietSince == null) return null;
+  const last = gitLastWrite(spaceDir);
+  return last != null && last.at > quietSince ? last.path : null;
+}
+
 export class CellHeadMovedError extends Error {
   constructor(wrapperDir: string, expected: string | null, actual: string | null) {
     super(`cell ${wrapperDir} HEAD is ${actual ?? "none"}, planned ${expected ?? "none"}; refusing to evict a Cell that changed since planning`);
@@ -802,7 +821,7 @@ export class CellHeadMovedError extends Error {
 export function evictCellWrapper(
   cellsRoot: string,
   wrapperDir: string,
-  opts: { force?: boolean; expectedHead?: string | null; now?: () => number; trimPatterns?: readonly string[]; leftoverPatterns?: readonly string[]; receipts?: readonly LandingReceipt[]; upstream?: UpstreamRef | null; covered?: DirtyReport | null } = {},
+  opts: { force?: boolean; expectedHead?: string | null; now?: () => number; trimPatterns?: readonly string[]; leftoverPatterns?: readonly string[]; receipts?: readonly LandingReceipt[]; upstream?: UpstreamRef | null; covered?: DirtyReport | null; quietSince?: number | null } = {},
 ): EvictResult | null {
   const target = resolve(wrapperDir);
   if (!existsSync(target)) return null;
@@ -821,11 +840,15 @@ export function evictCellWrapper(
   if (opts.expectedHead !== undefined && head !== opts.expectedHead) {
     throw new CellHeadMovedError(target, opts.expectedHead, head);
   }
+  const active = gitActivity(spaceDir, opts.quietSince ?? null);
+  if (active != null) throw new CellGitActiveError(target, active);
   const ignored = classifyIgnored(spaceDir, opts.trimPatterns ?? DEFAULT_TRIM_PATTERNS, opts.leftoverPatterns ?? DEFAULT_LEFTOVER_PATTERNS);
   const envFiles = preserveEnvFiles(root, spaceDir, ignored.env);
   const keptPaths = preserveKeptPaths(root, spaceDir, ignored.keep);
   const parkedDir = join(root, EVICTING_DIR, `${basename(target)}.${(opts.now ?? Date.now)()}.${process.pid}`);
   try {
+    const stillActive = gitActivity(spaceDir, opts.quietSince ?? null);
+    if (stillActive != null) throw new CellGitActiveError(target, stillActive);
     mkdirSync(dirname(parkedDir), { recursive: true });
     renameSync(target, parkedDir);
   } catch (err) {

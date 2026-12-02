@@ -2825,6 +2825,7 @@ export const CELL_GC_REASONS = [
   "work_unbundleable",
   "work_bundle_failed",
   "operator",
+  "git_active",
 ] as const;
 export type CellGcReason = (typeof CELL_GC_REASONS)[number];
 

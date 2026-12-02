@@ -9,7 +9,9 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -215,7 +217,7 @@ test("cell-retention.2: cell.evict on one bee — dirty work is saved before the
 });
 
 test("cell-retention.3: the automatic pass runs on its interval and evicts a clean stopped Cell past the age floor", { timeout: 180_000 }, async () => {
-  const rig = makeRig({ enabled: true, stoppedAfterDays: 0, archivedAfterDays: 0, intervalHours: 200 / 3_600_000 });
+  const rig = makeRig({ enabled: true, stoppedAfterDays: 0, archivedAfterDays: 0, intervalHours: 200 / 3_600_000, gitQuietMinutes: 0 });
   let daemon: DaemonHandle | null = null;
   try {
     // A pass may run before slow Cell startup/stop completes. Keep periodic
@@ -443,6 +445,104 @@ test("cell-retention.7: a restart inside the interval runs no boot pass and stil
     assert.equal(logged("cell.retention.pass kind=scheduled").length, 1, "the restart bought no pass");
     assert.equal(logged("cell.retention.plan").filter((line) => line.includes("kind=scheduled")).length, 1);
   } finally {
+    await daemon?.stop();
+    rig.cleanup();
+  }
+});
+
+const STALLED_UPLOAD_PACK = join(here, "fixtures", "stalled-upload-pack.mjs");
+const GIT_ENV = { ...process.env, GIT_AUTHOR_NAME: "cell-bee", GIT_AUTHOR_EMAIL: "bee@hive.invalid", GIT_COMMITTER_NAME: "cell-bee", GIT_COMMITTER_EMAIL: "bee@hive.invalid", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+
+function backdate(path: string, at: Date): void {
+  for (const entry of readdirSync(path, { withFileTypes: true })) {
+    const child = join(path, entry.name);
+    if (entry.isDirectory()) backdate(child, at);
+    utimesSync(child, at, at);
+  }
+  utimesSync(path, at, at);
+}
+
+function startGit(cwd: string, args: string[], env: Record<string, string | undefined> = {}): { done: Promise<number | null>; stop: () => void } {
+  const child = spawn("git", args, { cwd, env: { ...GIT_ENV, ...env }, stdio: "ignore", detached: true });
+  const done = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
+  return {
+    done,
+    stop: () => {
+      if (child.exitCode != null || child.signalCode != null || child.pid == null) return;
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {}
+    },
+  };
+}
+
+test("cell-retention.8 (HON-59): a Cell with a commit or a fetch in progress is not evicted by the scheduled pass or by cell.evict; once git is done the work is evicted and comes back", { timeout: 240_000 }, async () => {
+  const rig = makeRig({ enabled: true, stoppedAfterDays: 0, archivedAfterDays: 0, intervalHours: 200 / 3_600_000 });
+  const release = join(dirname(rig.cellsRoot), "release");
+  const started: Array<ReturnType<typeof startGit>> = [];
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(rig.dir, { env: { HIVE_TEST_RETENTION_INITIAL_DELAY_MS: "1500" } });
+    const client = await daemon.client();
+    const committing = await spawnIdle(client, "committing", rig.origin.repo);
+    const fetching = await spawnIdle(client, "fetching", rig.origin.repo);
+    const commitSpace = committing.view.bee!.cwd;
+    const fetchSpace = fetching.view.bee!.cwd;
+    for (let i = 0; i < 150; i += 1) writeFileSync(join(rig.origin.repo, `blob-${i}.bin`), randomBytes(4096));
+    g(rig.origin.repo, ["add", "-A"]);
+    g(rig.origin.repo, ["commit", "-q", "-m", "a pack bigger than one pkt-line"]);
+    const originTip = g(rig.origin.repo, ["rev-parse", "HEAD"]);
+
+    writeFileSync(join(commitSpace, "feature.ts"), "export const feature = true;\n");
+    g(commitSpace, ["add", "feature.ts"]);
+    const hourAgo = new Date(Date.now() - 3_600_000);
+    backdate(join(commitSpace, ".git"), hourAgo);
+    backdate(join(fetchSpace, ".git"), hourAgo);
+    const commit = startGit(commitSpace, ["commit", "-q"], { GIT_EDITOR: `sh -c 'while [ ! -f "${release}" ]; do sleep 0.1; done; echo "made while retention ran" > "$1"' --` });
+    started.push(commit);
+    const fetch = startGit(fetchSpace, ["fetch", "-q", "--upload-pack", `"${process.execPath}" "${STALLED_UPLOAD_PACK}" "${release}"`, rig.origin.repo, "main"]);
+    started.push(fetch);
+    await waitFor(() => existsSync(join(commitSpace, ".git", "COMMIT_EDITMSG")), "the commit is waiting on its editor", 30_000);
+    await waitFor(() => readdirSync(join(fetchSpace, ".git", "objects", "pack")).some((n) => n.startsWith("tmp_")), "the fetch is writing its pack", 30_000);
+
+    await stopped(client, committing.beeId);
+    await stopped(client, fetching.beeId);
+    const log = () => readFileSync(join(rig.dir, "hived.log"), "utf8");
+    const passes = () => (log().match(/cell\.retention\.pass kind=scheduled/g) ?? []).length;
+    const before = passes();
+    await waitFor(() => passes() >= before + 3, "three scheduled passes over the stopped Cells", 60_000);
+    for (const bee of [committing, fetching]) assert.equal((await client.request<ViewResult>("view", { beeId: bee.beeId })).cell?.state, "active", bee.view.bee!.name);
+    assert.equal(existsSync(join(commitSpace, ".git", "COMMIT_EDITMSG")), true);
+    assert.match(log(), new RegExp(`cell\\.retention\\.git_active cell=${committing.view.cell!.id} .*path=\\.git/`));
+    assert.match(log(), new RegExp(`cell\\.retention\\.git_active cell=${fetching.view.cell!.id} .*path=\\.git/objects/pack/tmp_`));
+    await waitFor(async () => {
+      const refused = await client.request<CellEvictResult>("cell.evict", { beeId: fetching.beeId }, 120_000);
+      assert.equal(refused.status, "refused", JSON.stringify(refused));
+      assert.ok(refused.reason === "git_active" || refused.reason === "op_in_flight", JSON.stringify(refused));
+      return refused.reason === "git_active";
+    }, "cell.evict refuses the fetching Cell as git_active", 30_000, 100);
+
+    writeFileSync(release, "");
+    assert.equal(await commit.done, 0, "the commit finished in its Cell");
+    assert.equal(await fetch.done, 0, "the fetch finished in its Cell");
+    assert.equal(g(commitSpace, ["log", "-1", "--format=%s"]), "made while retention ran");
+    assert.equal(g(fetchSpace, ["rev-parse", "FETCH_HEAD"]), originTip);
+    const madeSha = g(commitSpace, ["rev-parse", "HEAD"]);
+    for (const bee of [committing, fetching]) {
+      await waitFor(async () => {
+        const result = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId }, 120_000);
+        if (result.status === "refused") assert.ok(result.reason === "git_active" || result.reason === "op_in_flight", `${bee.view.bee!.name}: ${JSON.stringify(result)}`);
+        return result.status === "evicted";
+      }, `${bee.view.bee!.name} evicted once git is quiet`, 60_000, 500);
+    }
+    assert.equal(existsSync(dirname(commitSpace)), false);
+    const sent = await client.request<SendRpcResult>("send", { beeId: committing.beeId, body: "back" });
+    await waitFor(async () => (await client.request<MailboxResult>("mailbox", { beeId: committing.beeId })).messages.find((m) => m.id === sent.messageId)?.deliveredAt != null, "revived", 90_000);
+    assert.equal(g(commitSpace, ["rev-parse", "HEAD"]), madeSha, "the commit made during the pass came back");
+  } finally {
+    writeFileSync(release, "");
+    for (const git of started) await Promise.race([git.done, new Promise((r) => setTimeout(r, 5_000))]);
+    for (const git of started) git.stop();
     await daemon?.stop();
     rig.cleanup();
   }

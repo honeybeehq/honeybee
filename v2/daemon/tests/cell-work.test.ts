@@ -483,7 +483,7 @@ function assertThreeKindsBack(space: string, commit: string): void {
   assert.equal(g(space, ["ls-files", "--others", "--exclude-standard"]), "notes.md");
 }
 
-const PRESSURE_ONLY = { enabled: true, archivedAfterDays: 30, stoppedAfterDays: null, trimAfterHours: null, fetchUpstream: false, minFreePercent: null, pressureIdleAfterDays: 30, budgetEnforce: true };
+const PRESSURE_ONLY = { enabled: true, archivedAfterDays: 30, stoppedAfterDays: null, trimAfterHours: null, fetchUpstream: false, minFreePercent: null, pressureIdleAfterDays: 30, budgetEnforce: true, gitQuietMinutes: 0 };
 
 test("cell-work.7 (HON-58): under disk pressure an unpushed commit, a tracked modification and an untracked file are bundled before the checkout goes, and a message brings all three back", { timeout: 300_000 }, async () => {
   const rig = makeRig(PRESSURE_ONLY);
