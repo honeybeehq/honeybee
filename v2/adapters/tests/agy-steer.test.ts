@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { AGY_OPEN_PROMPT_LIMIT, agyAcpAdapter, agySteerRefused } from "../src/agy.ts";
+import { AGY_ACP_PROMPT_LIMIT, AGY_OPEN_PROMPT_LIMIT, AGY_STEER_HELD_TEXT, agyAcpAdapter, agySteerRefused, isAgyCheckpointState } from "../src/agy.ts";
 import type { AdapterSignal, HarnessAdapter } from "../src/types.ts";
+import type { TranscriptProjectedEvent } from "../src/transcript.ts";
+import { createTranscriptProjector, restoreTranscriptProjector } from "../src/transcripts.ts";
+import { checkpointVerifiedProjector } from "./checkpoint-helpers.ts";
 
 const j = (value: unknown): string => JSON.stringify(value);
 const LIVE = readFileSync(new URL("./fixtures/agy-acp-steer-live.jsonl", import.meta.url), "utf8").split("\n").filter(Boolean);
@@ -217,4 +220,125 @@ test("agy keeps a bounded record of prompts awaiting an answer", () => {
   for (let messageId = 1; messageId <= AGY_OPEN_PROMPT_LIMIT + 5; messageId++) adapter.encodeMessage("x", { ...ctx, messageId, turnActive: true });
   const last = 1000 + AGY_OPEN_PROMPT_LIMIT + 5;
   assert.deepEqual(adapter.parseLine(j({ jsonrpc: "2.0", id: last, result: { stopReason: "end_turn" } })).at(-1), { kind: "turn_ended" });
+});
+
+function projected(lines: string[]): TranscriptProjectedEvent[] {
+  const projector = checkpointVerifiedProjector("agy");
+  return [...lines.flatMap((line) => projector.pushLine(line)), ...projector.flush()];
+}
+
+function shown(events: TranscriptProjectedEvent[]): string[] {
+  return events.flatMap((event) => event.kind === "message" ? [`${event.role}:${event.text}`]
+    : event.kind === "tool_call" ? [`tool:${event.name}`]
+      : event.kind === "turn_start" || event.kind === "turn_end" || event.kind === "token_usage" || event.kind === "interrupt" ? [event.kind] : []);
+}
+
+test("real agy 1.5.21 steer projects as one turn: the steer is a user message inside it, shown once, before the step it changed", () => {
+  const events = projected(liveScenario(1001, 1002));
+  const kinds = shown(events).filter((entry) => !entry.startsWith("system:") && !entry.startsWith("assistant:"));
+  assert.deepEqual(kinds, [
+    "turn_start",
+    "user:Run these shell commands one at a time, each as its own separate command tool call, waiting for each to finish before starting the next: `sleep 4; echo step-1`, `sleep 4; echo step-2`, `sleep 4; echo step-3`, `sleep 4; echo step-4`. Do not combine them. When all are done, reply with the single word DONE.",
+    "tool:sleep 4; echo step-1",
+    "user:New instruction while you work: before your next step, run the shell command `echo steer-received` as its own tool call, then continue the remaining steps, and make your final reply the word PINEAPPLE instead of DONE.",
+    "token_usage",
+    "tool:echo steer-received",
+    "tool:sleep 4; echo step-2",
+    "tool:sleep 4; echo step-3",
+    "tool:sleep 4; echo step-4",
+    "token_usage",
+    "turn_end",
+  ]);
+  assert.equal(shown(events).at(-3), "assistant:PINEAPPLE");
+  assert.equal(shown(events).some((entry) => entry.startsWith("system:agy error")), false);
+  const usage = events.flatMap((event) => event.kind === "token_usage" ? [event.usage] : []);
+  assert.deepEqual(usage, [
+    { input: 9970, output: 197, cacheRead: 0, cacheWrite: 0, reasoning: 148, total: 10167 },
+    { input: 11402, output: 396, cacheRead: 42467, cacheWrite: 0, reasoning: 202, total: 54265 },
+  ], "the early reply's usage and the steer's usage are both reported");
+  assert.deepEqual(events.flatMap((event) => event.kind === "token_usage" ? [event.providerTurnId] : []), ["agy-prompt-1001", "agy-prompt-1002"], "each is named by its prompt, so a tally adds them instead of taking the larger");
+  assert.deepEqual(events.at(-1), { kind: "turn_end", ts: null, finishReason: "end_turn" });
+});
+
+test("real agy 1.5.21 refused steer projects without an agy error: a note where agy refused it, the message once, its turn when it is sent again", () => {
+  const lines = liveScenario(3001, 3001);
+  const steer = lines.find((line) => (JSON.parse(line) as Row).method === "session/prompt" && promptId(JSON.parse(line) as Row) === 3002)!;
+  const events = projected([
+    ...lines,
+    steer,
+    j({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "f1217ea9-28bd-4f59-969a-974d94634bdc", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "DONE PINEAPPLE" } } } }),
+    j({ jsonrpc: "2.0", id: 3002, result: { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } } }),
+  ]);
+  const entries = shown(events).filter((entry) => !entry.startsWith("system:Permission"));
+  assert.deepEqual(entries, [
+    "turn_start",
+    "user:Run the shell command `echo permission-probe > probe.txt` as a tool call, then reply with the single word DONE.",
+    "tool:echo permission-probe > probe.txt",
+    "user:Also end your reply with the word PINEAPPLE.",
+    `system:${AGY_STEER_HELD_TEXT}`,
+    "assistant:DONE",
+    "token_usage",
+    "turn_end",
+    "turn_start",
+    "assistant:DONE PINEAPPLE",
+    "token_usage",
+    "turn_end",
+  ]);
+  assert.equal(events.some((event) => event.kind === "turn_end" && event.interrupted === true), false, "a refusal is not an interrupted turn");
+});
+
+test("real agy 1.5.21 cancel projects the refused prompt as held, the cancelled turn as interrupted and the next prompt as its own turn", () => {
+  const entries = shown(projected(liveScenario(2001, 2003))).filter((entry) => !entry.startsWith("system:Permission") && !entry.startsWith("tool:"));
+  assert.deepEqual(entries, [
+    "turn_start",
+    "user:Run these shell commands one at a time, each as its own separate command tool call, waiting for each to finish before starting the next: `sleep 4; echo step-1`, `sleep 4; echo step-2`, `sleep 4; echo step-3`. Do not combine them. When all are done, reply with the single word DONE.",
+    "user:Reply with the single word AFTERCANCEL.",
+    `system:${AGY_STEER_HELD_TEXT}`,
+    "token_usage",
+    "interrupt",
+    "turn_end",
+    "turn_start",
+    "user:Reply with the single word SETTLED.",
+    "assistant:SETTLED",
+    "token_usage",
+    "turn_end",
+  ]);
+});
+
+test("agy projection: a prompt left open by a process that died does not make the next process's first prompt a steer", () => {
+  const prompt = (id: number, text: string) => j({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId: "s", prompt: [{ type: "text", text }] } });
+  const initialize = j({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+  const events = projected([initialize, prompt(1001, "cut off"), initialize, prompt(1002, "after restart"), j({ jsonrpc: "2.0", id: 1002, result: { stopReason: "end_turn" } })]);
+  assert.deepEqual(shown(events), ["turn_start", "user:cut off", "turn_start", "user:after restart", "turn_end"]);
+});
+
+test("agy checkpoints: prompts awaiting an answer are kept only while there are any, restore mid-steer, and stay bounded", () => {
+  const prompt = (id: number, text: string) => j({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId: "s", prompt: [{ type: "text", text }] } });
+  const answered = (id: number) => j({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+  const acpState = (projector: ReturnType<typeof createTranscriptProjector>) => (projector.checkpoint().state as { acp: Record<string, unknown> }).acp;
+  const projector = createTranscriptProjector("agy");
+  projector.pushLine(prompt(1001, "go"));
+  projector.pushLine(prompt(1002, "steer"));
+  projector.pushLine(j({ jsonrpc: "2.0", id: 1003, method: "session/prompt", params: { sessionId: "s", prompt: [{ type: "text", text: "refused" }] } }));
+  projector.pushLine(j({ jsonrpc: "2.0", id: 1003, error: { code: -32603, message: PERMISSION_REFUSAL } }));
+  assert.deepEqual([acpState(projector).turnPrompts, acpState(projector).refusedPrompts], [[1001, 1002], [1003]]);
+  const restored = restoreTranscriptProjector("agy", JSON.parse(j(projector.checkpoint())));
+  assert.equal(restored.ok, true);
+  if (!restored.ok) return;
+  assert.deepEqual(restored.projector.pushLine(answered(1001)), [], "after a restore the early reply is still passed over");
+  assert.deepEqual(restored.projector.pushLine(answered(1002)).map((event) => event.kind), ["turn_end"]);
+  assert.deepEqual(restored.projector.pushLine(prompt(1003, "refused")).map((event) => event.kind), ["turn_start"], "the re-sent message is not shown twice");
+  restored.projector.pushLine(answered(1003));
+  const settled = acpState(restored.projector);
+  assert.equal("turnPrompts" in settled || "refusedPrompts" in settled, false, "a settled session's checkpoint has the shape it had before steering");
+  assert.equal(isAgyCheckpointState(restored.projector.checkpoint().state), true);
+
+  const base = projector.checkpoint().state as { acp: Record<string, unknown> };
+  for (const bad of [[], [1.5], [1001, 1001], Array.from({ length: AGY_ACP_PROMPT_LIMIT + 1 }, (_, i) => 2000 + i), "1001"]) {
+    assert.equal(isAgyCheckpointState({ ...base, acp: { ...base.acp, turnPrompts: bad } }), false, j(bad));
+  }
+  const many = createTranscriptProjector("agy");
+  for (let id = 1; id <= AGY_ACP_PROMPT_LIMIT + 5; id++) many.pushLine(prompt(1000 + id, "x"));
+  assert.equal((acpState(many).turnPrompts as number[]).length, AGY_ACP_PROMPT_LIMIT);
+  assert.equal(isAgyCheckpointState(many.checkpoint().state), true);
 });

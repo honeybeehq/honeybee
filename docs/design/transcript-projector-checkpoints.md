@@ -108,3 +108,18 @@ can emit again. A thread change clears the sets. Restore rejects sets over the l
 the projection and state version bumps fence the former unbounded behavior and schema.
 Tests exercise all three sets at capacity, eviction immediately after restore, repeated
 identities on both sides of the window, and assistant fragments emitted by `flush()`.
+
+Agy over ACP keeps the ids of the prompts written in the turn in progress
+(`acp.turnPrompts`) and of the steers agy refused that Honeybee will write again
+(`acp.refusedPrompts`), at most 64 each, oldest evicted first. agy answers an
+earlier prompt with `end_turn` the moment it accepts a steer, so only the reply
+of the turn's last prompt is a turn end: an earlier reply projects its token usage
+and nothing else, a steer projects as a user message without a turn start, a
+refused steer as a system note, and its re-send without repeating the message.
+In a steered turn each prompt's usage carries `providerTurnId: agy-prompt-<id>`,
+so a tally adds them; a turn with one prompt projects its usage as before.
+An `initialize` line (a new agy process) clears both lists. Both fields are
+optional and written only while they hold an id. This change did not bump either
+version: a log written before it never has two prompts open at once, so it
+projects exactly as before, and a checkpoint without the fields restores. An
+older build rejects a checkpoint that carries them and replays the log prefix.

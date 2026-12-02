@@ -215,7 +215,10 @@ first: `session/cancel`, then the message as a new prompt once the cancelled
 prompt has answered; nothing is written while the cancel is in flight. agy
 refuses a steer while the running prompt is being cancelled or waits on a
 permission or question answer. Honeybee keeps a refused steer and writes it
-again when the running prompt answers. This record of written prompts lives in
+again when the running prompt answers. In the transcript a steer is a user
+message inside the running turn, agy's early reply adds its token usage without
+ending the turn, and a refused steer shows a note where agy refused it and is
+not repeated when it is written again. This record of written prompts lives in
 the daemon's memory: after a daemon restart in the middle of a steered turn the
 bee may show idle for a moment at agy's early reply, and a steer refused just
 before the restart is not written again.

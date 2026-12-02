@@ -547,9 +547,18 @@ interface AgyAcpCheckpointState {
   effort: string | null;
   contextWindow: number | null;
   permissions: Array<[string, AgyAcpPermission]>;
+  turnPrompts?: number[];
+  refusedPrompts?: number[];
 }
 
 export const AGY_ACP_PERMISSION_LIMIT = 64;
+export const AGY_ACP_PROMPT_LIMIT = 64;
+export const AGY_STEER_HELD_TEXT = "agy did not take this message during its turn; it is sent again when the turn ends";
+
+function isAgyAcpPromptIds(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0 && value.length <= AGY_ACP_PROMPT_LIMIT
+    && value.every((id) => Number.isSafeInteger(id)) && new Set(value).size === value.length;
+}
 
 function isAgyAcpPermission(value: unknown): boolean {
   const v = asObject(value);
@@ -560,12 +569,15 @@ function isAgyAcpPermission(value: unknown): boolean {
 }
 
 function isAgyAcpCheckpointState(value: unknown): boolean {
-  return checkpointRecord(value, {
+  const v = asObject(value);
+  return !!v && checkpointRecord(v, {
     stream: isGrokCheckpointState,
     model: checkpointNullable(checkpointString),
     effort: checkpointNullable(checkpointString),
     contextWindow: checkpointNullable(checkpointNumber),
     permissions: (entries) => Array.isArray(entries) && entries.length <= AGY_ACP_PERMISSION_LIMIT && checkpointEntries(isAgyAcpPermission)(entries),
+    ...(Object.hasOwn(v, "turnPrompts") ? { turnPrompts: isAgyAcpPromptIds } : {}),
+    ...(Object.hasOwn(v, "refusedPrompts") ? { refusedPrompts: isAgyAcpPromptIds } : {}),
   });
 }
 
@@ -605,6 +617,20 @@ function createAgyAcpProjection(restored?: AgyAcpCheckpointState): AgyAcpProject
   let effort = restored?.effort ?? null;
   let contextWindow = restored?.contextWindow ?? null;
   const permissions = new Map<string, AgyAcpPermission>(restored?.permissions);
+  const turnPrompts: number[] = [...(restored?.turnPrompts ?? [])];
+  const refusedPrompts: number[] = [...(restored?.refusedPrompts ?? [])];
+
+  function forgetPrompt(ids: number[], id: number): boolean {
+    const at = ids.indexOf(id);
+    if (at >= 0) ids.splice(at, 1);
+    return at >= 0;
+  }
+
+  function rememberPrompt(ids: number[], id: number): void {
+    forgetPrompt(ids, id);
+    ids.push(id);
+    if (ids.length > AGY_ACP_PROMPT_LIMIT) ids.shift();
+  }
 
   function trackOptions(value: unknown): void {
     if (!Array.isArray(value)) return;
@@ -667,24 +693,52 @@ function createAgyAcpProjection(restored?: AgyAcpCheckpointState): AgyAcpProject
     return [{ kind: "message", ts: null, role: "system", text: `Permission ${verdict}: ${permission.title}` }];
   }
 
-  function promptEnded(row: JsonObject): TranscriptProjectedEvent[] {
+  function promptUsage(result: JsonObject | undefined, steeredPrompt?: number): TranscriptProjectedEvent[] {
+    const usage = acpUsageFrom(result?.usage);
+    const reported = modelId();
+    return usage ? [{
+      kind: "token_usage",
+      ts: null,
+      usage,
+      scope: "turn",
+      ...(steeredPrompt !== undefined ? { providerTurnId: `agy-prompt-${steeredPrompt}` } : {}),
+      ...(reported ? { model: reported } : {}),
+      ...(contextWindow !== null ? { modelContextWindow: contextWindow } : {}),
+    }] : [];
+  }
+
+  function promptWritten(id: number, line: string): TranscriptProjectedEvent[] {
+    const resent = forgetPrompt(refusedPrompts, id);
+    const steer = turnPrompts.length > 0;
+    rememberPrompt(turnPrompts, id);
+    if (resent) return steer ? [] : [...stream.flush(), { kind: "turn_start", ts: null }];
+    const events = stream.pushLine(line);
+    return steer ? events.filter((event) => event.kind !== "turn_start") : events;
+  }
+
+  function promptAnswered(row: JsonObject, id: number): TranscriptProjectedEvent[] {
+    if (agySteerRefused(row)) {
+      forgetPrompt(turnPrompts, id);
+      rememberPrompt(refusedPrompts, id);
+      return [...stream.flush(), { kind: "message", ts: null, role: "system", text: AGY_STEER_HELD_TEXT }];
+    }
+    if (!agyPromptServed(row)) {
+      forgetPrompt(turnPrompts, id);
+      return promptEnded(row);
+    }
+    const steered = turnPrompts.length > 1 || turnPrompts.length === 1 && turnPrompts[0] !== id;
+    if (turnPrompts.length > 0 && turnPrompts.at(-1) !== id) return promptUsage(asObject(row.result), id);
+    turnPrompts.length = 0;
+    return promptEnded(row, steered ? id : undefined);
+  }
+
+  function promptEnded(row: JsonObject, steeredPrompt?: number): TranscriptProjectedEvent[] {
     const events = stream.pushLine(JSON.stringify({ method: "session/prompt_complete" }));
     const closing = events.pop();
     const result = asObject(row.result);
     const error = asObject(row.error);
     if (error) events.push({ kind: "message", ts: null, role: "system", text: `agy error: ${String(error.message ?? "request failed")}` });
-    const usage = acpUsageFrom(result?.usage);
-    const reported = modelId();
-    if (usage) {
-      events.push({
-        kind: "token_usage",
-        ts: null,
-        usage,
-        scope: "turn",
-        ...(reported ? { model: reported } : {}),
-        ...(contextWindow !== null ? { modelContextWindow: contextWindow } : {}),
-      });
-    }
+    events.push(...promptUsage(result, steeredPrompt));
     const stopReason = nonEmptyString(result?.stopReason) ?? (error ? "error" : undefined);
     if (stopReason === "cancelled") events.push({ kind: "interrupt", ts: closing?.ts ?? null, reason: "cancelled" });
     events.push({
@@ -713,6 +767,11 @@ function createAgyAcpProjection(restored?: AgyAcpCheckpointState): AgyAcpProject
         return stream.pushLine(line);
       }
       if (method === "session/request_permission" && row.id !== undefined && row.id !== null) return permissionRequested(row);
+      if (method === "session/prompt" && typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE) return promptWritten(row.id, line);
+      if (method === "initialize") {
+        turnPrompts.length = 0;
+        refusedPrompts.length = 0;
+      }
       if (method !== undefined) return stream.pushLine(line);
       if (row.id === undefined || row.id === null) return [];
       const key = JSON.stringify(row.id);
@@ -721,7 +780,7 @@ function createAgyAcpProjection(restored?: AgyAcpCheckpointState): AgyAcpProject
         permissions.delete(key);
         return permissionAnswered(row, permission);
       }
-      if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE && ("result" in row || "error" in row)) return promptEnded(row);
+      if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE && ("result" in row || "error" in row)) return promptAnswered(row, row.id);
       trackResult(asObject(row.result));
       return [];
     },
@@ -732,6 +791,8 @@ function createAgyAcpProjection(restored?: AgyAcpCheckpointState): AgyAcpProject
       effort,
       contextWindow,
       permissions: [...permissions].map(([key, value]) => [key, { title: value.title, options: value.options.map(([id, kind]) => [id, kind] as [string, string]) }]),
+      ...(turnPrompts.length > 0 ? { turnPrompts: [...turnPrompts] } : {}),
+      ...(refusedPrompts.length > 0 ? { refusedPrompts: [...refusedPrompts] } : {}),
     }),
   };
 }

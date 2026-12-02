@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { BUILTIN_AGENTS } from "../src/config.ts";
 import { createTranscriptProjector } from "../../adapters/src/transcripts.ts";
 import type { TranscriptProjectedEvent } from "../../adapters/src/transcript.ts";
-import type { SendRpcResult, SpawnResult, ViewResult } from "../src/protocol.ts";
+import type { ListResult, SendRpcResult, SpawnResult, ViewResult } from "../src/protocol.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 
 const STUB = fileURLToPath(new URL("./fixtures/agy-acp-stub.mjs", import.meta.url));
@@ -74,6 +74,12 @@ test("a live agy bee takes next mail inside its running turn, holds mail back du
     assert.equal(turnEnds(), endsAtStart + 1, "three prompts, one turn");
     assert.ok(assistantTexts().some((text) => text.includes("steered:") && text.includes("second steer, wrap up")));
     assert.equal(stubLog(log).some((m) => "refused" in m), false);
+    const steered = project(logPath);
+    assert.deepEqual(steered.flatMap((event) => event.kind === "turn_start" || event.kind === "turn_end" ? [event.kind] : []), ["turn_start", "turn_end"], "the transcript shows one turn");
+    assert.equal(steered.filter((event) => event.kind === "message" && event.role === "user").length, 3, "each message is shown once");
+    const row = async () => (await client.request<ListResult>("list", {})).views.find((entry) => entry.bee?.id === beeId)?.bee;
+    await waitFor(async () => (await row())?.turns === 1 ? true : null, "the bee row counts the steered turn once", 60_000);
+    assert.deepEqual((await row())?.tokens, { input: 500, output: 50, cacheRead: 200, cacheWrite: 0 }, "the usage of every prompt of the turn is counted");
 
     await send("WAIT-FOR-CANCEL");
     await waitFor(async () => (await view(beeId)).view.working && assistantTexts().includes("working") ? true : null, "agy is inside the turn to interrupt", 30_000);
@@ -97,6 +103,10 @@ test("a live agy bee takes next mail inside its running turn, holds mail back du
     await waitFor(() => assistantTexts().some((text) => text.includes("after the permission")) ? true : null, "agy answered the re-sent message", 30_000);
     await idle("the re-sent message's turn ended");
     assert.equal(prompts("after the permission").length, 2, "written exactly twice: refused once, then taken");
+    const texts = project(logPath).flatMap((event) => event.kind === "message" ? [`${event.role}:${event.text}`] : []);
+    assert.equal(texts.filter((text) => text.startsWith("user:") && text.includes("after the permission")).length, 1, "the re-sent message is shown once");
+    assert.equal(texts.some((text) => text.startsWith("system:agy error")), false, "a refused steer is not an agy error");
+    assert.equal(texts.filter((text) => text.startsWith("system:agy did not take this message")).length, 1);
     client.close();
   } finally {
     await daemon?.stop();
