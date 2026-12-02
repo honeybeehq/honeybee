@@ -175,7 +175,7 @@ test("cell-retention.1: plan holds young and dirty Cells, keeps live ones; apply
   }
 });
 
-test("cell-retention.2: cell.evict on one bee — refused dirty, forced parks, live runtime is typed-refused, idempotent replay", { timeout: 180_000 }, async () => {
+test("cell-retention.2: cell.evict on one bee — dirty work is saved before the checkout goes, a live runtime is typed-refused, idempotent replay", { timeout: 180_000 }, async () => {
   const rig = makeRig({ enabled: false });
   let daemon: DaemonHandle | null = null;
   try {
@@ -189,22 +189,21 @@ test("cell-retention.2: cell.evict on one bee — refused dirty, forced parks, l
     );
     await stopped(client, bee.beeId);
     writeFileSync(join(space, "wip.txt"), "uncommitted\n");
-    const refused = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, idempotencyKey: "k1" });
-    assert.equal(refused.status, "refused");
-    assert.equal(refused.report?.uncommitted, true);
-    assert.equal(existsSync(space), true);
     const scratch = join(realpathSync(rig.dir), "tmp", bee.beeId);
     writeFileSync(join(scratch, "leftover"), "x");
-    const forced = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, idempotencyKey: "k2", force: true });
-    assert.equal(forced.status, "evicted");
-    assert.equal(forced.forced, true);
-    assert.equal(forced.cell?.state, "evicted");
+    const evicted = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, idempotencyKey: "k1" });
+    assert.equal(evicted.status, "evicted");
+    assert.equal(evicted.forced, true, "dirty, and covered by the bundle");
+    assert.equal(evicted.report?.uncommitted, true);
+    assert.equal(evicted.workBundle?.paths, 1);
+    assert.equal(evicted.cell?.state, "evicted");
+    assert.ok(evicted.cell?.workBundleAt != null);
     assert.equal(existsSync(dirname(space)), false);
     assert.equal(existsSync(scratch), false, "cell.evict removes the scratch with the Cell");
-    const replay = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, idempotencyKey: "k2", force: true });
+    const replay = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, idempotencyKey: "k1" });
     assert.equal(replay.deduped, true);
     assert.equal(replay.status, "evicted");
-    const fresh = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, idempotencyKey: "k3" });
+    const fresh = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, idempotencyKey: "k3", force: true });
     assert.equal(fresh.status, "absent");
     const view = await client.request<ViewResult>("view", { beeId: bee.beeId });
     assert.equal(view.bee?.lifecycle, "active");

@@ -2912,9 +2912,9 @@ async function cmdCell(ctx: CliContext, parsed: Parsed): Promise<number> {
         });
         const lines: string[] = [];
         if (r.status === "refused") {
-          lines.push(confirm("err", "refused:", `cell is dirty (${dirtyCauses(r.report).join(", ")}) — pass --force to evict anyway (work is lost)`, r.deduped));
+          lines.push(confirm("err", "refused:", `the cell's work could not be saved (${r.reason ?? "dirty"}${r.report?.dirty ? `: ${dirtyCauses(r.report).join(", ")}` : ""}); the checkout is untouched`, r.deduped));
         } else {
-          lines.push(confirm("ok", `cell ${r.status}${r.forced ? " (forced)" : ""}`, `${beeId} keeps its bee, transcript and cwd; the next runtime re-provisions${r.cell?.evictedHead ? ` at ${r.cell.evictedHead.slice(0, 12)}` : ""}${r.envFiles.length > 0 ? `; ${r.envFiles.length} env file(s) preserved for restore` : ""}`, r.deduped));
+          lines.push(confirm("ok", `cell ${r.status}${r.forced ? " (forced)" : ""}`, `${beeId} keeps its bee, transcript and cwd; the next runtime re-provisions${r.cell?.evictedHead ? ` at ${r.cell.evictedHead.slice(0, 12)}` : ""}${r.workBundle ? `; its work (${r.workBundle.commits} commit(s), ${r.workBundle.paths} path(s)) is saved and comes back with it` : ""}${r.envFiles.length > 0 ? `; ${r.envFiles.length} env file(s) preserved for restore` : ""}`, r.deduped));
         }
         emit(ctx, lines, { beeId, ...r }, false);
         return ctx.json || r.status !== "refused" ? 0 : 2;

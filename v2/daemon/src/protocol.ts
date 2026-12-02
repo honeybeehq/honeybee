@@ -2824,6 +2824,7 @@ export const CELL_GC_REASONS = [
   "work_over_cap",
   "work_unbundleable",
   "work_bundle_failed",
+  "operator",
 ] as const;
 export type CellGcReason = (typeof CELL_GC_REASONS)[number];
 
@@ -3065,6 +3066,8 @@ export interface CellEvictResult {
   bytes: number | null;
   envFiles: string[];
   keptPaths: string[];
+  reason?: string | null;
+  workBundle?: { sha: string | null; bytes: number; commits: number; paths: number } | null;
   deduped?: boolean;
 }
 

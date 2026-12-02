@@ -2998,7 +2998,7 @@ export class HiveDaemon {
       case "cell.gc":
         return this.rpcCellGc(params);
       case "cell.evict":
-        return this.withIdempotency(verb, params, () => this.rpcCellEvict(params));
+        return this.withAsyncIdempotency(verb, params, () => this.rpcCellEvict(params));
       case "cell.park":
         return this.rpcCellPark(verb, params);
       case "cell.keep.remove":
@@ -4974,23 +4974,23 @@ export class HiveDaemon {
   }
 
   /**
-   * `cell.evict` — reclaim ONE bee's Cell directory now, keeping the bee. The
-   * A2 dirty guard applies unless `force`; a live runtime or in-flight Cell
-   * operation is a typed refusal. Refused-dirty is a RESULT, never an error.
+   * `cell.evict` — reclaim ONE bee's Cell checkout now, keeping the bee. Its
+   * work is saved as a verified bundle first; work that cannot be saved is a
+   * refusal, `force` or not. A live runtime or in-flight Cell operation is a
+   * typed refusal. Refused is a RESULT, never an error.
    */
-  private rpcCellEvict(params: Record<string, unknown>): CellEvictResult {
+  private async rpcCellEvict(params: Record<string, unknown>): Promise<CellEvictResult> {
     const beeId = this.requireBee(params);
     const store = this.mustStore();
     if (params.force !== undefined && typeof params.force !== "boolean") {
       throw new RpcError("invalid_request", "cell.evict: force must be a boolean when given");
     }
-    const force = params.force === true;
     const bee = store.getBee(beeId);
     const row = bee?.cellId ? store.getCell(bee.cellId) : null;
     if (!bee || bee.substrate !== "cell" || !row || row.state === "removed" || row.state === "removing") {
       throw new RpcError("invalid_request", `cell.evict: bee ${beeId} has no Cell allocation`);
     }
-    if (row.state === "evicted") return { cell: row, status: "absent", forced: false, report: null, bytes: null, envFiles: [], keptPaths: [] };
+    if (row.state === "evicted") return { cell: row, status: "absent", forced: false, report: null, bytes: null, envFiles: [], keptPaths: [], reason: null, workBundle: null };
     if (row.state !== "active") {
       throw new RpcError("invalid_request", `cell.evict: cell ${row.id} is ${row.state}; retained allocations use cell.retained.remove`);
     }
@@ -5002,47 +5002,27 @@ export class HiveDaemon {
     if ((rt && rt.state !== "stopped") || (rt && this.driver?.hasProcess(beeId, rt.generation))) {
       throw new RpcError("runtime_refused", `bee ${beeId} has a live runtime (${rt.state}); stop it before evicting its cell`);
     }
-    const driver = this.driver;
-    if (!driver) throw new RpcError("node_stopped", "daemon is shutting down");
-    const wrapperDir = dirname(resolve(row.spaceDir));
-    try {
-      const parked = evictCellWrapper(this.cfg.cellsRoot, wrapperDir, {
-        force,
-        trimPatterns: this.cfg.cellRetention.trimPatterns,
-        leftoverPatterns: this.cfg.cellRetention.leftoverPatterns,
-        receipts: store.listLandingReceipts(beeId),
-        upstream: this.cfg.cellRetention.fetchUpstream ? readUpstreamMirror(row.originRepo, upstreamRootFor(this.cfg.dataDir)) : null,
-      });
+    const retention = this.retention;
+    if (!this.driver || !retention) throw new RpcError("node_stopped", "daemon is shutting down");
+    const { outcome, item } = await retention.evictForOperator(row.id);
+    const report = item.report;
+    const workBundle = outcome.workBundle ?? null;
+    if (outcome.status === "absent") {
+      const current = store.getCell(row.id);
+      const evicted = current?.state === "active" ? store.evictCell(row.id, { head: null, bytes: null, reason: "operator" }) : current;
       this.cells?.forgetCell(beeId);
-      if (parked == null) {
-        const evicted = store.evictCell(row.id, { head: null, bytes: null, reason: "operator" });
-        this.removeBeeTmp(beeId);
-        return { cell: evicted, status: "absent", forced: false, report: null, bytes: null, envFiles: [], keptPaths: [] };
-      }
-      let evicted: CellRow;
-      try {
-        evicted = store.evictCell(row.id, { head: parked.head, bytes: null, reason: "operator", envFiles: parked.envFiles, keptPaths: parked.keptPaths });
-      } catch (err) {
-        try {
-          unparkCellWrapper(this.cfg.cellsRoot, wrapperDir, parked);
-          this.log(`cell.evict.unparked bee=${beeId} cell=${row.id} err=${JSON.stringify(err instanceof Error ? err.message : String(err))}`);
-        } catch (undoErr) {
-          this.log(`cell.evict.unpark_failed bee=${beeId} cell=${row.id} parked=${parked.parkedDir} undo_err=${JSON.stringify(undoErr instanceof Error ? undoErr.message : String(undoErr))}`);
-        }
-        throw err;
-      }
-      this.log(`cell.evict bee=${beeId} cell=${row.id} forced=${parked.forced} head=${parked.head ?? "-"} parked=${parked.parkedDir} env_files=${parked.envFiles.length} kept=${parked.keptPaths.length}`);
       this.removeBeeTmp(beeId);
-      void this.retention?.sweep();
-      return { cell: evicted, status: "evicted", forced: parked.forced, report: parked.report, bytes: null, envFiles: parked.envFiles, keptPaths: parked.keptPaths };
-    } catch (err) {
-      if (err instanceof CellDeleteRefused) {
-        this.log(`cell.evict bee=${beeId} refused dirty=${JSON.stringify(err.report)}`);
-        return { cell: row, status: "refused", forced: false, report: err.report, bytes: null, envFiles: [], keptPaths: [] };
-      }
-      if (err instanceof CellHeadMovedError) throw new RpcError("runtime_refused", err.message);
-      throw err;
+      return { cell: evicted ?? null, status: "absent", forced: false, report: null, bytes: null, envFiles: [], keptPaths: [], reason: null, workBundle: null };
     }
+    if (outcome.status === "evicted") {
+      const forced = report?.dirty === true;
+      this.log(`cell.evict bee=${beeId} cell=${row.id} forced=${forced} head=${item.head ?? "-"} env_files=${outcome.envFiles.length} kept=${outcome.keptPaths.length}${workBundle ? ` work_bundle=${workBundle.bytes} work_commits=${workBundle.commits} work_paths=${workBundle.paths}` : ""}`);
+      void retention.sweep();
+      return { cell: store.getCell(row.id) ?? null, status: "evicted", forced, report, bytes: null, envFiles: outcome.envFiles, keptPaths: outcome.keptPaths, reason: outcome.reason, workBundle };
+    }
+    if (outcome.status === "failed") throw new RpcError("runtime_refused", `cell.evict: ${outcome.reason ?? "failed"}`);
+    this.log(`cell.evict bee=${beeId} refused reason=${outcome.reason ?? "-"} dirty=${JSON.stringify(report)}`);
+    return { cell: store.getCell(row.id) ?? row, status: "refused", forced: false, report, bytes: null, envFiles: [], keptPaths: [], reason: outcome.reason, workBundle: null };
   }
 
   private async backfillCellRegistry(store: CoreStore, pacer: LoopPacer): Promise<void> {

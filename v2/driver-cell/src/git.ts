@@ -272,6 +272,12 @@ export function hasCommit(repo: string, sha: string): boolean {
   return res.status === 0;
 }
 
+export function reachableFromRefs(repo: string, sha: string): boolean {
+  if (!hasCommit(repo, sha)) return false;
+  const res = tryGit(repo, ["for-each-ref", "--count=1", "--format=%(refname)", "--contains", sha]);
+  return res.status === 0 && res.stdout.trim().length > 0;
+}
+
 /** Realpath of `git rev-parse --git-common-dir` — same-node repo identity. */
 export function gitCommonDirRealpath(repo: string): string | null {
   if (!existsSync(repo)) return null;

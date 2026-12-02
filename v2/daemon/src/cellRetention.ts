@@ -220,6 +220,8 @@ export type WipPushTrigger = "turn_ended" | "exited" | "eviction" | "manual";
 
 const AGE_REASONS: ReadonlySet<CellGcReason> = new Set(["archived_age", "stopped_age", "too_young", "policy_disabled"]);
 
+const OPERATOR_EVICTABLE: ReadonlySet<CellGcReason> = new Set([...AGE_REASONS, "absent", "not_provisioned"]);
+
 const SETTLED_REASONS: ReadonlySet<CellGcReason> = new Set(["too_young", "policy_disabled", "dirty_uncommitted", "dirty_unlanded", "dirty_stash", "absent", "not_provisioned", "work_over_cap", "work_unbundleable"]);
 
 const WORK_HOLD_REASONS: ReadonlySet<CellGcReason> = new Set(["work_over_cap", "work_unbundleable", "work_bundle_failed"]);
@@ -283,6 +285,7 @@ function verdictOf(reason: CellGcReason): CellGcVerdict {
     case "stopped_age":
     case "byte_budget":
     case "disk_pressure":
+    case "operator":
       return "evict";
     case "retained_age":
     case "bee_deleted":
@@ -348,6 +351,7 @@ export class CellRetentionService {
   private readonly wipInFlight = new Map<string, Promise<WipPushWorkerResult>>();
   private readonly wipBlocked = new Map<string, number>();
   private readonly wipConfirmedForEviction = new Map<string, string>();
+  private readonly operatorEvicting = new Set<string>();
   private readonly workBundledForEviction = new Map<string, { record: WorkBundleRecord; fingerprint: string | null }>();
   private readonly wipLastPushAt = new Map<string, number>();
   private readonly wipTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1248,6 +1252,7 @@ export class CellRetentionService {
     inspectError: string | null,
     now: number,
     base: Omit<CellGcItem, "verdict" | "reason">,
+    operator = false,
   ): CellGcReason {
     const policy = this.deps.policy;
     if (c.cell?.state === "evicted") return "already_evicted";
@@ -1257,7 +1262,7 @@ export class CellRetentionService {
     if (!inspection.present) return "absent";
     if (!inspection.provisioned) return "not_provisioned";
     if (this.deps.cellInUse(c.beeId, c.runtime, c.cell.state)) return "runtime_live";
-    if (this.deps.opInFlight(c.cell.id)) return "op_in_flight";
+    if (this.deps.opInFlight(c.cell.id) || (this.operatorEvicting.has(c.cell.id) && !operator)) return "op_in_flight";
     if (c.bee?.activeMoveId) return "move_in_flight";
     if (c.bee?.activeHandoffId) return "handoff_in_flight";
     const report = inspection.report;
@@ -1312,7 +1317,7 @@ export class CellRetentionService {
   private skipReason(c: Candidate, now: number): CellGcReason | null {
     if (c.cell == null) return "unregistered";
     if (this.deps.cellInUse(c.beeId, c.runtime, c.cell.state)) return "runtime_live";
-    if (this.deps.opInFlight(c.cell.id)) return "op_in_flight";
+    if (this.deps.opInFlight(c.cell.id) || this.operatorEvicting.has(c.cell.id)) return "op_in_flight";
     if (c.bee?.activeMoveId) return "move_in_flight";
     if (c.bee?.activeHandoffId) return "handoff_in_flight";
     if (c.bee == null || c.bee.lifecycle === "deleted") return null;
@@ -1412,6 +1417,36 @@ export class CellRetentionService {
       await new Promise<void>((r) => setImmediate(r));
     }
     return outcomes;
+  }
+
+  async evictForOperator(cellId: string): Promise<{ outcome: CellGcOutcome; item: CellGcItem }> {
+    const c = this.gather().find((x) => x.cell?.id === cellId);
+    if (c == null) throw new Error(`cell ${cellId} is not registered`);
+    const found = (await this.inspect([c], false, "manual")).get(c.key);
+    this.assertRunning();
+    const inspection = found?.inspection ?? null;
+    const base = this.baseOf(c, inspection);
+    const gate = this.reasonFor(c, inspection, found?.error ?? null, this.deps.now(), base, true);
+    const reason: CellGcReason = OPERATOR_EVICTABLE.has(gate) ? "operator" : gate;
+    const item: CellGcItem = { ...base, reason, verdict: verdictOf(reason) };
+    const refused = (): { outcome: CellGcOutcome; item: CellGcItem } => ({
+      outcome: { cellId: item.cellId, beeId: item.beeId, wrapperDir: item.wrapperDir, status: "refused", reason: item.reason, bytes: item.bytes, envFiles: [], keptPaths: [] },
+      item,
+    });
+    if (item.verdict !== "evict") {
+      if (WORK_HOLD_REASONS.has(item.reason)) {
+        try {
+          this.deps.store().recordCellHold(cellId, { reason: item.reason, detail: this.holdDetailOf(item) });
+        } catch (err) {
+          this.deps.log(`cell.retention.hold_record_failed cell=${cellId} ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      return refused();
+    }
+    if (gate === "absent") return { outcome: { ...refused().outcome, status: "absent", reason: null }, item };
+    if (!(await this.wipGate(item))) return refused();
+    if (!(await this.workGate(item))) return refused();
+    return { outcome: this.applyOne(item), item };
   }
 
   /** The eviction will save a work bundle: policy on, an active Cell, work present, nothing a bundle cannot carry (populated dirty submodules, a stash, an unknown origin, a refusal). */

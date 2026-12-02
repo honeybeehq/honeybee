@@ -10,7 +10,7 @@
  */
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { git, hasCommit, revParse, tryGit } from "./git.ts";
+import { git, reachableFromRefs, revParse, tryGit } from "./git.ts";
 import { describeCommits, unlandedCommitsByTip, type LandingReceipt, type UnlandedCommit } from "./landed.ts";
 import { CELL_SPACE_DIRECTORY, looksLikeCellWrapper } from "./layout.ts";
 import { DEFAULT_LEFTOVER_PATTERNS, partitionLeftovers } from "./leftovers.ts";
@@ -193,9 +193,7 @@ export function dirtyReportDetailed(wrapperDir: string, opts: DirtyReportOptions
   if (ledger == null || origin == null || !existsSync(origin)) {
     if (head != null) originUnknown = true;
   } else {
-    // A tip the origin has never seen may still be landed under other SHAs
-    // (rebased, cherry-picked, squashed); only commits that are not count.
-    const unseen = (sha: string) => sha !== ledger.sha && !hasCommit(origin, sha);
+    const unseen = (sha: string) => sha !== ledger.sha && !reachableFromRefs(origin, sha);
     const headTip = head != null && unseen(head) ? head : null;
     // A branch the agent committed to and then switched away from is not
     // HEAD, yet deleting the Cell would destroy it just the same.

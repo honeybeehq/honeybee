@@ -17,9 +17,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { g, makeOrigin } from "../../driver-cell/tests/helpers.ts";
-import { DAEMON_CAPABILITIES, RPC_VERBS, type CellGcResult, type CellKeepRemoveResult, type CellWorkRewriteResult, type CellWorkVerifyAllResult, type CellWorkVerifyResult, type MailboxResult, type SendRpcResult, type SpawnResult, type ViewResult } from "../src/protocol.ts";
+import { DAEMON_CAPABILITIES, RPC_VERBS, type CellEvictResult, type CellGcResult, type DeployInfoResult, type CellKeepRemoveResult, type CellWorkRewriteResult, type CellWorkVerifyAllResult, type CellWorkVerifyResult, type MailboxResult, type SendRpcResult, type SpawnResult, type ViewResult } from "../src/protocol.ts";
 import type { RpcClient } from "../../cli/src/client.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
+import { DatabaseSync } from "node:sqlite";
+import { measureDirectoryBytes } from "../../driver-cell/src/retention.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CELL_AGENT_PATH = join(here, "..", "..", "driver-cell", "test-agent", "agent.mjs");
@@ -104,6 +106,40 @@ function makeWork(space: string): void {
   writeFileSync(join(space, "notes.md"), "draft\n");
   mkdirSync(join(space, "artifacts"));
   writeFileSync(join(space, "artifacts", "out.js"), "ignored output\n");
+}
+
+function makeThreeKindsOfWork(space: string, origin: string): { commit: string } {
+  g(space, ["checkout", "-q", "-b", "unpushed"]);
+  writeFileSync(join(space, "feature.ts"), "export const feature = true;\n");
+  g(space, ["add", "feature.ts"]);
+  g(space, ["commit", "-q", "-m", "unpushed feature"]);
+  const commit = g(space, ["rev-parse", "HEAD"]);
+  g(origin, ["fetch", "-q", space, "unpushed"]);
+  writeFileSync(join(space, "src", "app.ts"), "export const version = 2;\n");
+  writeFileSync(join(space, "notes.md"), "draft\n");
+  return { commit };
+}
+
+function auditPayloads(dir: string, kind: string): Array<Record<string, unknown>> {
+  const db = new DatabaseSync(join(dir, "core.sqlite3"), { readOnly: true });
+  try {
+    return (db.prepare("SELECT payload FROM audit WHERE kind = ? ORDER BY seq").all(kind) as Array<{ payload: string }>).map((r) => JSON.parse(r.payload) as Record<string, unknown>);
+  } finally {
+    db.close();
+  }
+}
+
+function setRetention(dir: string, retention: Record<string, unknown>): void {
+  const configPath = join(dir, "config.json");
+  const current = JSON.parse(readFileSync(configPath, "utf8")) as { cells: Record<string, unknown> };
+  writeFileSync(configPath, JSON.stringify({ ...current, cells: { ...current.cells, retention } }));
+}
+
+async function underPressure(rig: ReturnType<typeof makeRig>, retention: Record<string, unknown>): Promise<DaemonHandle> {
+  const used = measureDirectoryBytes(rig.cellsRoot);
+  const volume = used + 64 * 1024;
+  setRetention(rig.dir, { ...retention, minFreeBytes: volume - 1 });
+  return startDaemon(rig.dir, { env: { HIVE_TEST_CELL_VOLUME_BYTES: String(volume), HIVE_TEST_CELL_DISK_CHECK_MS: "200", HIVE_TEST_CELL_PRESSURE_RETRY_MS: "300" } });
 }
 
 const gc = (client: RpcClient, params: Record<string, unknown> = {}) => client.request<CellGcResult>("cell.gc", params, 180_000);
@@ -426,6 +462,189 @@ test("cell-work.6: a bundle whose prerequisite the origin lost is named in every
     const soundRevived = await revive(client, sound.beeId);
     assert.equal(soundRevived.cell?.state, "active");
     assert.equal(g(sound.view.bee!.cwd, ["status", "--porcelain"]).includes("notes.md"), true, "the sound bundle restores as before");
+  } finally {
+    await daemon?.stop();
+    rig.cleanup();
+  }
+});
+
+async function archived(client: RpcClient, beeId: string): Promise<void> {
+  await stopped(client, beeId);
+  await client.request("archive", { beeId });
+  await waitFor(async () => (await client.request<ViewResult>("view", { beeId })).view.lifecycle === "archived", "archived");
+}
+
+function assertThreeKindsBack(space: string, commit: string): void {
+  assert.equal(g(space, ["rev-parse", "refs/heads/unpushed"]), commit, "the unpushed commit is back on its branch");
+  assert.equal(g(space, ["rev-parse", "HEAD"]), commit);
+  assert.equal(readFileSync(join(space, "src", "app.ts"), "utf8"), "export const version = 2;\n", "the tracked modification is back");
+  assert.equal(readFileSync(join(space, "notes.md"), "utf8"), "draft\n", "the untracked file is back");
+  assert.equal(g(space, ["diff", "--name-only"]), "src/app.ts");
+  assert.equal(g(space, ["ls-files", "--others", "--exclude-standard"]), "notes.md");
+}
+
+const PRESSURE_ONLY = { enabled: true, archivedAfterDays: 30, stoppedAfterDays: null, trimAfterHours: null, fetchUpstream: false, minFreePercent: null, pressureIdleAfterDays: 30, budgetEnforce: true };
+
+test("cell-work.7 (HON-58): under disk pressure an unpushed commit, a tracked modification and an untracked file are bundled before the checkout goes, and a message brings all three back", { timeout: 300_000 }, async () => {
+  const rig = makeRig(PRESSURE_ONLY);
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(rig.dir);
+    let client = await daemon.client();
+    const bee = await spawnIdle(client, "pressured", rig.origin.repo);
+    const space = bee.view.bee!.cwd;
+    const cellId = bee.view.cell!.id;
+    const { commit } = makeThreeKindsOfWork(space, rig.origin.repo);
+    await archived(client, bee.beeId);
+    await daemon.stop();
+    daemon = null;
+
+    daemon = await underPressure(rig, PRESSURE_ONLY);
+    client = await daemon.client();
+    await waitFor(async () => (await client.request<ViewResult>("view", { beeId: bee.beeId })).cell?.state === "evicted", "evicted under pressure", 120_000);
+    assert.equal(existsSync(dirname(space)), false, "the checkout is gone");
+    assert.equal(existsSync(join(rig.workRoot, `${cellId}.bundle`)), true, "the work is a bundle beside the bee's record");
+    const row = (await client.request<ViewResult>("view", { beeId: bee.beeId })).cell!;
+    assert.ok(row.workBundleAt != null && (row.workBundleBytes ?? 0) > 0, "the row names the bundle");
+    assert.match(readFileSync(join(rig.dir, "hived.log"), "utf8"), /cell\.retention\.evicted cell=.* reason=disk_pressure .*work_bundle=\d+ work_commits=1 work_paths=2/);
+    await daemon.stop();
+    daemon = null;
+    assert.deepEqual(auditPayloads(rig.dir, "cell.evicted").map((r) => r.reason), ["disk_pressure"]);
+
+    setRetention(rig.dir, PRESSURE_ONLY);
+    daemon = await startDaemon(rig.dir);
+    client = await daemon.client();
+    const revived = await revive(client, bee.beeId);
+    assert.equal(revived.cell?.state, "active");
+    assertThreeKindsBack(space, commit);
+  } finally {
+    await daemon?.stop();
+    rig.cleanup();
+  }
+});
+
+test("cell-work.8 (HON-58): the idle-days pass bundles the same three kinds of work, a commit the origin holds only as a loose object included, and a message brings them back", { timeout: 300_000 }, async () => {
+  const rig = makeRig({ enabled: false, stoppedAfterDays: 0, archivedAfterDays: 0 });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(rig.dir);
+    const client = await daemon.client();
+    const bee = await spawnIdle(client, "idle", rig.origin.repo);
+    const space = bee.view.bee!.cwd;
+    const { commit } = makeThreeKindsOfWork(space, rig.origin.repo);
+    await stopped(client, bee.beeId);
+    const applied = await gc(client, { dryRun: false });
+    const outcome = applied.outcomes!.find((o) => o.beeId === bee.beeId)!;
+    assert.equal(outcome.status, "evicted");
+    assert.deepEqual({ commits: outcome.workBundle?.commits, paths: outcome.workBundle?.paths }, { commits: 1, paths: 2 });
+    assert.equal(existsSync(dirname(space)), false);
+    const revived = await revive(client, bee.beeId);
+    assert.equal(revived.cell?.state, "active");
+    assertThreeKindsBack(space, commit);
+  } finally {
+    await daemon?.stop();
+    rig.cleanup();
+  }
+});
+
+test("cell-work.9 (HON-58): under disk pressure a Cell whose work cannot be bundled is skipped with the reason on its row, in the ledger and in the log, though the floor stays unmet", { timeout: 300_000 }, async () => {
+  const rig = makeRig(PRESSURE_ONLY);
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(rig.dir);
+    let client = await daemon.client();
+    const bee = await spawnIdle(client, "unsaveable", rig.origin.repo);
+    const space = bee.view.bee!.cwd;
+    makeThreeKindsOfWork(space, rig.origin.repo);
+    await archived(client, bee.beeId);
+    await daemon.stop();
+    daemon = null;
+    writeFileSync(rig.workRoot, "not a directory\n");
+
+    daemon = await underPressure(rig, PRESSURE_ONLY);
+    client = await daemon.client();
+    const held = await waitFor(async () => {
+      const v = await client.request<ViewResult>("view", { beeId: bee.beeId });
+      return v.cell?.holdReason === "work_bundle_failed" ? v : null;
+    }, "held for a failed bundle", 120_000);
+    await waitFor(async () => (await client.request<DeployInfoResult>("deployInfo")).cellDisk?.lastPass?.outcome === "floor_unmet", "floor unmet", 60_000);
+    assert.equal(held.cell?.state, "active", "the Cell was not evicted");
+    assert.equal(existsSync(join(space, "notes.md")), true, "the checkout is untouched");
+    assert.equal(g(space, ["rev-parse", "HEAD"]).length, 40);
+    assert.match(readFileSync(join(rig.dir, "hived.log"), "utf8"), /cell\.retention\.held cell=.* reason=work_bundle_failed/);
+    await daemon.stop();
+    daemon = null;
+    assert.equal(auditPayloads(rig.dir, "cell.evicted").length, 0);
+    const puts = auditPayloads(rig.dir, "cell.put") as Array<{ cell?: { holdReason?: string | null } }>;
+    assert.ok(puts.some((p) => p.cell?.holdReason === "work_bundle_failed"), "the skip is in the ledger");
+  } finally {
+    await daemon?.stop();
+    rig.cleanup();
+  }
+});
+
+test("cell-work.10 (HON-58): hive cell evict saves the work first and a message brings the three kinds back; work that cannot be saved refuses the eviction, force or not", { timeout: 300_000 }, async () => {
+  const rig = makeRig({ enabled: false, stoppedAfterDays: null, archivedAfterDays: 30 });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(rig.dir);
+    const client = await daemon.client();
+    const bee = await spawnIdle(client, "manual", rig.origin.repo);
+    const space = bee.view.bee!.cwd;
+    const { commit } = makeThreeKindsOfWork(space, rig.origin.repo);
+    await stopped(client, bee.beeId);
+    const evicted = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId }, 120_000);
+    assert.equal(evicted.status, "evicted", JSON.stringify(evicted));
+    assert.deepEqual({ commits: evicted.workBundle?.commits, paths: evicted.workBundle?.paths }, { commits: 1, paths: 2 });
+    assert.equal(existsSync(dirname(space)), false);
+    assert.ok(evicted.cell?.workBundleAt != null, "the row names the bundle");
+    const revived = await revive(client, bee.beeId);
+    assert.equal(revived.cell?.state, "active");
+    assertThreeKindsBack(space, commit);
+
+    await stopped(client, bee.beeId);
+    rmSync(rig.workRoot, { recursive: true, force: true });
+    writeFileSync(rig.workRoot, "not a directory\n");
+    for (const force of [false, true]) {
+      const refused = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, force }, 120_000);
+      assert.equal(refused.status, "refused", `force=${force}`);
+      assert.equal(refused.reason, "work_bundle_failed");
+      assert.equal(refused.cell?.state, "active");
+      assert.equal(refused.cell?.holdReason, "work_bundle_failed");
+    }
+    assertThreeKindsBack(space, commit);
+    assert.match(readFileSync(join(rig.dir, "hived.log"), "utf8"), /cell\.evict bee=.* refused reason=work_bundle_failed/);
+  } finally {
+    await daemon?.stop();
+    rig.cleanup();
+  }
+});
+
+test("cell-work.11 (HON-58): hive cell evict of a Cell whose only work is a commit the origin holds as an unreferenced object saves that commit, and a message brings it back", { timeout: 300_000 }, async () => {
+  const rig = makeRig({ enabled: false, stoppedAfterDays: null, archivedAfterDays: 30 });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(rig.dir);
+    const client = await daemon.client();
+    const captured = await spawnIdle(client, "captured only", rig.origin.repo);
+    const capturedSpace = captured.view.bee!.cwd;
+    g(capturedSpace, ["checkout", "-q", "-b", "captured"]);
+    writeFileSync(join(capturedSpace, "captured.ts"), "export const captured = true;\n");
+    g(capturedSpace, ["add", "captured.ts"]);
+    g(capturedSpace, ["commit", "-q", "-m", "captured, never landed"]);
+    const capturedSha = g(capturedSpace, ["rev-parse", "HEAD"]);
+    g(rig.origin.repo, ["fetch", "-q", capturedSpace, "captured"]);
+    assert.equal(g(rig.origin.repo, ["cat-file", "-t", capturedSha]), "commit", "the origin holds the object");
+    assert.equal(g(rig.origin.repo, ["for-each-ref", "--contains", capturedSha]), "", "no origin ref reaches it");
+    await stopped(client, captured.beeId);
+    const capturedEvict = await client.request<CellEvictResult>("cell.evict", { beeId: captured.beeId }, 120_000);
+    assert.equal(capturedEvict.status, "evicted", JSON.stringify(capturedEvict));
+    assert.equal(capturedEvict.workBundle?.commits, 1, "the commit was saved, not judged landed");
+    assert.equal(existsSync(dirname(capturedSpace)), false);
+    await revive(client, captured.beeId);
+    assert.equal(g(capturedSpace, ["rev-parse", "refs/heads/captured"]), capturedSha);
+    assert.equal(readFileSync(join(capturedSpace, "captured.ts"), "utf8"), "export const captured = true;\n");
+
   } finally {
     await daemon?.stop();
     rig.cleanup();

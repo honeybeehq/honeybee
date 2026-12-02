@@ -10,7 +10,7 @@ import { captureWork } from "../src/capture.ts";
 import { readLedger, writeLedger } from "../src/ledger.ts";
 import { provisionCell } from "../src/provision.ts";
 import { CellDeleteRefused, CellShapeError, deleteCell, dirtyReport } from "../src/remove.ts";
-import { commitInCell, makeRig } from "./helpers.ts";
+import { commitInCell, g, makeRig } from "./helpers.ts";
 
 function provisioned(rig: ReturnType<typeof makeRig>, beeId = "bee-1", cellId = "c1") {
   return provisionCell(
@@ -82,6 +82,24 @@ test("delete.dirty-unpushed: commits the origin never saw refuse; captured work 
     const res = deleteCell(cell.paths.wrapperDir);
     assert.equal(res.deleted, true);
     assert.equal(res.forced, false);
+  } finally {
+    rig.cleanup();
+  }
+});
+
+test("delete.dirty-unreferenced (HON-58): a commit the origin holds only as an object no ref reaches is still unlanded work", () => {
+  const rig = makeRig();
+  try {
+    const cell = provisioned(rig);
+    const sha = commitInCell(cell.paths.spaceDir, "work.ts", "w\n", "captured then dropped");
+    const landed = captureWork({ originRepo: rig.origin.repo, cellSpaceDir: cell.paths.spaceDir, targetBranch: "bee/dropped", mode: "merge", opId: "cmd-d" });
+    assert.equal(landed.status, "landed");
+    g(rig.origin.repo, ["branch", "-q", "-D", "bee/dropped"]);
+    assert.equal(g(rig.origin.repo, ["cat-file", "-t", sha]), "commit", "the origin still holds the object");
+    const report = dirtyReport(cell.paths.wrapperDir);
+    assert.equal(report.unpushed, true);
+    assert.equal(report.unlandedCommitCount, 1);
+    assert.throws(() => deleteCell(cell.paths.wrapperDir), CellDeleteRefused);
   } finally {
     rig.cleanup();
   }
