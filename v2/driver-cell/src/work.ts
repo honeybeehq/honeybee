@@ -39,7 +39,7 @@ export function workBundlePaths(workRoot: string, cellId: string): { bundle: str
   return { bundle: join(workRoot, `${cellId}.bundle`), record: join(workRoot, `${cellId}.json`) };
 }
 
-export const WORK_REFUSALS = ["no_head", "operation_in_progress", "unmerged_index", "sparse_checkout", "partial_clone", "shallow_clone"] as const;
+export const WORK_REFUSALS = ["no_head", "operation_in_progress", "unmerged_index", "sparse_checkout", "partial_clone", "shallow_clone", "nested_repository"] as const;
 export type WorkRefusal = (typeof WORK_REFUSALS)[number];
 
 export interface WorkMeasure {
@@ -139,6 +139,19 @@ export function workRefusal(spaceDir: string): { refusal: WorkRefusal; detail: s
   if (/^extensions\.partialclone /m.test(keys) || /^remote\..*\.promisor true$/m.test(keys)) return { refusal: "partial_clone", detail: null };
   if (existsSync(pathOf("shallow"))) return { refusal: "shallow_clone", detail: null };
   return null;
+}
+
+export function nestedRepositories(spaceDir: string, excluded: readonly string[] = []): string[] {
+  const res = tryGit(spaceDir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ...excluded.map((top) => `:(exclude,literal)${top}`)]);
+  if (res.status !== 0) return [];
+  return res.stdout.split("\0").filter((entry) => entry.endsWith("/")).map(stripSlash);
+}
+
+function addedGitlinks(spaceDir: string, env: Record<string, string>, headSha: string, stage: WorkStage): string[] {
+  const inIndex = must(spaceDir, ["ls-files", "--stage", "-z"], stage, { env }).split("\0").filter((e) => e.startsWith("160000 ")).map((e) => e.slice(e.indexOf("\t") + 1));
+  if (inIndex.length === 0) return [];
+  const inHead = new Set(must(spaceDir, ["ls-tree", "-r", "-z", headSha], stage).split("\0").filter((e) => e.startsWith("160000 ")).map((e) => e.slice(e.indexOf("\t") + 1)));
+  return inIndex.filter((path) => !inHead.has(path));
 }
 
 function apparentBytes(path: string): number {
@@ -263,7 +276,8 @@ export function measureWork(
   const largest = [...sized].sort((a, b) => b.bytes - a.bytes || (a.path < b.path ? -1 : 1)).slice(0, LARGEST);
   const commits = originRepo && existsSync(originRepo) ? countLocalCommits(spaceDir, originRepo, workBoundary(spaceDir, originRepo, opts).shas, opts.upstream) : 0;
   const stashes = listStashes(spaceDir).length;
-  const refused = commits > 0 || sized.length > 0 || stashes > 0 ? workRefusal(spaceDir) : null;
+  const nested = tree.untracked.length > 0 ? nestedRepositories(spaceDir, leftoverTopLevels(tree.leftovers, opts.leftoverPatterns ?? DEFAULT_LEFTOVER_PATTERNS)) : [];
+  const refused = commits > 0 || sized.length > 0 || stashes > 0 ? workRefusal(spaceDir) ?? (nested.length > 0 ? { refusal: "nested_repository" as const, detail: nested[0]! } : null) : null;
   return {
     commits,
     stashes,
@@ -713,10 +727,14 @@ export function bundleWork(
     const measure = measureWork(spaceDir, originRepo, { tree, leftoverPatterns, receipts: opts.receipts, upstream: opts.upstream, boundaryShas: opts.boundaryShas });
     if (opts.maxBytes != null && measure.capturedBytes > opts.maxBytes) throw new WorkError("bundle", "over_cap", `${measure.capturedBytes} > ${opts.maxBytes}`);
     const excluded = leftoverTopLevels(tree.leftovers, leftoverPatterns);
+    const nested = nestedRepositories(spaceDir, excluded);
+    if (nested.length > 0) throw new WorkError("bundle", "nested_repository", nested[0]);
     const workEnv = { ...objectEnv, GIT_INDEX_FILE: join(scratch, "work.index") };
     const stagedEnv = { ...objectEnv, GIT_INDEX_FILE: join(scratch, "staged.index") };
     const headTree = must(spaceDir, ["rev-parse", `${head.sha}^{tree}`], "bundle");
     const workTree = workingTreeObject(spaceDir, workEnv.GIT_INDEX_FILE, workEnv, excluded, "bundle");
+    const linked = addedGitlinks(spaceDir, workEnv, head.sha, "bundle");
+    if (linked.length > 0) throw new WorkError("bundle", "nested_repository", linked[0]);
     const indexTree = stagedTreeObject(spaceDir, stagedEnv.GIT_INDEX_FILE, stagedEnv, "bundle");
     const stamp = new Date(now()).toISOString();
     const work = workTree === headTree ? null : { sha: must(spaceDir, ["commit-tree", workTree, "-p", head.sha, "-m", `hive work ${cellId} ${stamp}`], "bundle", { env: objectEnv }), tree: workTree };

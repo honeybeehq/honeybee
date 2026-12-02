@@ -256,7 +256,7 @@ export function submodulesWithLocalState(spaceDir: string): string[] {
   const links = gitlinksOf(spaceDir);
   if (links == null) return ["(index unreadable)"];
   if (links.length === 0) return [];
-  const changed = tryGit(spaceDir, ["status", "--porcelain=v1", "-z", "--ignore-submodules=none", "--untracked-files=no"]);
+  const changed = tryGit(spaceDir, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignore-submodules=none", "--untracked-files=no"]);
   const changedPaths = new Set(
     changed.status === 0 ? changed.stdout.split("\0").filter((r) => r.length > 3).map((r) => r.slice(3)) : links.map((l) => l.path),
   );
@@ -269,7 +269,7 @@ export function submodulesWithLocalState(spaceDir: string): string[] {
     }
     const holds = (): boolean => {
       if (changedPaths.has(link.path)) return true;
-      const status = tryGit(subDir, ["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal"]);
+      const status = tryGit(subDir, ["--no-optional-locks", "status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal"]);
       if (status.status !== 0 || status.stdout.trim().length > 0) return true;
       const stash = tryGit(subDir, ["stash", "list"]);
       if (stash.status !== 0 || stash.stdout.trim().length > 0) return true;

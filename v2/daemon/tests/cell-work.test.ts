@@ -12,7 +12,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,7 @@ import { DAEMON_CAPABILITIES, RPC_VERBS, type CellEvictResult, type CellGcResult
 import type { RpcClient } from "../../cli/src/client.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 import { DatabaseSync } from "node:sqlite";
+import { randomBytes } from "node:crypto";
 import { measureDirectoryBytes } from "../../driver-cell/src/retention.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -645,6 +646,96 @@ test("cell-work.11 (HON-58): hive cell evict of a Cell whose only work is a comm
     assert.equal(g(capturedSpace, ["rev-parse", "refs/heads/captured"]), capturedSha);
     assert.equal(readFileSync(join(capturedSpace, "captured.ts"), "utf8"), "export const captured = true;\n");
 
+  } finally {
+    await daemon?.stop();
+    rig.cleanup();
+  }
+});
+
+test("cell-work.12 (HON-58 review H1): two hive cell evict calls on one Cell at once bundle it once; the other is refused op_in_flight and the saved work restores", { timeout: 300_000 }, async () => {
+  const rig = makeRig({ enabled: false, stoppedAfterDays: null, archivedAfterDays: 30 });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(rig.dir);
+    const client = await daemon.client();
+    const bee = await spawnIdle(client, "twice", rig.origin.repo);
+    const space = bee.view.bee!.cwd;
+    const { commit } = makeThreeKindsOfWork(space, rig.origin.repo);
+    const fd = openSync(join(space, "bulk.bin"), "w");
+    for (let i = 0; i < 64; i += 1) writeSync(fd, randomBytes(1024 * 1024));
+    closeSync(fd);
+    await stopped(client, bee.beeId);
+    const [a, b] = await Promise.all([
+      client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, idempotencyKey: "first" }, 120_000),
+      client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId, idempotencyKey: "second" }, 120_000),
+    ]);
+    const statuses = [a, b].map((r) => `${r.status}:${r.reason ?? "-"}`).sort();
+    assert.deepEqual(statuses, ["evicted:operator", "refused:op_in_flight"], JSON.stringify([a, b]));
+    const verified = await client.request<CellWorkVerifyResult>("cell.work.verify", { beeId: bee.beeId }, 120_000);
+    assert.equal(verified.status, "ok", verified.problems.join("; "));
+    await revive(client, bee.beeId);
+    assert.equal(statSync(join(space, "bulk.bin")).size, 64 * 1024 * 1024, "the bulk file came back too");
+    rmSync(join(space, "bulk.bin"));
+    assertThreeKindsBack(space, commit);
+  } finally {
+    await daemon?.stop();
+    rig.cleanup();
+  }
+});
+
+test("cell-work.13 (HON-58 review L1): a pass whose eviction is refused after its bundle was cut leaves no bundle behind", { timeout: 300_000 }, async () => {
+  const rig = makeRig({ enabled: false, stoppedAfterDays: 0, archivedAfterDays: 0 });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(rig.dir);
+    const client = await daemon.client();
+    const bee = await spawnIdle(client, "comes back", rig.origin.repo);
+    const space = bee.view.bee!.cwd;
+    const cellId = bee.view.cell!.id;
+    makeThreeKindsOfWork(space, rig.origin.repo);
+    const fd = openSync(join(space, "bulk.bin"), "w");
+    for (let i = 0; i < 512; i += 1) writeSync(fd, randomBytes(1024 * 1024));
+    closeSync(fd);
+    await stopped(client, bee.beeId);
+    const applied = gc(client, { dryRun: false });
+    await waitFor(() => existsSync(join(rig.workRoot, "tmp")), "the bundle is being cut", 60_000, 20);
+    await client.request<SendRpcResult>("send", { beeId: bee.beeId, body: "wake while the pass bundles" });
+    await waitFor(async () => (await client.request<ViewResult>("view", { beeId: bee.beeId })).view.runtimeState !== "stopped", "the runtime started", 60_000, 20);
+    const outcome = (await applied).outcomes!.find((o) => o.beeId === bee.beeId)!;
+    assert.equal(outcome.status, "refused", JSON.stringify(outcome));
+    assert.equal(existsSync(join(space, "notes.md")), true);
+    assert.equal(existsSync(join(rig.workRoot, `${cellId}.bundle`)), false, "no orphan bundle");
+    assert.equal(existsSync(join(rig.workRoot, `${cellId}.json`)), false, "no orphan record");
+    assert.equal((await client.request<ViewResult>("view", { beeId: bee.beeId })).cell?.workBundleAt, null);
+  } finally {
+    await daemon?.stop();
+    rig.cleanup();
+  }
+});
+
+test("cell-work.14 (HON-58 review H2): hive cell evict refuses a Cell holding an untracked git repository and leaves its files and commits where they are", { timeout: 300_000 }, async () => {
+  const rig = makeRig({ enabled: false, stoppedAfterDays: null, archivedAfterDays: 30 });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(rig.dir);
+    const client = await daemon.client();
+    const bee = await spawnIdle(client, "nested", rig.origin.repo);
+    const space = bee.view.bee!.cwd;
+    const inner = join(space, "tools", "clone");
+    mkdirSync(inner, { recursive: true });
+    g(inner, ["init", "-q", "-b", "main"]);
+    writeFileSync(join(inner, "inner.txt"), "only here\n");
+    g(inner, ["add", "inner.txt"]);
+    g(inner, ["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "-m", "inner work"]);
+    const innerSha = g(inner, ["rev-parse", "HEAD"]);
+    writeFileSync(join(space, "notes.md"), "draft\n");
+    await stopped(client, bee.beeId);
+    const refused = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId }, 120_000);
+    assert.equal(refused.status, "refused", JSON.stringify(refused));
+    assert.equal(refused.reason, "work_unbundleable");
+    assert.equal(refused.cell?.state, "active");
+    assert.equal(readFileSync(join(inner, "inner.txt"), "utf8"), "only here\n");
+    assert.equal(g(inner, ["rev-parse", "HEAD"]), innerSha);
   } finally {
     await daemon?.stop();
     rig.cleanup();

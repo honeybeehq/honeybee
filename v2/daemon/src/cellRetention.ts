@@ -47,6 +47,7 @@ import {
   cellKeepRootForCells,
   cellWorkRootForCells,
   dropWorkBundle,
+  readWorkRecord,
   evictCellWrapper,
   listWorkBundles,
   measurePathBytesDetailed,
@@ -355,6 +356,7 @@ export class CellRetentionService {
   private readonly wipBlocked = new Map<string, number>();
   private readonly wipConfirmedForEviction = new Map<string, string>();
   private readonly operatorEvicting = new Set<string>();
+  private readonly bundling = new Set<string>();
   private passQuiet = false;
   private readonly workBundledForEviction = new Map<string, { record: WorkBundleRecord; fingerprint: string | null }>();
   private readonly wipLastPushAt = new Map<string, number>();
@@ -1449,6 +1451,18 @@ export class CellRetentionService {
   async evictForOperator(cellId: string): Promise<{ outcome: CellGcOutcome; item: CellGcItem }> {
     const c = this.gather().find((x) => x.cell?.id === cellId);
     if (c == null) throw new Error(`cell ${cellId} is not registered`);
+    if (this.passInFlight != null || this.operatorEvicting.has(cellId) || this.bundling.has(cellId)) {
+      return { outcome: { cellId, beeId: c.beeId, wrapperDir: c.wrapperDir, status: "refused", reason: "op_in_flight", bytes: null, envFiles: [], keptPaths: [] }, item: { ...this.baseOf(c, null), reason: "op_in_flight", verdict: "keep" } };
+    }
+    this.operatorEvicting.add(cellId);
+    try {
+      return await this.evictForOperatorNow(c, cellId);
+    } finally {
+      this.operatorEvicting.delete(cellId);
+    }
+  }
+
+  private async evictForOperatorNow(c: Candidate, cellId: string): Promise<{ outcome: CellGcOutcome; item: CellGcItem }> {
     const found = (await this.inspect([c], false, "manual")).get(c.key);
     this.assertRunning();
     const inspection = found?.inspection ?? null;
@@ -1473,7 +1487,7 @@ export class CellRetentionService {
     if (gate === "absent") return { outcome: { ...refused().outcome, status: "absent", reason: null }, item };
     if (!(await this.wipGate(item))) return refused();
     if (!(await this.workGate(item))) return refused();
-    return { outcome: this.applyOne(item, false), item };
+    return { outcome: this.applyOne(item, false, true), item };
   }
 
   /** The eviction will save a work bundle: policy on, an active Cell, work present, nothing a bundle cannot carry (populated dirty submodules, a stash, an unknown origin, a refusal). */
@@ -1523,8 +1537,22 @@ export class CellRetentionService {
   /** Before a dirty Cell is evicted its work is bundled and verified in the worker; a failure holds the Cell with the reason and nothing is removed. */
   private async workGate(item: CellGcItem): Promise<boolean> {
     if (item.verdict !== "evict" || item.cellId == null || !item.work?.bundled) return true;
+    if (this.bundling.has(item.cellId)) {
+      item.verdict = "keep";
+      item.reason = "op_in_flight";
+      return false;
+    }
+    this.bundling.add(item.cellId);
+    try {
+      return await this.workGateNow(item, item.cellId);
+    } finally {
+      this.bundling.delete(item.cellId);
+    }
+  }
+
+  private async workGateNow(item: CellGcItem, cellId: string): Promise<boolean> {
     const store = this.deps.store();
-    const cell = store.getCell(item.cellId);
+    const cell = store.getCell(cellId);
     if (!cell || cell.state !== "active") return true;
     const started = Date.now();
     let result: WorkBundleWorkerResult;
@@ -1545,19 +1573,19 @@ export class CellRetentionService {
     }
     this.assertRunning();
     if (result.record) {
-      this.workBundledForEviction.set(item.cellId, { record: result.record, fingerprint: result.fingerprint });
-      this.deps.log(`cell.work.bundled cell=${item.cellId} bee=${item.beeId} commits=${result.record.commits} paths=${result.record.paths} captured_bytes=${result.record.capturedBytes} bundle_bytes=${result.record.bundleBytes} ms=${Date.now() - started}`);
+      this.workBundledForEviction.set(cellId, { record: result.record, fingerprint: result.fingerprint });
+      this.deps.log(`cell.work.bundled cell=${cellId} bee=${item.beeId} commits=${result.record.commits} paths=${result.record.paths} captured_bytes=${result.record.capturedBytes} bundle_bytes=${result.record.bundleBytes} ms=${Date.now() - started}`);
       return true;
     }
     item.verdict = "hold";
     item.reason = result.reason === "over_cap" ? "work_over_cap" : "work_bundle_failed";
     const message = result.error ?? result.reason ?? "bundle_failed";
     item.holdDetail = this.holdDetailOf(item, message);
-    this.deps.log(`cell.retention.held cell=${item.cellId} bee=${item.beeId} reason=${item.reason} err=${JSON.stringify(message)} ms=${Date.now() - started}`);
+    this.deps.log(`cell.retention.held cell=${cellId} bee=${item.beeId} reason=${item.reason} err=${JSON.stringify(message)} ms=${Date.now() - started}`);
     try {
-      store.recordCellHold(item.cellId, { reason: item.reason, detail: this.holdDetailOf(item, message) });
+      store.recordCellHold(cellId, { reason: item.reason, detail: this.holdDetailOf(item, message) });
     } catch (err) {
-      this.deps.log(`cell.retention.hold_record_failed cell=${item.cellId} ${err instanceof Error ? err.message : String(err)}`);
+      this.deps.log(`cell.retention.hold_record_failed cell=${cellId} ${err instanceof Error ? err.message : String(err)}`);
     }
     return false;
   }
@@ -1578,6 +1606,17 @@ export class CellRetentionService {
   bundlesOnDisk(): Array<{ cellId: string; createdAt: number; bytes: number; cell: CellRow | null }> {
     const store = this.deps.store();
     return listWorkBundles(this.workRoot()).map((b) => ({ ...b, cell: store.getCell(b.cellId) }));
+  }
+
+  private dropUnusedBundle(cellId: string, record: WorkBundleRecord, why: string): void {
+    const row = this.deps.store().getCell(cellId);
+    if (row?.workBundleAt != null && row.workBundleAt === record.createdAt) return;
+    try {
+      if (readWorkRecord(this.workRoot(), cellId)?.createdAt !== record.createdAt) return;
+      if (dropWorkBundle(this.workRoot(), cellId)) this.deps.log(`cell.work.dropped cell=${cellId} why=${why}`);
+    } catch (err) {
+      this.deps.log(`cell.work.drop_failed cell=${cellId} ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   dropWork(cellId: string, why: string): boolean {
@@ -1894,25 +1933,29 @@ export class CellRetentionService {
   }
 
   /** One eviction, preconditions re-checked synchronously at the moment of the rename. */
-  private applyOne(item: CellGcItem, quiet = this.passQuiet): CellGcOutcome {
+  private applyOne(item: CellGcItem, quiet = this.passQuiet, operator = false): CellGcOutcome {
     const store = this.deps.store();
     const outcome = (status: CellGcOutcome["status"], reason: string | null, envFiles: string[] = [], keptPaths: string[] = []): CellGcOutcome => ({
       cellId: item.cellId, beeId: item.beeId, wrapperDir: item.wrapperDir, status, reason, bytes: item.bytes, envFiles, keptPaths,
     });
-    const cell = item.cellId ? store.getCell(item.cellId) : null;
-    if (!cell || cell.state !== item.cellState) return outcome("refused", "cell_state_changed");
-    const bee = store.getBee(item.beeId);
-    if (bee && bee.lifecycle !== item.beeLifecycle) return outcome("refused", "lifecycle_changed");
-    if (this.deps.cellInUse(item.beeId, store.currentRuntime(item.beeId), cell.state)) return outcome("refused", "runtime_live");
-    if (this.deps.opInFlight(cell.id)) return outcome("refused", "op_in_flight");
-    if (bee?.activeMoveId) return outcome("refused", "move_in_flight");
-    if (bee?.activeHandoffId) return outcome("refused", "handoff_in_flight");
-    const wipSha = item.cellId ? this.wipConfirmedForEviction.get(item.cellId) ?? null : null;
-    if (item.cellId) this.wipConfirmedForEviction.delete(item.cellId);
-    const wipConfirmed = wipSha != null && cell.wipSha === wipSha && cell.wipConfirmedAt != null;
-    if (this.deps.policy.evictionRequiresWip && item.verdict === "evict" && !wipConfirmed) return outcome("refused", "wip_unconfirmed");
     const bundled = item.cellId ? this.workBundledForEviction.get(item.cellId) ?? null : null;
     if (item.cellId) this.workBundledForEviction.delete(item.cellId);
+    const wipSha = item.cellId ? this.wipConfirmedForEviction.get(item.cellId) ?? null : null;
+    if (item.cellId) this.wipConfirmedForEviction.delete(item.cellId);
+    const refuse = (reason: string): CellGcOutcome => {
+      if (bundled != null && item.cellId != null) this.dropUnusedBundle(item.cellId, bundled.record, reason);
+      return outcome("refused", reason);
+    };
+    const cell = item.cellId ? store.getCell(item.cellId) : null;
+    if (!cell || cell.state !== item.cellState) return refuse("cell_state_changed");
+    const bee = store.getBee(item.beeId);
+    if (bee && bee.lifecycle !== item.beeLifecycle) return refuse("lifecycle_changed");
+    if (this.deps.cellInUse(item.beeId, store.currentRuntime(item.beeId), cell.state)) return refuse("runtime_live");
+    if (this.deps.opInFlight(cell.id) || (this.operatorEvicting.has(cell.id) && !operator)) return refuse("op_in_flight");
+    if (bee?.activeMoveId) return refuse("move_in_flight");
+    if (bee?.activeHandoffId) return refuse("handoff_in_flight");
+    const wipConfirmed = wipSha != null && cell.wipSha === wipSha && cell.wipConfirmedAt != null;
+    if (this.deps.policy.evictionRequiresWip && item.verdict === "evict" && !wipConfirmed) return refuse("wip_unconfirmed");
     if (item.verdict === "evict" && item.work?.bundled && bundled == null) return outcome("refused", "work_unbundled");
     if (bundled != null) {
       const fingerprint = cellFingerprint(resolve(cell.spaceDir));

@@ -433,3 +433,32 @@ test("work.refusals: an operation in progress, a sparse checkout and a leftover-
     rig.cleanup();
   }
 });
+
+function nestedRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true });
+  g(dir, ["init", "-q", "-b", "main"]);
+  writeFileSync(join(dir, "inner.txt"), "only here\n");
+  g(dir, ["add", "inner.txt"]);
+  g(dir, ["commit", "-q", "-m", "inner work"]);
+  return g(dir, ["rev-parse", "HEAD"]);
+}
+
+test("work.nested-repo (HON-58 review H2): an untracked git repository inside the Cell is work no bundle can carry: measure refuses it and bundleWork writes nothing", () => {
+  const rig = makeRig();
+  try {
+    for (const [id, rel] of [["top", "vendor-clone"], ["deep", "scratch/tools/clone"]] as const) {
+      const { space, workRoot } = provisioned(rig, id);
+      nestedRepo(join(space, rel));
+      writeFileSync(join(space, "notes.md"), "draft\n");
+      const m = measureWork(space, rig.origin.repo);
+      assert.equal(m.refusal, "nested_repository", id);
+      assert.equal(m.refusalDetail, rel, id);
+      assert.throws(() => bundleWork(space, rig.origin.repo, id, workRoot), (err: unknown) => err instanceof WorkError && err.reason === "nested_repository", id);
+      assert.equal(existsSync(join(workRoot, `${id}.bundle`)), false, id);
+      assert.equal(existsSync(join(workRoot, `${id}.json`)), false, id);
+      assert.equal(readFileSync(join(space, rel, "inner.txt"), "utf8"), "only here\n", id);
+    }
+  } finally {
+    rig.cleanup();
+  }
+});

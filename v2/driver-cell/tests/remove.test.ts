@@ -105,6 +105,22 @@ test("delete.dirty-unreferenced (HON-58): a commit the origin holds only as an o
   }
 });
 
+test("delete.hive-refs-only (HON-58 review M1): a commit the origin reaches only through Honeybee's own refs/hive/ refs is still unlanded work", () => {
+  const rig = makeRig();
+  try {
+    const cell = provisioned(rig);
+    const sha = commitInCell(cell.paths.spaceDir, "work.ts", "w\n", "only on a wip ref");
+    g(rig.origin.repo, ["fetch", "-q", cell.paths.spaceDir, `HEAD:refs/hive/wip/node/c1`]);
+    g(rig.origin.repo, ["update-ref", "refs/hive/capture/x", sha]);
+    assert.equal(g(rig.origin.repo, ["rev-parse", "refs/hive/wip/node/c1"]), sha);
+    const report = dirtyReport(cell.paths.wrapperDir);
+    assert.equal(report.unpushed, true);
+    assert.throws(() => deleteCell(cell.paths.wrapperDir), CellDeleteRefused);
+  } finally {
+    rig.cleanup();
+  }
+});
+
 test("delete.origin-gone: unknown origin counts as dirty (refuse without force)", () => {
   const rig = makeRig();
   try {

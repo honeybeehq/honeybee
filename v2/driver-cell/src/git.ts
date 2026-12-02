@@ -274,7 +274,7 @@ export function hasCommit(repo: string, sha: string): boolean {
 
 export function reachableFromRefs(repo: string, sha: string): boolean {
   if (!hasCommit(repo, sha)) return false;
-  const res = tryGit(repo, ["for-each-ref", "--count=1", "--format=%(refname)", "--contains", sha]);
+  const res = tryGit(repo, ["for-each-ref", "--count=1", "--format=%(refname)", "--contains", sha, "refs/heads/", "refs/tags/", "refs/remotes/"]);
   return res.status === 0 && res.stdout.trim().length > 0;
 }
 

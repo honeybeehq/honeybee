@@ -483,7 +483,7 @@ test("cell-retention.8 (HON-59): a Cell with a commit or a fetch in progress is 
   let daemon: DaemonHandle | null = null;
   try {
     daemon = await startDaemon(rig.dir, { env: { HIVE_TEST_RETENTION_INITIAL_DELAY_MS: "1500" } });
-    const client = await daemon.client();
+    let client = await daemon.client();
     const committing = await spawnIdle(client, "committing", rig.origin.repo);
     const fetching = await spawnIdle(client, "fetching", rig.origin.repo);
     const commitSpace = committing.view.bee!.cwd;
@@ -515,12 +515,15 @@ test("cell-retention.8 (HON-59): a Cell with a commit or a fetch in progress is 
     assert.equal(existsSync(join(commitSpace, ".git", "COMMIT_EDITMSG")), true);
     assert.match(log(), new RegExp(`cell\\.retention\\.git_active cell=${committing.view.cell!.id} .*path=\\.git/`));
     assert.match(log(), new RegExp(`cell\\.retention\\.git_active cell=${fetching.view.cell!.id} .*path=\\.git/objects/pack/tmp_`));
-    await waitFor(async () => {
-      const refused = await client.request<CellEvictResult>("cell.evict", { beeId: fetching.beeId }, 120_000);
-      assert.equal(refused.status, "refused", JSON.stringify(refused));
-      assert.ok(refused.reason === "git_active" || refused.reason === "op_in_flight", JSON.stringify(refused));
-      return refused.reason === "git_active";
-    }, "cell.evict refuses the fetching Cell as git_active", 30_000, 100);
+    await daemon.stop();
+    const configPath = join(rig.dir, "config.json");
+    const config = JSON.parse(readFileSync(configPath, "utf8")) as { cells: { retention: Record<string, unknown> } };
+    writeFileSync(configPath, JSON.stringify({ ...config, cells: { ...config.cells, retention: { ...config.cells.retention, enabled: false } } }));
+    daemon = await startDaemon(rig.dir);
+    client = await daemon.client();
+    const refused = await client.request<CellEvictResult>("cell.evict", { beeId: fetching.beeId }, 120_000);
+    assert.equal(refused.status, "refused", JSON.stringify(refused));
+    assert.equal(refused.reason, "git_active");
 
     writeFileSync(release, "");
     assert.equal(await commit.done, 0, "the commit finished in its Cell");
@@ -531,7 +534,7 @@ test("cell-retention.8 (HON-59): a Cell with a commit or a fetch in progress is 
     for (const bee of [committing, fetching]) {
       await waitFor(async () => {
         const result = await client.request<CellEvictResult>("cell.evict", { beeId: bee.beeId }, 120_000);
-        if (result.status === "refused") assert.ok(result.reason === "git_active" || result.reason === "op_in_flight", `${bee.view.bee!.name}: ${JSON.stringify(result)}`);
+        if (result.status === "refused") assert.equal(result.reason, "git_active", `${bee.view.bee!.name}: ${JSON.stringify(result)}`);
         return result.status === "evicted";
       }, `${bee.view.bee!.name} evicted once git is quiet`, 60_000, 500);
     }
