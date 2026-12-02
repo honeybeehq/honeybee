@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const logPath = process.env.AGY_STUB_LOG;
@@ -14,7 +14,12 @@ let nextSession = 1;
 let activePrompt;
 let pendingPermission;
 let nextServerRequest = 1;
-log({ argv: process.argv.slice(2), autoUpdateDisabled: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, authMethodEnv: process.env.HIVE_AGY_AUTH_METHOD ?? null });
+const given = process.argv.slice(2);
+const geminiAt = given.indexOf("--gemini-dir");
+const geminiDir = geminiAt >= 0 ? given[geminiAt + 1] : null;
+const accountHome = geminiDir ? dirname(geminiDir) : process.env.HOME ?? "";
+log({ argv: geminiAt >= 0 ? [...given.slice(0, geminiAt), ...given.slice(geminiAt + 2)] : given, autoUpdateDisabled: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, authMethodEnv: process.env.HIVE_AGY_AUTH_METHOD ?? null });
+log({ geminiDir, home: process.env.HOME ?? null });
 
 function log(value) {
   if (logPath) appendFileSync(logPath, `${JSON.stringify(value)}\n`);
@@ -88,12 +93,12 @@ function configure(message) {
 }
 
 function systemPromptAdvertised() {
-  return !existsSync(join(process.env.HOME ?? "", "agy-stub-no-system-prompt"));
+  return !existsSync(join(accountHome, "agy-stub-no-system-prompt"));
 }
 
 function stopShape() {
   try {
-    return JSON.parse(readFileSync(join(process.env.HOME ?? "", "agy-stub-stop.json"), "utf8"));
+    return JSON.parse(readFileSync(join(accountHome, "agy-stub-stop.json"), "utf8"));
   } catch {
     return null;
   }

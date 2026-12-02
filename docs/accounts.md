@@ -169,10 +169,20 @@ hive login codex-work --remote        # device code instead of the localhost cal
 
 ### agy (Google Antigravity CLI)
 
-Each agy account keeps its sign-in in its own home. Honeybee runs agy with
-`HOME=<account home>` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, so agy writes
-its login to `.gemini/antigravity-cli/` in that home. Without this, agy would use
-one macOS Keychain item for every sign-in. The four methods are agy's own ACP
+Each agy account keeps its sign-in in its own home, under
+`.gemini/antigravity-cli/`. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` makes agy write
+its login there; without it agy would use one macOS Keychain item for every
+sign-in.
+
+A session runs as `agy acp --gemini-dir <account home>/.gemini` with the
+person's own `HOME`. agy then keeps all of its own files (sign-in, config,
+skills, MCP tool schemas, conversations) in the account home, and everything
+else in the session (git, gh, ssh, package caches, the `hive` command) reads the
+person's home. A bee whose stored environment still names the account home as
+`HOME`, from before this arrangement, runs the same way.
+
+Honeybee's own account work (the sign-in, the sign-in check, the token refresh)
+still runs agy with `HOME=<account home>`. The four methods are agy's own ACP
 auth methods:
 
 - `oauth-personal` (the default, "Sign in with Google") and `oauth-business`

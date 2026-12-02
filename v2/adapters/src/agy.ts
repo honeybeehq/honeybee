@@ -23,6 +23,8 @@ import { agyMcpServer } from "./agyMcpSchema.ts";
 
 export const AGY_ACP_SUBCOMMAND = "acp";
 export const AGY_AUTH_METHOD_ENV = "HIVE_AGY_AUTH_METHOD";
+export const AGY_GEMINI_DIR_ENV = "HIVE_AGY_GEMINI_DIR";
+export const AGY_GEMINI_DIR_FLAG = "--gemini-dir";
 
 export interface AgyAcpOptions {
   cwd: string;

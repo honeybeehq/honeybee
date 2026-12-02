@@ -248,6 +248,8 @@ import {
   agyArgGrammar,
   agySpawnPlan,
   AGY_AUTH_METHOD_ENV,
+  AGY_GEMINI_DIR_ENV,
+  AGY_GEMINI_DIR_FLAG,
   claudeAdapter,
   claudeArgGrammar,
   codexAdapter,
@@ -594,6 +596,11 @@ function agyMcpConfigFiles(files: readonly string[], read?: (path: string) => st
   return out;
 }
 
+export function isAccountHomePath(value: string, accountHome: string, homesDir: string): boolean {
+  const path = resolve(value);
+  return path === resolve(accountHome) || path.startsWith(`${resolve(homesDir)}${sep}`);
+}
+
 export function composeSpawn(
   spec: AgentSpecConfig,
   adapterName: string,
@@ -638,7 +645,7 @@ export function composeSpawn(
         ...(authMethodId ? { authMethodId } : {}),
         ...(bee.providerSessionId ? { resumeSessionId: bee.providerSessionId } : {}),
       }),
-      args: plan.argv, model: plan.model,
+      args: spawnEnv[AGY_GEMINI_DIR_ENV] ? [...plan.argv, AGY_GEMINI_DIR_FLAG, spawnEnv[AGY_GEMINI_DIR_ENV]] : plan.argv, model: plan.model,
     };
   }
   if (adapterName === "kimi") {
@@ -6216,6 +6223,14 @@ export class HiveDaemon {
       if (!account) throw new Error(`${label}: bee ${bee.id} is bound to unknown account ${bee.account}`);
       accountEnv = { ...this.accounts.homeEnvOf(account), ...this.accounts.credentialEnvOf(account) };
       beeEnv = this.accounts.nativeBeeEnv(account, bee.env);
+      if (account.harness === "agy" && accountEnv.HOME === account.homePath) {
+        delete accountEnv.HOME;
+        accountEnv[AGY_GEMINI_DIR_ENV] = join(account.homePath, ".gemini");
+        if (beeEnv.HOME !== undefined && isAccountHomePath(beeEnv.HOME, account.homePath, this.cfg.accounts.homesDir)) {
+          const { HOME: _accountHome, ...rest } = beeEnv;
+          beeEnv = rest;
+        }
+      }
     }
     const env: Record<string, string> = {
       ...(process.env as Record<string, string>),
