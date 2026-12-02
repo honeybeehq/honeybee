@@ -27,7 +27,16 @@ export interface ListModel {
   banners: string[];
   now: number;
   note: string | null;
+  help?: boolean;
 }
+
+export const LIST_KEYS: readonly string[] = [
+  "↑/↓ or j/k  choose a session",
+  "Enter       open it",
+  "n           new session, like the chosen one (or /new inside a session)",
+  "?           these keys",
+  "q, Ctrl-C   quit",
+];
 
 export function needsYou(entry: RosterEntry): boolean {
   return entry.attention === "question" || entry.attention === "blocked" || entry.attention === "waiting";
@@ -43,6 +52,16 @@ export function listFrame(model: ListModel, rows: number, columns: number): Fram
   out.push([]);
   const nameWidth = Math.max(8, Math.min(32, Math.max(0, ...model.entries.map((entry) => cellWidth(shown(entry.name))))));
   out.push(line(`  ${padCells("STATE", 10)} ${padCells("SESSION", nameWidth)} ${padCells("ID", 9)} ${padCells("AGENT", 7)} ${padCells("OUTPUT", 9)} WHY`, "dim"));
+  if (model.help) {
+    out.push(line("Keys", "title"));
+    for (const text of LIST_KEYS) out.push(line(`  ${text}`));
+    out.push([]);
+    out.push(line("Inside a session, /help lists its commands.", "dim"));
+    while (out.length < rows - 1) out.push([]);
+    out.length = rows - 1;
+    out.push(line("any key closes this", "dim"));
+    return { lines: out, cursor: null };
+  }
   const room = Math.max(1, rows - out.length - 2);
   const top = Math.max(0, Math.min(model.selected - Math.floor(room / 2), model.entries.length - room));
   model.entries.slice(top, top + room).forEach((entry, offset) => {
@@ -56,6 +75,6 @@ export function listFrame(model: ListModel, rows: number, columns: number): Fram
   if (model.entries.length === 0) out.push(line("  No active sessions.", "dim"));
   while (out.length < rows - 1) out.push([]);
   out.length = rows - 1;
-  out.push(line(model.note ?? "↑/↓ choose · Enter open · q quit", "dim"));
+  out.push(line(model.note ?? "↑/↓ choose · Enter open · n new · ? keys · q quit", "dim"));
   return { lines: out, cursor: null };
 }

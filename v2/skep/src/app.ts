@@ -1,6 +1,6 @@
 import { resolveBeeIn } from "../../cli/src/main.ts";
 import type { MailPendingMessage, MailPendingResult, QuestionRow } from "../../core/src/types.ts";
-import { RpcError, type ListResult, type ViewResult } from "../../daemon/src/protocol.ts";
+import { RpcError, type ListResult, type NodeHarnessesResult, type SpawnResult, type ViewResult } from "../../daemon/src/protocol.ts";
 import { actLabel, keyed, type Act, type ActOutcome, type KeyedAct } from "./acts.ts";
 import { Composer, URGENCY_COMMANDS, composerLines, type ComposerAction, type Urgency } from "./composer.ts";
 import { editInEditor } from "./editor.ts";
@@ -8,6 +8,7 @@ import { KeyParser, type KeyEvent } from "./keys.ts";
 import { HivedLink, stateLine, type LinkState } from "./link.ts";
 import { Sender, type KernelExecution } from "./sender.ts";
 import { listFrame } from "./listView.ts";
+import { FALLBACK_HARNESS, NewSessionForm, formDefaults, formFrame, offeredHarnesses, type SessionSource, type SpawnRequest } from "./newSession.ts";
 import { Roster, openQuestions, refreshFor, type Change, type OpenQuestion } from "./roster.ts";
 import { fitHint, sessionFrame, stateWord } from "./sessionView.ts";
 import { OWN_MARK, line, lines, ownSpan, span, type Line, type Screen, type Style } from "./term.ts";
@@ -35,6 +36,7 @@ export const LEAVE_AGAIN_MS = 3000;
 export const CONFIRM_MS = 10_000;
 export const MAX_ROWS = 4000;
 export const TRIM_BATCH = 500;
+export const SPAWN_TIMEOUT_MS = 30_000;
 
 export type ActState = "sending" | "done" | "refused" | "unsent" | "unconfirmed" | "taken" | "held";
 
@@ -177,6 +179,11 @@ export class App {
   private quitWarnedAt = -Infinity;
   private finished = false;
   private editing = false;
+  private form: NewSessionForm | null = null;
+  private listHelp = false;
+  private harnesses: string[] | null = null;
+  private harnessLoad: Promise<void> | null = null;
+  private lastStarted: SessionSource | null = null;
   private done: (code: number) => void = () => undefined;
   readonly link: HivedLink;
   private readonly screen: Screen;
@@ -372,7 +379,7 @@ export class App {
     if (session && beeIds.includes(session.beeId)) {
       void this.refreshPending(session);
       const path = this.roster.view(session.beeId)?.bee?.sessionLogPath ?? null;
-      if (session.opened && path !== session.logPath) void this.openFeed(session);
+      if (session.opened && (path !== session.logPath || session.feed?.awaitingLog)) void this.openFeed(session);
     }
     this.draw();
   }
@@ -509,7 +516,7 @@ export class App {
     if (this.drawTimer || this.finished) return;
     this.drawTimer = setTimeout(() => {
       this.drawTimer = null;
-      this.guard(() => this.screen.draw(this.session ? this.sessionFrameNow(this.session) : this.listFrameNow()));
+      this.guard(() => this.screen.draw(this.form ? formFrame(this.form, this.banners(), this.screen.rows, this.screen.columns) : this.session ? this.sessionFrameNow(this.session) : this.listFrameNow()));
     }, 16);
   }
 
@@ -530,7 +537,7 @@ export class App {
   private listFrameNow(): ReturnType<typeof listFrame> {
     const entries = this.listEntries();
     const note = this.note ?? (this.selectionLost ? "The session you had chosen left the list. ↑/↓ to choose another." : null);
-    return listFrame({ entries, selected: this.selectionLost ? -1 : this.selectedIndex, banners: this.banners(), now: Date.now(), note }, this.screen.rows, this.screen.columns);
+    return listFrame({ entries, selected: this.selectionLost ? -1 : this.selectedIndex, banners: this.banners(), now: Date.now(), note, help: this.listHelp }, this.screen.rows, this.screen.columns);
   }
 
   private actLines(session: SessionState): Line[] {
@@ -598,7 +605,8 @@ export class App {
   private onInput(chunk: string): void {
     if (this.editing) return;
     for (const event of this.keys.push(chunk)) {
-      if (this.session) this.onSessionKey(this.session, event);
+      if (this.form) this.onFormKey(this.form, event);
+      else if (this.session) this.onSessionKey(this.session, event);
       else this.onListKey(event);
     }
   }
@@ -624,8 +632,17 @@ export class App {
 
   private onListKey(event: KeyEvent): void {
     this.note = null;
+    if (this.listHelp) {
+      this.listHelp = false;
+      if (!(event.type === "key" && event.name === "ctrl-c")) return this.draw();
+    }
     if (event.type === "text") {
       if (event.text === "q") return this.quitFromList();
+      if (event.text === "?") this.listHelp = true;
+      if (event.text === "n") {
+        this.listEntries();
+        return this.openForm(this.selectionLost || this.selectedId === null ? null : this.sourceOf(this.selectedId), "");
+      }
       if (event.text === "j") this.moveSelection(1);
       if (event.text === "k") this.moveSelection(-1);
     } else if (event.type === "key") {
@@ -813,8 +830,11 @@ export class App {
         this.perform(session, keyed({ kind: "cancel", beeId, messageId: target.messageId }));
         return true;
       }
+      case "new":
+        this.openForm(this.sourceOf(beeId), arg);
+        return true;
       case "help":
-        session.status = "Tab cycles urgency (next, now, when idle) · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /take <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · start with // to send a message that begins with a slash";
+        session.status = "Tab cycles urgency (next, now, when idle) · /new [first message] starts a new session like this one · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /take <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · start with // to send a message that begins with a slash";
         return true;
       default:
         session.status = `/${flat(name, 30)} is not a command, so nothing was sent. To send it as a message, start it with //.`;
@@ -842,6 +862,79 @@ export class App {
       const words = "unavailable" in answer ? `${answer.unavailable}.` : answer.error;
       session.status = `Act ${record.number} was not taken back: ${words} It stays with Apiary, so the text is not returned.`;
     }
+    this.draw();
+  }
+
+  private sourceOf(beeId: string): SessionSource | null {
+    const bee = this.roster.view(beeId)?.bee;
+    return bee ? { agent: bee.agent, cwd: bee.cwd ?? "", substrate: bee.substrate ?? "hsr", args: bee.args ?? null } : null;
+  }
+
+  private loadHarnesses(): Promise<void> {
+    this.harnessLoad ??= (async () => {
+      try {
+        const { harnesses } = await this.link.request<NodeHarnessesResult>("node.harnesses", {});
+        this.harnesses = offeredHarnesses(harnesses);
+        if (this.form && !this.form.busy) {
+          this.form.offer(this.harnesses);
+          this.draw();
+        }
+      } catch {
+        return;
+      } finally {
+        this.harnessLoad = null;
+      }
+    })();
+    return this.harnessLoad;
+  }
+
+  /** Opens the new-session form over the list or the open session, on the source session's harness, model and directory. */
+  private openForm(source: SessionSource | null, prompt: string): void {
+    const known = this.harnesses ?? [...new Set([source?.agent, this.lastStarted?.agent, FALLBACK_HARNESS].filter((agent): agent is string => typeof agent === "string" && agent.length > 0))];
+    this.form = new NewSessionForm(formDefaults({ harnesses: known, source, last: this.lastStarted, cwd: process.cwd() }));
+    if (prompt.length > 0) this.form.press({ type: "paste", text: prompt });
+    if (this.harnesses === null) void this.loadHarnesses();
+    this.draw();
+  }
+
+  private onFormKey(form: NewSessionForm, event: KeyEvent): void {
+    const action = form.press(event);
+    if (action.type === "cancel") this.form = null;
+    if (action.type === "submit") {
+      const request = form.request();
+      if ("error" in request) {
+        form.status = request.error;
+        form.focus = request.field;
+      } else void this.spawn(form, request);
+    }
+    this.draw();
+  }
+
+  private async spawn(form: NewSessionForm, request: SpawnRequest): Promise<void> {
+    form.busy = true;
+    form.status = `Starting ${flat(request.name, 40)} on ${request.agent} in ${request.cwd}…`;
+    this.draw();
+    let result: SpawnResult;
+    try {
+      result = await this.link.request<SpawnResult>("spawn", { ...request }, SPAWN_TIMEOUT_MS);
+    } catch (error) {
+      form.busy = false;
+      const message = error instanceof Error ? error.message : String(error);
+      form.status = error instanceof RpcError
+        ? `Honeybee refused the new session: ${flat(message, 200)}`
+        : `Not confirmed: ${flat(message, 200)}. Enter asks again with the same key, so Honeybee still starts only one session.`;
+      return this.draw();
+    }
+    this.lastStarted = { agent: request.agent, cwd: request.cwd, substrate: "hsr", args: request.args ?? null };
+    if (this.form === form) this.form = null;
+    try {
+      this.roster.setView(result.beeId, await this.link.request<ViewResult>("view", { beeId: result.beeId }));
+    } catch {
+      // The watch stream brings the view; the session opens on what the roster has.
+    }
+    this.selectedId = result.beeId;
+    this.openSession(result.beeId, true);
+    if (this.session) this.session.status = `Started ${flat(request.name, 40)} (${result.humanRef ?? result.handle ?? result.beeId.slice(0, 8)}) on ${request.agent}${result.messageId ? " with your first message" : ""}.`;
     this.draw();
   }
 

@@ -66,6 +66,8 @@ skep reviewer     # open one bee by handle, unique name or id prefix
 
 An open bee shows its transcript, followed live, and a composer: Alt-Enter adds a line, Ctrl-X Ctrl-E opens `$EDITOR`, Tab cycles urgency. A send goes through Apiary when its kernel answers and straight to the daemon when it does not. `/help` lists the commands: answer the open question, cancel queued mail, interrupt, stop, revive and archive. When skep cannot confirm a message landed, `/resend <n>` sends it again under the same key and `/take <n>` puts its text back in the composer. After a Honeybee update skep restarts once into the installed runtime's client.
 
+To start a bee, press `n` in the list (or type `/new [first message]` in an open bee). The form starts on the chosen bee's harness, model and directory, or the last one skep started; type an optional first message and press Enter, and skep opens the new bee. Tab and the arrows move between fields, ←/→ picks the harness, Esc cancels. `?` in the list shows its keys.
+
 skep needs a terminal; use `hive` in scripts. `--data-dir` and `--socket` pick the daemon, `--kernel-home` the Apiary kernel (default `$APIARY_KERNEL_HOME`, else `~/.apiary/kernel`). `skep --version` names the commit it was built from.
 
 ## Bee IDs

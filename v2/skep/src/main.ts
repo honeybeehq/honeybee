@@ -4,6 +4,7 @@ import { REEXEC_ENV, currentClient, ownPath, putCarry, reexecDecision, runReexec
 import { writeErr, writeOut } from "./text.ts";
 import { KernelLink, kernelHome } from "./kernel.ts";
 import { HivedLink } from "./link.ts";
+import { LIST_KEYS } from "./listView.ts";
 import { changes, openQuestions } from "./roster.ts";
 import { CLIENT_NAME } from "./name.ts";
 import { versionLine } from "./version.ts";
@@ -42,6 +43,14 @@ const USAGE = [
   `Usage: ${CLIENT_NAME} [session] [--data-dir dir] [--socket path] [--kernel-home dir]`,
   "  no session: the live list, sessions that need you on top",
   "  session:    a handle, unique name or id prefix",
+  "",
+  "In the list:",
+  ...LIST_KEYS.map((text) => `  ${text}`),
+  "",
+  "New session (n in the list, /new [first message] in a session):",
+  "  starts on the chosen session's harness, model and directory, or the last one skep started;",
+  "  type an optional first message and press Enter. Tab/↑/↓ move between fields, ←/→ pick the harness,",
+  "  Esc cancels. skep opens the new session once Honeybee accepts it.",
 ].join("\n");
 
 export async function runSkep(argv: string[]): Promise<number> {

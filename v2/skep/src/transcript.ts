@@ -237,6 +237,8 @@ export class TranscriptFeed {
   private segments: TranscriptSegmentObjectRow[] = [];
   private storeRoot: string | null = null;
   private tail: LogTail | null = null;
+  /** The session has a log path but has not written the file yet (a session just started); open again once it has. */
+  awaitingLog = false;
   private watcher: FSWatcher | null = null;
   private poll: NodeJS.Timeout | null = null;
   private gap: NodeJS.Timeout | null = null;
@@ -274,6 +276,7 @@ export class TranscriptFeed {
     this.stopFollow();
     this.tail = null;
     let note: string | null = read.note;
+    this.awaitingLog = false;
     if (sessionLogPath) {
       try {
         const opened = openInside(sessionLogPath, this.dataDir);
@@ -287,7 +290,8 @@ export class TranscriptFeed {
         if (tailRows !== "shrunk") for (const row of tailRows) if (row.line > last) rows.push(row);
         if (this.tail.skippedLongLines > 0) note = `${this.tail.skippedLongLines} log line${this.tail.skippedLongLines === 1 ? " was" : "s were"} over 32 MiB and skipped.`;
       } catch (error) {
-        note = error instanceof OutsideError ? "This session's log is outside Honeybee's data folder, so skep does not read it; showing what Honeybee has cut." : error instanceof NotRegularError ? "This session's log is not a plain file, so skep does not read it; showing what Honeybee has cut." : "The session log is not readable from here; showing what Honeybee has cut.";
+        this.awaitingLog = (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+        note = this.awaitingLog ? "The session has not written its log yet; its transcript shows here as soon as it does." : error instanceof OutsideError ? "This session's log is outside Honeybee's data folder, so skep does not read it; showing what Honeybee has cut." : error instanceof NotRegularError ? "This session's log is not a plain file, so skep does not read it; showing what Honeybee has cut." : "The session log is not readable from here; showing what Honeybee has cut.";
       }
     }
     this.listener.note(note);

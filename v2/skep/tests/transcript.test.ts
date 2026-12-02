@@ -240,3 +240,22 @@ test("1: a path outside the data folder is refused before it is opened", () => {
   execFileSync("mkfifo", [fifo]);
   assert.equal(openInside(fifo, dataDir), "outside");
 });
+
+test("a session that has not written its log yet says so and is marked to open again; once the file exists it reads", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "skep-data-"));
+  mkdirSync(join(dataDir, "logs"));
+  const path = join(dataDir, "logs", "new.jsonl");
+  const notes: Array<string | null> = [];
+  let shown: Row[] = [];
+  const link = { request: async () => ({ beeId: "b", segments: [], store: null, cursor: null, historyStartLine: null }) };
+  const feed = new TranscriptFeed("b", "claude", link as never, { rows: (rows) => { shown = rows; }, note: (text) => notes.push(text) }, dataDir, dataDir);
+  await feed.open(path);
+  assert.equal(feed.awaitingLog, true);
+  assert.match(notes.at(-1) ?? "", /has not written its log yet/);
+  writeFileSync(path, `${user("first")}\n`);
+  await feed.open(path);
+  assert.equal(feed.awaitingLog, false);
+  assert.equal(notes.at(-1), null);
+  assert.equal(shown.length, 1);
+  feed.close();
+});

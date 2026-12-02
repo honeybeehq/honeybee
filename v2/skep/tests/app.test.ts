@@ -620,3 +620,105 @@ test("8: a signal while the editor is open leaves the terminal restored when the
     else process.env.VISUAL = previous;
   }
 });
+
+function placed(id: string, name: string, agent: string, cwd: string, args: string[] | null = null): ViewResult {
+  const out = view(id, name);
+  Object.assign(out.bee as unknown as Record<string, unknown>, { agent, cwd, substrate: "hsr", args });
+  return out;
+}
+
+function spawner(created: ViewResult, harnesses = ["claude", "codex"]): Handler {
+  return (verb, params) => {
+    if (verb === "node.harnesses") return { harnesses: [...harnesses.map((harness) => ({ harness, present: true, unavailable: null })), { harness: "muse", present: true, unavailable: "keychain" }] };
+    if (verb === "spawn") return { beeId: created.bee!.id, handle: "CX.new1", humanRef: null, commandId: 9, messageId: params.prompt ? 3 : null };
+    if (verb === "view") return created;
+    return {};
+  };
+}
+
+test("new session: n in the list opens the form on the chosen session's harness, model and directory; Enter starts it and opens it", async () => {
+  const created = placed("b9", "fresh", "codex", process.cwd());
+  const { screen, calls, app } = boot(spawner(created), [placed("b1", "one", "claude", "/nope"), placed("b2", "two", "codex", process.cwd(), ["--model", "gpt-5"])], [], null);
+  await tick();
+  screen.type("j", "n");
+  await tick();
+  assert.match(screen.text(), /New session/);
+  assert.match(screen.text(), /\[codex\]/);
+  assert.match(screen.text(), /gpt-5/);
+  assert.doesNotMatch(screen.text(), /muse/, "a harness this computer cannot run is not offered");
+  screen.type("look around");
+  screen.type(ENTER);
+  await tick(80);
+  const spawn = calls.find((call) => call.verb === "spawn");
+  assert.ok(spawn);
+  assert.equal(spawn.params.agent, "codex");
+  assert.equal(spawn.params.cwd, process.cwd());
+  assert.equal(spawn.params.prompt, "look around");
+  assert.equal(spawn.params.parentId, null);
+  assert.deepEqual(spawn.params.args, ["--model", "gpt-5"]);
+  assert.match(String(spawn.params.idempotencyKey), /^skep-spawn-/);
+  assert.match(screen.text(), /^fresh/m, "the new session is open");
+  assert.match(screen.text(), /Started look around \(CX\.new1\) on codex with your first message/);
+  screen.type("\x03");
+  await tick();
+  assert.match(screen.text(), /sessions/, "Ctrl-C goes back to the list");
+  app.crash("end");
+});
+
+test("new session: /new in a session prefills the first message, and a refusal keeps the form with the reason", async () => {
+  let refuse = true;
+  const created = placed("b9", "fresh", "claude", process.cwd());
+  const base = spawner(created);
+  const { screen, calls, app } = boot((verb, params) => {
+    if (verb === "spawn" && refuse) throw new RpcError("invalid_request", "unknown agent");
+    return base(verb, params);
+  }, [placed("b1", "one", "claude", process.cwd())]);
+  await tick();
+  screen.type("/new write the docs", ENTER);
+  await tick();
+  assert.match(screen.text(), /New session/);
+  assert.match(screen.text(), /write the docs/);
+  screen.type(ENTER);
+  await tick(60);
+  assert.match(screen.text(), /Honeybee refused the new session: unknown agent/);
+  assert.match(screen.text(), /New session/);
+  const first = calls.find((call) => call.verb === "spawn")!;
+  refuse = false;
+  screen.type(ENTER);
+  await tick(80);
+  const spawns = calls.filter((call) => call.verb === "spawn");
+  assert.equal(spawns.length, 2);
+  assert.equal(spawns[1]!.params.idempotencyKey, first.params.idempotencyKey, "trying again uses the same key");
+  assert.match(screen.text(), /^fresh/m);
+  app.crash("end");
+});
+
+test("new session: a directory that does not exist is refused in the form without asking Honeybee; Esc goes back", async () => {
+  const { screen, calls, app } = boot(spawner(placed("b9", "x", "claude", "/")), [placed("b1", "one", "claude", "/definitely/not/here")], [], null);
+  await tick();
+  screen.type("n", ENTER);
+  await tick(60);
+  assert.match(screen.text(), /\/definitely\/not\/here is not a directory/);
+  assert.equal(calls.filter((call) => call.verb === "spawn").length, 0);
+  screen.type("\x1b");
+  await tick(80);
+  assert.match(screen.text(), /n new · \? keys · q quit/);
+  app.crash("end");
+});
+
+test("list keys: ? shows the keys including n, any key closes it; j/k/q still do what they did", async () => {
+  const { screen, app, run } = boot(() => ({}), [view("b1", "one"), view("b2", "two")], [], null);
+  await tick();
+  screen.type("?");
+  await tick();
+  assert.match(screen.text(), /n {11}new session/);
+  screen.type("j");
+  await tick();
+  assert.match(screen.text(), /^> .*one/m, "the key that closed the help did nothing else");
+  screen.type("j");
+  await tick();
+  assert.match(screen.text(), /^> .*two/m);
+  screen.type("k", "q");
+  assert.equal(await run, 0);
+  void app;
+});
