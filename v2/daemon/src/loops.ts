@@ -239,6 +239,7 @@ export interface DaemonCoreOptions {
   removeSessionLog?: (path: string) => void;
   removeThreadArtifacts?: (operationId: string) => void;
   removeBeeTmp?: (beeId: string) => void;
+  removeAgySession?: (beeId: string) => void;
   /** A deleted bee's Cell work bundle is dropped with it. */
   removeCellWork?: (beeId: string, cellId: string) => void;
   /**
@@ -382,6 +383,7 @@ export class DaemonCore {
   private readonly removeThreadArtifacts: ((operationId: string) => void) | null;
   private readonly removeSessionLog: ((path: string) => void) | null;
   private readonly removeBeeTmp: ((beeId: string) => void) | null;
+  private readonly removeAgySession: ((beeId: string) => void) | null;
   private readonly removeCellWork: ((beeId: string, cellId: string) => void) | null;
   private readonly onFlagEvidence: ((ev: FlagEvidenceLike) => void) | null;
   private readonly beforeTurn: ((beeId: string, generation: number) => boolean) | null;
@@ -440,6 +442,7 @@ export class DaemonCore {
     this.removeSessionLog = opts.removeSessionLog ?? null;
     this.removeThreadArtifacts = opts.removeThreadArtifacts ?? null;
     this.removeBeeTmp = opts.removeBeeTmp ?? null;
+    this.removeAgySession = opts.removeAgySession ?? null;
     this.removeCellWork = opts.removeCellWork ?? null;
     this.onFlagEvidence = opts.onFlagEvidence ?? null;
     this.beforeTurn = opts.beforeTurn ?? null;
@@ -1358,6 +1361,7 @@ export class DaemonCore {
         }
         if (threadOperation) this.removeThreadArtifacts?.(threadOperation.id);
         this.removeBeeTmp?.(cmd.beeId);
+        this.removeAgySession?.(cmd.beeId);
         if (deletedCellId != null) this.removeCellWork?.(cmd.beeId, deletedCellId);
         this.log(`cmd.delete id=${cmd.id} bee=${cmd.beeId}`);
         return true;

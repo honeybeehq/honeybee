@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -17,9 +17,10 @@ let nextServerRequest = 1;
 const given = process.argv.slice(2);
 const geminiAt = given.indexOf("--gemini-dir");
 const geminiDir = geminiAt >= 0 ? given[geminiAt + 1] : null;
-const accountHome = geminiDir ? dirname(geminiDir) : process.env.HOME ?? "";
+const accountHome = geminiDir ? dirname(dirname(realpathSync(join(geminiDir, "antigravity-cli")))) : process.env.HOME ?? "";
 log({ argv: geminiAt >= 0 ? [...given.slice(0, geminiAt), ...given.slice(geminiAt + 2)] : given, autoUpdateDisabled: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, authMethodEnv: process.env.HIVE_AGY_AUTH_METHOD ?? null });
 log({ geminiDir, home: process.env.HOME ?? null });
+log({ startedAt: Date.now(), pid: process.pid, startedIn: geminiDir });
 
 function log(value) {
   if (logPath) appendFileSync(logPath, `${JSON.stringify(value)}\n`);
@@ -216,11 +217,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     sessions.set(sessionId, state);
     update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [] });
     update(sessionId, { sessionUpdate: "usage_update", used: 0, size: CONTEXT[state.model] });
-    send({ jsonrpc: "2.0", id: message.id, result: {
+    const answer = () => { log({ sessionSetUpAt: Date.now(), pid: process.pid }); send({ jsonrpc: "2.0", id: message.id, result: {
       ...(resumed ? {} : { sessionId }),
       models: { availableModels: availableModels(), currentModelId: `${state.model}-${state.level}` },
       configOptions: configOptions(state),
-    } });
+    } }); };
+    const delay = Number(process.env.AGY_STUB_SETUP_DELAY_MS ?? 0);
+    if (delay > 0) setTimeout(answer, delay);
+    else answer();
     return;
   }
   if (message.method === "session/set_config_option") return configure(message);

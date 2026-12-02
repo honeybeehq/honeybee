@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
@@ -543,11 +543,13 @@ test("a live agy runtime whose bee lost its account across a daemon restart gets
   }
 });
 
-test("an agy bee given --mcp-config gets its http servers through the bridge and its stdio servers behind the schema filter; sse is refused and the token is never written anywhere", { timeout: 180_000 }, async () => {
+test("an agy bee given --mcp-config gets its servers through agy's own mcp_config.json in a folder of its own, so agy loads their tools on demand; sse is refused and the token stays out of ACP and the logs", { timeout: 180_000 }, async () => {
   const { client, daemon, dir, log, cleanup, account } = await rig();
   try {
     assert.ok((await client.request<DeployInfoResult>("deployInfo")).capabilities.includes("agy.mcp_config.v1"));
     const a = await account("a");
+    mkdirSync(join(a.home, ".gemini", "config", "skills"), { recursive: true });
+    writeFileSync(join(a.home, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { own: { command: "/usr/local/bin/own", args: [] }, local: { command: "/usr/local/bin/old", args: [] } } }));
     const token = "Bearer kernel-token-c0ffee";
     const configPath = join(dir, "bee-mcp.json");
     writeFileSync(configPath, JSON.stringify({ mcpServers: {
@@ -559,19 +561,68 @@ test("an agy bee given --mcp-config gets its http servers through the bridge and
     await waitFor(async () => (await client.request<ViewResult>("view", { beeId })).view.runtimeState === "idle" ? true : null, "agy booted", 60_000);
     const boot = stubLog(log).find((m) => Array.isArray(m.argv)) as { argv: string[] };
     assert.equal(boot.argv.includes("--mcp-config"), false, "agy itself never sees --mcp-config");
-    const sessionNew = stubLog(log).find((m) => m.method === "session/new") as { params: { mcpServers: Array<{ name: string; command: string; args: string[] }> } };
-    const servers = new Map(sessionNew.params.mcpServers.map((server) => [server.name, server]));
-    assert.deepEqual([...servers.keys()].sort(), ["apiary-kernel", "local"]);
-    assert.deepEqual(servers.get("apiary-kernel")!.args.slice(2), ["--", configPath, "apiary-kernel"]);
-    assert.deepEqual(servers.get("local")!.args.slice(2), ["--", "/usr/local/bin/foundation", "mcp"]);
+    const sessionNew = stubLog(log).find((m) => m.method === "session/new") as { params: { mcpServers: unknown[] } };
+    assert.deepEqual(sessionNew.params.mcpServers, [], "no server goes through session/new, where agy would load every tool up front and drop the largest");
+
+    const sessionDir = join(a.home, ".gemini-sessions", beeId);
+    const placed = stubLog(log).find((m) => "geminiDir" in m) as { geminiDir: string };
+    assert.equal(placed.geminiDir, sessionDir, "agy runs in the session's own folder");
+    assert.equal(lstatSync(join(sessionDir, "antigravity-cli")).isSymbolicLink(), true);
+    assert.equal(realpathSync(join(sessionDir, "antigravity-cli")), realpathSync(join(a.home, ".gemini", "antigravity-cli")), "the sign-in and conversations stay the account's");
+    assert.equal(realpathSync(join(sessionDir, "config", "skills")), realpathSync(join(a.home, ".gemini", "config", "skills")), "the account's skills are the session's");
+    const file = join(sessionDir, "config", "mcp_config.json");
+    assert.equal(lstatSync(file).isSymbolicLink(), false);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { mcpServers: {
+      own: { command: "/usr/local/bin/own", args: [] },
+      local: { command: "/usr/local/bin/foundation", args: ["mcp"] },
+      "apiary-kernel": { type: "http", url: "http://127.0.0.1:9/mcp", headers: { Authorization: token } },
+    } }, "the account's own servers stay, the session's win a shared name, and sse is left out");
+    assert.equal(JSON.parse(readFileSync(join(a.home, ".gemini", "config", "mcp_config.json"), "utf8")).mcpServers["apiary-kernel"], undefined, "the account's file is not written");
+
     const daemonLog = () => daemon.output() + readFileSync(join(dir, "hived.log"), "utf8");
     assert.ok(daemonLog().includes(`agy.mcp_config.refused bee=${beeId} file=${configPath} server=stream reason=sse transport`), "the sse entry is refused in the log");
-    assert.equal(readFileSync(log, "utf8").includes("kernel-token-c0ffee"), false, "not in what agy receives");
+    assert.equal(readFileSync(log, "utf8").includes("kernel-token-c0ffee"), false, "not in what agy receives over ACP");
     assert.equal(daemonLog().includes("kernel-token-c0ffee"), false, "not in the daemon log");
     const sessionLogPath = (await client.request<ViewResult>("view", { beeId })).bee?.sessionLogPath;
     assert.ok(sessionLogPath);
-    const sessionLog = readFileSync(sessionLogPath, "utf8");
-    assert.equal(sessionLog.includes("kernel-token-c0ffee"), false, "not in the session log");
+    assert.equal(readFileSync(sessionLogPath, "utf8").includes("kernel-token-c0ffee"), false, "not in the session log");
+
+    await client.request("delete", { beeId });
+    await waitFor(() => !existsSync(sessionDir) ? true : null, "deleting the bee removes its agy folder", 30_000);
+    assert.equal(existsSync(join(a.home, ".gemini", "antigravity-cli")), true, "and leaves the account's own files");
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("two agy sessions of one account never start at the same moment: the second waits until the first is past its start, and a session of another account does not wait", { timeout: 180_000 }, async () => {
+  const { client, daemon, dir, log, cleanup, account } = await rig((made) => {
+    const config = JSON.parse(readFileSync(join(made, "config.json"), "utf8")) as { agents: Record<string, { env: Record<string, string> }> };
+    config.agents.agy!.env.AGY_STUB_SETUP_DELAY_MS = "1500";
+    writeFileSync(join(made, "config.json"), JSON.stringify(config));
+  });
+  try {
+    const a = await account("a");
+    const b = await account("b");
+    const spawn = (name: string, accountId: string) => client.request<SpawnResult>("spawn", { name, agent: "agy", cwd: dir, args: ["acp"], account: accountId });
+    const [first, second, other] = await Promise.all([spawn("agy-one", a.id), spawn("agy-two", a.id), spawn("agy-other", b.id)]);
+    for (const { beeId } of [first, second, other]) {
+      await waitFor(async () => (await client.request<ViewResult>("view", { beeId })).view.runtimeState === "idle" ? true : null, `agy ${beeId} booted`, 60_000);
+    }
+    const rows = stubLog(log);
+    const started = rows.filter((m) => "startedAt" in m) as Array<{ startedAt: number; pid: number; startedIn: string }>;
+    const setUp = new Map((rows.filter((m) => "sessionSetUpAt" in m) as Array<{ sessionSetUpAt: number; pid: number }>).map((m) => [m.pid, m.sessionSetUpAt]));
+    assert.equal(started.length, 3);
+    const onA = started.filter((m) => m.startedIn === join(a.home, ".gemini")).sort((x, y) => x.startedAt - y.startedAt);
+    assert.equal(onA.length, 2);
+    assert.ok(onA[1]!.startedAt >= setUp.get(onA[0]!.pid)!, `the second session of the account started ${onA[1]!.startedAt - setUp.get(onA[0]!.pid)!} ms after the first was set up`);
+    const daemonLog = daemon.output() + readFileSync(join(dir, "hived.log"), "utf8");
+    const held = [first.beeId, second.beeId].filter((beeId) => daemonLog.includes(`runtime.start.held bee=${beeId} account=${a.id} code=agy_account_starting`));
+    assert.equal(held.length, 1, "exactly one of the two waited");
+    assert.ok(daemonLog.includes(`runtime.start.released bee=${held[0]} code=agy_account_starting`));
+    assert.equal(daemonLog.includes(`runtime.start.held bee=${other.beeId}`), false, "another account's session is not held");
   } finally {
     await daemon.stop();
     cleanup();

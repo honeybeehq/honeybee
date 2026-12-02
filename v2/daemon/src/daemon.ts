@@ -241,7 +241,8 @@ import {
 } from "./relocateSession.ts";
 import { REMOTE_SENDER_RE, isPeerSender } from "./envelope.ts";
 import { claudeProjectKey } from "../../adapters/src/claude.ts";
-import { agyMcpConfigServers } from "../../adapters/src/agyMcpSchema.ts";
+import { agyMcpConfigServers, agyStdioMcpServer, type AgyMcpServerEntry } from "../../adapters/src/agyMcpConfig.ts";
+import { agySessionGeminiDir, prepareAgySessionGeminiDir, removeAgySessionGeminiDirs } from "./agySession.ts";
 import { renderTranscriptLines } from "../../adapters/src/transcripts.ts";
 import {
   agyAcpAdapter,
@@ -519,7 +520,7 @@ function adapterFor(
 ): HarnessAdapter | null {
   switch (name) {
     case "agy":
-      return agyAcpAdapter({ cwd, allowPermissions: false, mcpServers: grokMcpServers, ...(providerSessionId ? { resumeSessionId: providerSessionId } : {}) });
+      return agyAcpAdapter({ cwd, allowPermissions: false, ...(providerSessionId ? { resumeSessionId: providerSessionId } : {}) });
     case "claude":
       return claudeAdapter;
     case "codex": {
@@ -582,18 +583,23 @@ function withoutRoleTags(tags: readonly string[]): string[] {
   return tags.filter((tag) => !tag.startsWith(ROLE_TAG_PREFIX));
 }
 
-function agyMcpConfigFiles(files: readonly string[], read?: (path: string) => string | null): { filtered: GrokMcpServerStdio[]; bridged: GrokMcpServerStdio[]; refused: Array<{ file: string; name: string; reason: string }> } {
-  const out = { filtered: [] as GrokMcpServerStdio[], bridged: [] as GrokMcpServerStdio[], refused: [] as Array<{ file: string; name: string; reason: string }> };
-  if (!read) return out;
+function agySessionMcpServers(
+  gateways: readonly GrokMcpServerStdio[],
+  files: readonly string[],
+  env: Readonly<Record<string, string>>,
+  read?: (path: string) => string | null,
+): { servers: Record<string, AgyMcpServerEntry>; refused: Array<{ file: string; name: string; reason: string }> } {
+  const servers: Record<string, AgyMcpServerEntry> = Object.fromEntries(gateways.map((gateway) => [gateway.name, agyStdioMcpServer(gateway)]));
+  const refused: Array<{ file: string; name: string; reason: string }> = [];
+  if (!read) return { servers, refused };
   for (const file of files) {
     const text = read(file);
-    if (text === null) { out.refused.push({ file, name: "*", reason: "unreadable file" }); continue; }
-    const servers = agyMcpConfigServers(file, text);
-    out.filtered.push(...servers.filtered);
-    out.bridged.push(...servers.bridged);
-    out.refused.push(...servers.refused.map((row) => ({ file, ...row })));
+    if (text === null) { refused.push({ file, name: "*", reason: "unreadable file" }); continue; }
+    const listed = agyMcpConfigServers(text, env);
+    Object.assign(servers, listed.servers);
+    refused.push(...listed.refused.map((row) => ({ file, ...row })));
   }
-  return out;
+  return { servers, refused };
 }
 
 export function isAccountHomePath(value: string, accountHome: string, homesDir: string): boolean {
@@ -609,6 +615,7 @@ export function composeSpawn(
   placementInstruction?: string | null,
   spawnEnv: Readonly<Record<string, string>> = {},
   readMcpConfig?: (path: string) => string | null,
+  agySessionGeminiDir?: (accountGeminiDir: string, servers: Readonly<Record<string, AgyMcpServerEntry>>) => string,
 ): { adapter: HarnessAdapter | null; args: string[]; model: string | undefined; mcpConfigRefused?: Array<{ file: string; name: string; reason: string }> } {
   const grammar = grammarFor(adapterName);
   // v6 fork: a fork with no session of its own yet forks the SOURCE's
@@ -629,15 +636,17 @@ export function composeSpawn(
   if (adapterName === "agy") {
     const plan = agySpawnPlan(composed);
     const authMethodId = spawnEnv[AGY_AUTH_METHOD_ENV];
-    const fromConfig = agyMcpConfigFiles(plan.mcpConfigFiles ?? [], readMcpConfig);
-    const configured = new Set([...fromConfig.filtered, ...fromConfig.bridged].map((server) => server.name));
+    const mcp = agySessionMcpServers(grokMcpServers, plan.mcpConfigFiles ?? [], spawnEnv, readMcpConfig);
+    const named = Object.keys(mcp.servers);
+    const accountGeminiDir = spawnEnv[AGY_GEMINI_DIR_ENV];
+    const placed = named.length > 0 && accountGeminiDir && agySessionGeminiDir ? agySessionGeminiDir(accountGeminiDir, mcp.servers) : null;
+    const refused = placed === null ? [...mcp.refused, ...named.map((name) => ({ file: "*", name, reason: "no agy account folder to hold this session's MCP servers" }))] : mcp.refused;
+    const geminiDir = placed ?? accountGeminiDir;
     const systemPromptAppend = [...(plan.appendSystemPrompts ?? []), ...(placementInstruction ? [placementInstruction] : [])].join("\n\n");
     return {
-      ...(fromConfig.refused.length > 0 ? { mcpConfigRefused: fromConfig.refused } : {}),
+      ...(refused.length > 0 ? { mcpConfigRefused: refused } : {}),
       adapter: agyAcpAdapter({
         cwd: bee.cwd, allowPermissions: plan.allowPermissions,
-        mcpServers: [...grokMcpServers.filter((server) => !configured.has(server.name)), ...fromConfig.filtered],
-        bridgedMcpServers: fromConfig.bridged,
         ...(systemPromptAppend ? { systemPromptAppend } : {}),
         ...(plan.model ? { model: plan.model } : {}),
         ...(plan.effort ? { effort: plan.effort } : {}),
@@ -645,7 +654,7 @@ export function composeSpawn(
         ...(authMethodId ? { authMethodId } : {}),
         ...(bee.providerSessionId ? { resumeSessionId: bee.providerSessionId } : {}),
       }),
-      args: spawnEnv[AGY_GEMINI_DIR_ENV] ? [...plan.argv, AGY_GEMINI_DIR_FLAG, spawnEnv[AGY_GEMINI_DIR_ENV]] : plan.argv, model: plan.model,
+      args: geminiDir ? [...plan.argv, AGY_GEMINI_DIR_FLAG, geminiDir] : plan.argv, model: plan.model,
     };
   }
   if (adapterName === "kimi") {
@@ -706,6 +715,7 @@ const OP_LOG_TAIL = 40;
 /** `account.lease` margin requests above a day are a caller bug: no Claude access token lives that long. */
 const MAX_LEASE_MIN_TTL_MS = 24 * 60 * 60_000;
 const MAX_AGY_MCP_CONFIG_BYTES = 1024 * 1024;
+const AGY_START_HOLD_MAX_MS = 30_000;
 
 function readAgyMcpConfig(path: string): string | null {
   try {
@@ -962,6 +972,8 @@ export class HiveDaemon {
   private startFloor: StartFloor | null = null;
   private readonly startFloorFlagged = new Set<string>();
   private readonly unboundAgyFlagged = new Set<string>();
+  private readonly agyStarting = new Map<string, string>();
+  private readonly agyStartingHeld = new Set<string>();
   private segmenter: TranscriptSegmenter | null = null;
   private transcriptObjects: TranscriptObjectStore | null = null;
   /** Tracked filesystem readiness; no lock wait runs inside the core/store writer. */
@@ -1415,6 +1427,7 @@ export class HiveDaemon {
       onI1Violation: (v) => this.recordI1(v),
       removeSessionLog: (path) => rmSync(path, { force: true }),
       ...(this.beeTmp ? { removeBeeTmp: (beeId: string) => this.removeBeeTmp(beeId) } : {}),
+      removeAgySession: (beeId: string) => this.removeAgySession(beeId),
       removeCellWork: (_beeId: string, cellId: string) => this.retention?.dropWork(cellId, "bee_deleted"),
       removeThreadArtifacts: operationId => this.removeThreadArtifacts(operationId),
       onFlagEvidence: (ev) => this.applyAccountPolicy(ev),
@@ -1761,6 +1774,7 @@ export class HiveDaemon {
       const account = this.mustStore().getAccount(row.account);
       if (account && account.status !== "paused") this.scheduleRuntimeStartVerification(account, Date.now());
     }
+    for (const beeId of this.agyStartingHolds(blocked)) blocked.add(beeId);
     return blocked;
   }
 
@@ -2188,7 +2202,7 @@ export class HiveDaemon {
     // from the account row. The tracked pre-claim readiness gate has already
     // activated the home and reconciled its native MCP config.
     const env = { ...this.runtimeEnvOf(bee, spec, "resolve"), ...this.beeTmpEnv(bee, spec) };
-    const composed = composeSpawn(spec, adapterName, bee, grokMcpServers, placementInstruction, env, readAgyMcpConfig);
+    const composed = composeSpawn(spec, adapterName, bee, grokMcpServers, placementInstruction, env, readAgyMcpConfig, (accountGeminiDir, servers) => generation === undefined ? agySessionGeminiDir(accountGeminiDir, beeId) : prepareAgySessionGeminiDir(accountGeminiDir, beeId, servers));
     for (const refused of composed.mcpConfigRefused ?? []) this.log(`agy.mcp_config.refused bee=${beeId} file=${refused.file} server=${refused.name} reason=${refused.reason}`);
     const operation = store.threadOperationForSuccessor(beeId);
     let adapter = operation && bee.providerSessionId === operation.successorProviderSessionId && adapterName === "codex"
@@ -2314,6 +2328,12 @@ export class HiveDaemon {
       }
     }
     return bee.substrate === "cell" ? { ...env, ...cellScratchEnv(tmp) } : env;
+  }
+
+  private removeAgySession(beeId: string): void {
+    const homes = this.mustStore().listAccounts().filter((account) => this.isAgyAgent(account.harness)).map((account) => account.homePath);
+    const removed = removeAgySessionGeminiDirs(homes, beeId);
+    if (removed > 0) this.log(`agy.session_dir.removed bee=${beeId} count=${removed}`);
   }
 
   private removeBeeTmp(beeId: string): boolean {
@@ -4097,6 +4117,39 @@ export class HiveDaemon {
       const open = store.getBee(beeId) ? store.activeFlags(beeId).find((row) => row.flag === "resource_blocked") : undefined;
       if (open?.detail.startsWith(AGY_UNBOUND_HOLD_PREFIX)) store.clearFlag(beeId, "resource_blocked", "agy account bound");
       this.log(`runtime.start.released bee=${beeId} code=agy_account_required`);
+    }
+    return held;
+  }
+
+  private agyStartingHolds(heldElsewhere: ReadonlySet<string>): ReadonlySet<string> {
+    const store = this.store;
+    const held = new Set<string>();
+    if (!store) return held;
+    const due = store.listDueRuntimeStartCommands();
+    if (due.length === 0 && this.agyStarting.size === 0 && this.agyStartingHeld.size === 0) return held;
+    const waiting = new Set(due.map((command) => command.beeId).filter((beeId) => !heldElsewhere.has(beeId)));
+    const now = Date.now();
+    for (const [account, beeId] of this.agyStarting) {
+      const runtime = store.currentRuntime(beeId);
+      const booting = runtime?.state === "booting";
+      if (booting ? now - runtime.startedAt >= AGY_START_HOLD_MAX_MS : !waiting.has(beeId)) this.agyStarting.delete(account);
+    }
+    for (const command of due) {
+      if (!waiting.has(command.beeId)) continue;
+      const bee = store.getBee(command.beeId);
+      if (!bee?.account || !this.isAgyAgent(bee.agent)) continue;
+      const first = this.agyStarting.get(bee.account);
+      if (first === undefined) { this.agyStarting.set(bee.account, bee.id); continue; }
+      if (first === bee.id) continue;
+      held.add(bee.id);
+      if (this.agyStartingHeld.has(bee.id)) continue;
+      this.agyStartingHeld.add(bee.id);
+      this.log(`runtime.start.held bee=${bee.id} account=${bee.account} code=agy_account_starting behind=${first}`);
+    }
+    for (const beeId of [...this.agyStartingHeld]) {
+      if (held.has(beeId)) continue;
+      this.agyStartingHeld.delete(beeId);
+      this.log(`runtime.start.released bee=${beeId} code=agy_account_starting`);
     }
     return held;
   }

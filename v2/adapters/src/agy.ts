@@ -18,8 +18,7 @@ import {
   checkpointString, checkpointStrings, checkpointBoolean, checkpointNumber,
   type TranscriptFamily, type TranscriptProjectedEvent, type TranscriptProjector, type TranscriptTokenUsage,
 } from "./transcript.ts";
-import { createGrokProjector, isGrokCheckpointState, type GrokCheckpointState, type GrokMcpServerStdio } from "./grok.ts";
-import { agyMcpServer } from "./agyMcpSchema.ts";
+import { createGrokProjector, isGrokCheckpointState, type GrokCheckpointState } from "./grok.ts";
 
 export const AGY_ACP_SUBCOMMAND = "acp";
 export const AGY_AUTH_METHOD_ENV = "HIVE_AGY_AUTH_METHOD";
@@ -34,8 +33,6 @@ export interface AgyAcpOptions {
   allowPermissions: boolean;
   authMethodId?: string;
   resumeSessionId?: string;
-  mcpServers?: readonly GrokMcpServerStdio[];
-  bridgedMcpServers?: readonly GrokMcpServerStdio[];
   systemPromptAppend?: string;
 }
 
@@ -262,7 +259,7 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
   let systemPromptAccepted = false;
   const setupLine = (): string => acpRequest(AGY_ACP_SETUP_ID, setupMethod, {
     cwd: opts.cwd,
-    mcpServers: [...(opts.mcpServers ?? []).map((server) => agyMcpServer(server)), ...(opts.bridgedMcpServers ?? []).map((server) => ({ ...server, args: [...server.args], env: server.env.map((entry) => ({ ...entry })) }))],
+    mcpServers: [],
     ...(opts.resumeSessionId ? { sessionId: opts.resumeSessionId } : {}),
     ...(systemPromptAccepted && opts.systemPromptAppend ? { _meta: { antigravity: { systemPrompt: { append: opts.systemPromptAppend } } } } : {}),
   });
