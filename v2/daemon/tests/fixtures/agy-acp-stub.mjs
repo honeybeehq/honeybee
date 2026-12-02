@@ -99,6 +99,19 @@ function systemPromptAdvertised() {
   return !existsSync(join(accountHome, "agy-stub-no-system-prompt"));
 }
 
+function gateHeld(name) {
+  return existsSync(join(accountHome, `agy-stub-hold-${name}`));
+}
+
+function whenReleased(name, then) {
+  if (!gateHeld(name)) return then();
+  const timer = setInterval(() => {
+    if (gateHeld(name)) return;
+    clearInterval(timer);
+    then();
+  }, 20);
+}
+
 function stopShape() {
   try {
     return JSON.parse(readFileSync(join(accountHome, "agy-stub-stop.json"), "utf8"));
@@ -145,7 +158,7 @@ function steer(message, text) {
   update(earlier.sessionId, { sessionUpdate: "tool_call_update", ...tool, status: "completed", rawOutput: { output: "steer-received", exit_code: 0 } });
   if (text.includes("KEEP-WORKING")) return;
   update(earlier.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `steered:${text}` } });
-  setTimeout(() => finish("end_turn", 3), Number(process.env.AGY_STUB_STEER_FINISH_MS ?? 400));
+  setTimeout(() => finish("end_turn", 3), 10);
 }
 
 function prompt(message) {
@@ -188,13 +201,14 @@ function prompt(message) {
     update(sessionId, { sessionUpdate: "tool_call", ...tool, status: "in_progress" });
     const waiting = { id: `slow-${nextServerRequest++}`, sessionId, tool };
     pendingPermission = waiting;
-    setTimeout(() => {
+    log({ permissionPending: message.id });
+    whenReleased("permission", () => {
       if (pendingPermission !== waiting) return;
       pendingPermission = undefined;
       update(sessionId, { sessionUpdate: "tool_call_update", ...tool, status: "completed", rawOutput: { output: "slow", exit_code: 0 } });
       update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "slow permission answered" } });
       finish("end_turn", 2);
-    }, Number(process.env.AGY_STUB_PERMISSION_MS ?? 1500));
+    });
     return;
   }
   update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
@@ -276,13 +290,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (message.method === "session/prompt") return prompt(message);
   if (message.method === "session/cancel") {
     if (pendingPermission) pendingPermission = undefined;
-    const delay = Number(process.env.AGY_STUB_CANCEL_MS ?? 0);
-    if (delay > 0 && activePrompt) {
-      cancelling = true;
-      setTimeout(() => { cancelling = false; finish("cancelled"); }, delay);
-      return;
-    }
-    finish("cancelled");
+    if (!activePrompt) return;
+    cancelling = true;
+    whenReleased("cancel", () => {
+      cancelling = false;
+      finish("cancelled");
+    });
     return;
   }
 
