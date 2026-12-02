@@ -13,6 +13,7 @@ const sessions = new Map();
 let nextSession = 1;
 let activePrompt;
 let pendingPermission;
+let cancelling;
 let nextServerRequest = 1;
 const given = process.argv.slice(2);
 const geminiAt = given.indexOf("--gemini-dir");
@@ -57,6 +58,7 @@ function finish(stopReason = "end_turn", seed = 1) {
   const prompt = activePrompt;
   if (!prompt) return;
   activePrompt = undefined;
+  log({ answered: prompt.id });
   const state = sessions.get(prompt.sessionId);
   update(prompt.sessionId, { sessionUpdate: "usage_update", used: seed * 1000, size: CONTEXT[state.model] });
   send({ jsonrpc: "2.0", id: prompt.id, result: { stopReason, ...(stopReason === "cancelled" ? {} : { usage: usage(seed) }) } });
@@ -106,6 +108,7 @@ function stopShape() {
 }
 
 function stoppedPrompt(message, shape) {
+  log({ answered: message.id });
   const fail = (error) => send({ jsonrpc: "2.0", id: message.id, error });
   switch (shape.shape) {
     case "refusal":
@@ -126,9 +129,31 @@ function stoppedPrompt(message, shape) {
   }
 }
 
+function refuseSteer(message, why) {
+  log({ refused: message.id, answered: message.id });
+  send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: `Can't add this prompt to session ${message.params?.sessionId}: the running prompt is ${why}, then send this prompt again` } });
+}
+
+function steer(message, text) {
+  const earlier = activePrompt;
+  send({ jsonrpc: "2.0", id: earlier.id, result: { stopReason: "end_turn", usage: usage(1) } });
+  activePrompt = { id: message.id, sessionId: earlier.sessionId, text, steeredAt: Date.now() };
+  log({ steered: message.id, detached: earlier.id, answered: earlier.id });
+  if (earlier.openTool) update(earlier.sessionId, { sessionUpdate: "tool_call_update", ...earlier.openTool, status: "completed", rawOutput: { output: "Command exited with code 0.", exit_code: 0 } });
+  const tool = { toolCallId: `call_steer_${message.id}`, name: "run_command", kind: "execute", title: "echo steer-received", rawInput: { CommandLine: "echo steer-received" } };
+  update(earlier.sessionId, { sessionUpdate: "tool_call", ...tool, status: "in_progress" });
+  update(earlier.sessionId, { sessionUpdate: "tool_call_update", ...tool, status: "completed", rawOutput: { output: "steer-received", exit_code: 0 } });
+  if (text.includes("KEEP-WORKING")) return;
+  update(earlier.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `steered:${text}` } });
+  setTimeout(() => finish("end_turn", 3), Number(process.env.AGY_STUB_STEER_FINISH_MS ?? 400));
+}
+
 function prompt(message) {
   const sessionId = message.params?.sessionId;
   const text = message.params?.prompt?.[0]?.text ?? "";
+  if (activePrompt && cancelling) return refuseSteer(message, "being cancelled; wait for it to finish");
+  if (activePrompt && pendingPermission) return refuseSteer(message, "waiting for a permission or question answer; answer it or send session/cancel");
+  if (activePrompt) return steer(message, text);
   const shape = stopShape();
   if (shape) {
     update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
@@ -150,6 +175,26 @@ function prompt(message) {
   }
   if (text.includes("WAIT-FOR-CANCEL")) {
     update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working" } });
+    return;
+  }
+  if (text.includes("WAIT-FOR-STEER")) {
+    const tool = { toolCallId: `call_long_${message.id}`, name: "run_command", kind: "execute", title: "sleep 600", rawInput: { CommandLine: "sleep 600" } };
+    activePrompt.openTool = tool;
+    update(sessionId, { sessionUpdate: "tool_call", ...tool, status: "in_progress" });
+    return;
+  }
+  if (text.includes("SLOW-PERMISSION")) {
+    const tool = { toolCallId: `call_slow_${message.id}`, name: "run_command", kind: "execute", title: "echo slow", rawInput: { CommandLine: "echo slow" } };
+    update(sessionId, { sessionUpdate: "tool_call", ...tool, status: "in_progress" });
+    const waiting = { id: `slow-${nextServerRequest++}`, sessionId, tool };
+    pendingPermission = waiting;
+    setTimeout(() => {
+      if (pendingPermission !== waiting) return;
+      pendingPermission = undefined;
+      update(sessionId, { sessionUpdate: "tool_call_update", ...tool, status: "completed", rawOutput: { output: "slow", exit_code: 0 } });
+      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "slow permission answered" } });
+      finish("end_turn", 2);
+    }, Number(process.env.AGY_STUB_PERMISSION_MS ?? 1500));
     return;
   }
   update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
@@ -231,9 +276,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (message.method === "session/prompt") return prompt(message);
   if (message.method === "session/cancel") {
     if (pendingPermission) pendingPermission = undefined;
+    const delay = Number(process.env.AGY_STUB_CANCEL_MS ?? 0);
+    if (delay > 0 && activePrompt) {
+      cancelling = true;
+      setTimeout(() => { cancelling = false; finish("cancelled"); }, delay);
+      return;
+    }
     finish("cancelled");
     return;
   }
+
   if (pendingPermission && message.id === pendingPermission.id && "result" in message) return permissionAnswered(message);
   if (message.id !== undefined && message.method) send({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } });
 });

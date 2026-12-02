@@ -35,6 +35,12 @@ function stubLog(path: string): Array<Record<string, unknown>> {
   return readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
+function unansweredPrompts(path: string): number {
+  const rows = stubLog(path);
+  const answered = new Set(rows.flatMap((m) => "answered" in m ? [m.answered] : []));
+  return rows.filter((m) => m.method === "session/prompt" && !answered.has(m.id)).length;
+}
+
 function promptTexts(path: string): string[] {
   return stubLog(path).flatMap((m) => m.method === "session/prompt" ? [String(((m.params as { prompt: Array<{ text: string }> }).prompt[0])?.text ?? "")] : []);
 }
@@ -206,8 +212,9 @@ test("a stated reset is recorded but never resumes by itself; refusal holds with
     assert.equal(refusal.view.flags.includes("resource_blocked"), false, "a refusal is not a rate limit");
     assert.equal((await client.request<AccountGetResult>("account.get", { id: a.id })).rateLimit, null, "and sets no limit on the account");
     setStop(a.home, null);
+    const promptsBeforeRelease = promptTexts(log).length;
     await client.request<SwapAccountResult>("bee.swapAccount", { beeId, account: a.id });
-    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop ? true : null, "refused turn released explicitly", 60_000);
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop && promptTexts(log).length > promptsBeforeRelease && unansweredPrompts(log) === 0 ? true : null, "refused turn released explicitly", 60_000);
 
     setStop(a.home, { shape: "unknown_stop", stopReason: "context_exhausted" });
     await client.request("send", { beeId, body: "unknown stop" });
@@ -229,7 +236,7 @@ test("a stated reset is recorded but never resumes by itself; refusal holds with
     assert.equal((await view(beeId)).view.flags.includes("resource_blocked"), false, "a provider error is not a rate limit");
     setStop(a.home, null);
     await client.request("send", { beeId, body: "after the provider error" });
-    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop && promptTexts(log).some((text) => text.includes("after the provider error")) ? true : null, "the next turn runs normally", 60_000);
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" && !(await view(beeId)).view.turnStop && promptTexts(log).some((text) => text.includes("after the provider error")) && unansweredPrompts(log) === 0 ? true : null, "the next turn runs normally", 60_000);
 
     setStop(a.home, { shape: "auth_error" });
     await client.request("send", { beeId, body: "signed out" });
@@ -266,7 +273,7 @@ test("a new message supersedes a held turn and is delivered; a still-limited agy
       const third = await client.request<SendRpcResult>("send", { beeId, body: `${shape} third` });
       await waitFor(async () => {
         const current = await view(beeId);
-        return current.view.runtimeState === "idle" && !current.view.turnStop && sentCount(`${shape} third`) === 1 ? true : null;
+        return current.view.runtimeState === "idle" && !current.view.turnStop && sentCount(`${shape} third`) === 1 && unansweredPrompts(log) === 0 ? true : null;
       }, `${shape}: once agy answers, the next message runs normally`, 60_000);
       void third;
     }

@@ -204,6 +204,22 @@ Every agy bee runs `agy acp` (the Agent Client Protocol), whatever its sign-in
 method. Print-mode flags left in older bees' args are dropped. Session logs
 written in print mode still project.
 
+An agy bee takes `next` mail inside its running turn. Honeybee writes the
+message as another `session/prompt`, which agy treats as a steer: the model
+reads it after its current step, at the next tool boundary. When agy accepts a
+steer it answers the earlier prompt at once with `end_turn`, and the steer's
+own reply ends the turn; Honeybee passes over that early reply, so the bee
+stays `running` through one turn. A message that needs a turn of its own
+(human-first, mail batching) still waits for the turn end. `now` stays cancel
+first: `session/cancel`, then the message as a new prompt once the cancelled
+prompt has answered; nothing is written while the cancel is in flight. agy
+refuses a steer while the running prompt is being cancelled or waits on a
+permission or question answer. Honeybee keeps a refused steer and writes it
+again when the running prompt answers. This record of written prompts lives in
+the daemon's memory: after a daemon restart in the middle of a steered turn the
+bee may show idle for a moment at agy's early reply, and a steer refused just
+before the restart is not written again.
+
 agy loads MCP tools on demand for servers listed in its own
 `config/mcp_config.json`: the model reads a tool's definition from a file and
 runs it with agy's `call_mcp_tool`. Servers passed in ACP `session/new` do not

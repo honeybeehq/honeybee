@@ -236,6 +236,20 @@ export function agyPromptEndSignals(row: Record<string, unknown>): AdapterSignal
   return [{ kind: "turn_ended", stop: { reason: "unknown_stop_reason", stopReason: named, detail: `agy ended the turn with an unrecognised stopReason ${named}`.slice(0, 500) } }];
 }
 
+const AGY_STEER_REFUSED = /^Can't add this prompt to session .*: the running prompt is /;
+export const AGY_OPEN_PROMPT_LIMIT = 64;
+
+export function agySteerRefused(row: Record<string, unknown>): boolean {
+  const message = asObject(row.error)?.message;
+  return typeof message === "string" && AGY_STEER_REFUSED.test(message);
+}
+
+function agyPromptServed(row: Record<string, unknown>): boolean {
+  if ("error" in row || !("result" in row)) return false;
+  const stopReason = asObject(row.result)?.stopReason;
+  return stopReason === "end_turn" || stopReason === undefined;
+}
+
 export function agyPermissionAnswer(params: unknown, allow: boolean): Record<string, unknown> {
   const options = asObject(params)?.options;
   const rows = Array.isArray(options) ? options.map(asObject) : [];
@@ -255,6 +269,10 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
   ];
   let turnReply = "";
   let turnReplyOverflowed = false;
+  const openPrompts = new Map<number, string>();
+  const refusedSteers = new Map<number, string>();
+  let cancelRequested = false;
+  let resent: { reply: string; signals: AdapterSignal[] } | undefined;
   const setupMethod = opts.resumeSessionId ? "session/resume" : "session/new";
   let systemPromptAccepted = false;
   const setupLine = (): string => acpRequest(AGY_ACP_SETUP_ID, setupMethod, {
@@ -273,17 +291,41 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
     return [{ kind: "respond", lines: [acpRequest(`${AGY_ACP_CONFIG_PREFIX}${index}:${sessionId}`, "session/set_config_option", { sessionId, configId, value })] }];
   }
 
-  function responseSignals(row: Record<string, unknown>): AdapterSignal[] {
-    const error = "error" in row ? String(asObject(row.error)?.message ?? "agy ACP request failed") : undefined;
-    if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE) {
-      const reply = turnReply;
-      const replyOverflowed = turnReplyOverflowed;
-      turnReply = "";
-      turnReplyOverflowed = false;
-      const ended = asObject(row.result)?.stopReason;
-      const replyError = !("error" in row) && (ended === "end_turn" || ended === undefined) && !replyOverflowed ? agyReplyErrorSignals(reply) : null;
-      return replyError ?? agyPromptEndSignals(row);
+  function promptReplySignals(row: Record<string, unknown>, id: number, line: string): AdapterSignal[] {
+    if (resent?.reply === line) return resent.signals;
+    const written = openPrompts.get(id);
+    if (agySteerRefused(row)) {
+      openPrompts.delete(id);
+      if (written !== undefined) refusedSteers.set(id, written);
+      return [];
     }
+    const served = agyPromptServed(row);
+    if (served && written !== undefined) {
+      for (const earlier of [...openPrompts.keys()]) {
+        if (earlier === id) break;
+        openPrompts.delete(earlier);
+      }
+    }
+    openPrompts.delete(id);
+    const reply = turnReply;
+    const replyOverflowed = turnReplyOverflowed;
+    turnReply = "";
+    turnReplyOverflowed = false;
+    if (served && openPrompts.size > 0) return [];
+    cancelRequested = false;
+    const replyError = served && !replyOverflowed ? agyReplyErrorSignals(reply) : null;
+    const ended = replyError ?? agyPromptEndSignals(row);
+    if (refusedSteers.size === 0) return ended;
+    for (const [steerId, steerLine] of refusedSteers) openPrompts.set(steerId, steerLine);
+    const signals: AdapterSignal[] = [...ended, { kind: "respond", lines: [...refusedSteers.values()] }];
+    refusedSteers.clear();
+    resent = { reply: line, signals };
+    return signals;
+  }
+
+  function responseSignals(row: Record<string, unknown>, line: string): AdapterSignal[] {
+    const error = "error" in row ? String(asObject(row.error)?.message ?? "agy ACP request failed") : undefined;
+    if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE) return promptReplySignals(row, row.id, line);
     if (row.id === AGY_ACP_INITIALIZE_ID) {
       if (error !== undefined) return acpFailure(error, true);
       systemPromptAccepted = agyAdvertisesSystemPromptAppend(row.result);
@@ -353,7 +395,7 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
 
   return {
     harness: "agy",
-    acceptsMidTurn: false,
+    acceptsMidTurn: true,
     readyAtSpawn: false,
     bootLines: () => [acpRequest(AGY_ACP_INITIALIZE_ID, "initialize", {
       protocolVersion: 1,
@@ -363,17 +405,31 @@ export function agyAcpAdapter(opts: AgyAcpOptions): HarnessAdapter {
     parseLine(line: string): AdapterSignal[] {
       const row = parseJsonLine(line);
       if (!row) return [];
-      return typeof row.method === "string" ? methodSignals(row) : responseSignals(row);
+      return typeof row.method === "string" ? methodSignals(row) : responseSignals(row, line);
     },
     encodeMessage(body: string, ctx: EncodeContext): string | null {
-      turnReply = "";
-      turnReplyOverflowed = false;
-      return ctx.sessionId
-        ? acpRequest(AGY_ACP_PROMPT_ID_BASE + ctx.messageId, "session/prompt", { sessionId: ctx.sessionId, prompt: [{ type: "text", text: body }] })
-        : null;
+      if (!ctx.sessionId) return null;
+      if (ctx.turnActive && (ctx.freshTurn || cancelRequested)) return null;
+      const id = AGY_ACP_PROMPT_ID_BASE + ctx.messageId;
+      const line = acpRequest(id, "session/prompt", { sessionId: ctx.sessionId, prompt: [{ type: "text", text: body }] });
+      if (ctx.probe) return line;
+      if (!ctx.turnActive) {
+        turnReply = "";
+        turnReplyOverflowed = false;
+        cancelRequested = false;
+      }
+      openPrompts.delete(id);
+      openPrompts.set(id, line);
+      if (openPrompts.size > AGY_OPEN_PROMPT_LIMIT) {
+        const oldest = openPrompts.keys().next();
+        if (!oldest.done) openPrompts.delete(oldest.value);
+      }
+      return line;
     },
     encodeInterrupt(ctx: InterruptContext): string | null {
-      return ctx.sessionId ? JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: ctx.sessionId } }) : null;
+      if (!ctx.sessionId) return null;
+      cancelRequested = true;
+      return JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: ctx.sessionId } });
     },
   };
 }
