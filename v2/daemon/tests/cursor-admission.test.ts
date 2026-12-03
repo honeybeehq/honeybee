@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { RpcError, type AccountAddResult, type CommandsResult, type ListResult, type MailboxResult, type SendRpcResult, type SpawnResult, type ViewResult } from "../src/protocol.ts";
 import { HiveDaemon } from "../src/daemon.ts";
 import { loadNodeConfig } from "../src/config.ts";
+import { refuseNonLoopbackFetch } from "../src/testNetworkGuard.ts";
 import { RpcClient } from "../../cli/src/client.ts";
 import { AGENT_PATH, makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 
@@ -186,6 +187,8 @@ test("cursor admission: a start held after its activation failed re-activates on
   const saved = { HOME: process.env.HOME, HIVE_NO_KEYCHAIN: process.env.HIVE_NO_KEYCHAIN, HIVE_CURSOR_AUTH_PATH: process.env.HIVE_CURSOR_AUTH_PATH, HIVE_GATEWAYS_DISABLE: process.env.HIVE_GATEWAYS_DISABLE };
   const home = mkdtempSync(join(tmpdir(), "hb-cursor-home-"));
   Object.assign(process.env, { HOME: home, HIVE_NO_KEYCHAIN: "1", HIVE_CURSOR_AUTH_PATH: rig.liveAuth, HIVE_GATEWAYS_DISABLE: "1" });
+  const realFetch = globalThis.fetch;
+  refuseNonLoopbackFetch();
   const valid = cursorAuth(cursorJwt("auth0|user", Date.now() + 6 * HOUR, "valid"));
   writeCursorCredential(rig.dir, "cursor-a", valid);
   let seeds = 0;
@@ -219,6 +222,7 @@ test("cursor admission: a start held after its activation failed re-activates on
   } finally {
     client?.close();
     await daemon.shutdown({ preserveRuntimes: false }).catch(() => undefined);
+    globalThis.fetch = realFetch;
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
