@@ -185,8 +185,10 @@
  * its CLI facts); additive; migration = ALTER TABLE ADD COLUMN.
  * v63 — per-bee running token totals: `bees.token_totals` (JSON tokens/turns/lastModel; NULL = unknown)
  * and `transcript_segment_cursors.token_tally` (the tally state the next cut continues from), both
- * written in the segment-cut transaction; additive; migration = ALTER TABLE ADD COLUMN ×2. */
-export const SCHEMA_VERSION = 63;
+ * written in the segment-cut transaction; additive; migration = ALTER TABLE ADD COLUMN ×2.
+ * v64 — `runtimes.harness_version`: the harness version a runtime's session started on (agy reports it);
+ * additive; migration = ALTER TABLE ADD COLUMN. 48aea010 added it at v63, so v63 stores lacked it. */
+export const SCHEMA_VERSION = 64;
 export const MIN_READER_SCHEMA = 59;
 
 export const QUESTIONS_TABLE_SQL = `
