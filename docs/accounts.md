@@ -285,12 +285,57 @@ does not advertise it gets no `_meta`.
 Installed skills go to `.gemini/config/skills/` in each agy account home, where
 agy reads global skills.
 
-The background limits sweep only checks that the account's files are present.
-It never runs agy. `hive account verify <selector>` runs one sign-in check
-(`agy models` in the account home), which also lets agy refresh its Google
-token. A signed-out account is otherwise learned from a session's own auth
-error: the bee is flagged `auth_needed` and so is the account. A lease mint
-still refreshes a Google sign-in that is near expiry (see
+#### agy limits
+
+The limits probe (`account.limits`, the background sweep, `account.verify`)
+reads a Google sign-in's quota with `agy -p /usage --output-format json`. agy
+answers that slash command itself: no model turn, no tokens (`num_turns: 0`).
+It runs in the account home the way the sign-in check does: `HOME=<account
+home>`, the daemon's Google keys blanked, `AGY_CLI_DISABLE_AUTO_UPDATE=true`
+and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, stdin closed, killed after
+`accounts.limitsFetchTimeoutMs` (15 s by default). It never reads the
+person's own `~/.gemini`. agy's output never reaches a log or an error.
+
+agy's buckets become the row like this (`usedPercent = (1 -
+remaining_fraction) * 100`, the fraction clamped to `[0, 1]`; a
+`reset_time` of `1970-01-01T00:00:00Z`, or one that cannot be read, is
+`resetsAt: null`):
+
+| agy bucket | Row field | `displayWindows` entry |
+| --- | --- | --- |
+| `gemini-5h` | `fiveHourPct`, `fiveHourResetsAt`, `fiveHourMinutes: 300` | `{key: "gemini-5h", label: "gemini 5h", windowMinutes: 300}` |
+| `gemini-weekly` | `weeklyPct`, `weeklyResetsAt`, `weeklyMinutes: 10080` | `{key: "gemini-weekly", label: "gemini weekly", windowMinutes: 10080}` |
+| `3p-5h` | none | `{key: "3p-5h", label: "third-party 5h", windowMinutes: 300}` |
+| `3p-weekly` | none | `{key: "3p-weekly", label: "third-party weekly", windowMinutes: 10080}` |
+
+Each `displayWindows` entry also carries `usedPercent` and `resetsAt`. Only
+the Gemini buckets drive routing and the weekly ceiling.
+
+These are `readable: false`:
+
+- `unsupported`: an API-key or Agent Platform account, a native account, an
+  account whose sign-in is only in the vault, an agy older than 1.5.21 (its
+  `--version` is checked first, once per binary, because an older agy would
+  send `/usage` to the model), or an answer with no quota buckets (Business
+  and Enterprise sign-ins). agy is not run for the first four.
+- `auth_failed`: agy says the account is signed out. The account becomes
+  `auth_needed`, as after a failed sign-in check.
+- `auth_expired`: the stored token has expired and has no refresh token. agy
+  is not run.
+- `timeout` / `provider_error`: agy timed out, is not installed, exited
+  non-zero, or printed something that is not JSON. The last readable row is
+  kept.
+
+agy runs at most once a minute per account while its sign-in files are
+unchanged; a call within that minute returns the stored row. One run per
+account is in flight at a time, and a lease mint waits for it, because agy may
+refresh its Google token during the run. A readable answer records a new
+credential generation when the token changed.
+
+`hive account verify <selector>` also runs one sign-in check (`agy models` in
+the account home). A signed-out account is otherwise learned from a session's
+own auth error: the bee is flagged `auth_needed` and so is the account. A
+lease mint still refreshes a Google sign-in that is near expiry (see
 [Leasing](#leasing-accounts-to-other-nodes)).
 
 #### Choosing an agy account
@@ -350,8 +395,8 @@ under a pin whose account no longer exists is refused with
 
 #### Rate limits and moving a session
 
-agy has no limits source, so Honeybee learns a rate limit only from the end of
-a turn. A prompt that ends with a JSON-RPC error that has code 429, a
+Besides the [limits probe](#agy-limits), Honeybee learns a rate limit from the
+end of a turn. A prompt that ends with a JSON-RPC error that has code 429, a
 `RESOURCE_EXHAUSTED` status, or rate-limit, quota or "too many requests"
 wording ends the turn with `turnStop.reason: "rate_limited"`. Only the text of
 an ACP error is matched, never assistant output. `turnStop.detail` starts with

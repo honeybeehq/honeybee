@@ -124,6 +124,7 @@ import {
   type ProviderLimitsHttp,
   ProviderHttpError,
 } from "./providerLimits.ts";
+import { defaultAgyUsageProbe, type AgyUsageProbe } from "./agyLimits.ts";
 import {
   cursorIdentityVerdict,
   cursorLoginDocument,
@@ -219,6 +220,8 @@ export interface AccountsServiceOptions {
   museKeyMint?: import("./claudeRefreshTransport.ts").CredentialRefreshTransport;
   codexLeaseRefresh?: (homePath: string) => Promise<void>;
   agySignInCheck?: AgySignInCheck;
+  /** agy's `/usage` quota probe; injected so tests never run a real agy. Default: the configured agy command. */
+  agyUsageProbe?: AgyUsageProbe;
   /** Common native MCP reconciler; injected so activation tests stay hermetic. */
   gatewayMcpSeeder?: (homePath: string, harness: string) => Promise<GatewayMcpSeedResult>;
   /** The gateways a home is seeded with: registered HTTP endpoints plus the stdio shim files. Default: the files only. */
@@ -1054,6 +1057,9 @@ export class AccountsService {
   private readonly nativeKeychainSeeds = new Map<string, Set<Promise<unknown>>>();
   private readonly codexLeaseRefresh: (homePath: string) => Promise<void>;
   private readonly agySignInCheck: AgySignInCheck;
+  private readonly agyUsageProbe: AgyUsageProbe;
+  /** When agy's usage probe last ran per account, and against which credential bytes (throttle). */
+  private readonly agyUsageProbedAt = new Map<string, { at: number; revision: string }>();
   private readonly gatewayMcpSeeder: (homePath: string, harness: string) => Promise<GatewayMcpSeedResult>;
   private readonly gateways: () => LiveGateway[];
   private readonly skillsSync: (homePath: string, harness: string) => { status: "installed" | "unchanged" | "none"; digest?: string; dir?: string };
@@ -1322,6 +1328,7 @@ export class AccountsService {
     };
     this.codexLeaseRefresh = opts.codexLeaseRefresh ?? defaultCodexLeaseRefresh(this.cfg.agents.codex?.command ?? "codex");
     this.agySignInCheck = opts.agySignInCheck ?? defaultAgySignInCheck(this.cfg.agents.agy?.command ?? "agy", this.cfg.accounts.limitsFetchTimeoutMs);
+    this.agyUsageProbe = opts.agyUsageProbe ?? defaultAgyUsageProbe(this.cfg.agents.agy?.command ?? "agy", this.cfg.accounts.limitsFetchTimeoutMs);
     for (const account of this.store.listAccounts()) {
       if (account.harness !== "agy" || account.source !== "local" || account.native === true) continue;
       const owned = this.ownedHomeRefusal(account, "writes into") === null;
@@ -3283,6 +3290,11 @@ export class AccountsService {
         out.push(this.leasedLimits(account));
         continue;
       }
+      const recentAgy = this.recentAgyUsageRow(account);
+      if (recentAgy) {
+        out.push(recentAgy);
+        continue;
+      }
       const healthBefore = this.credentialHealthOf(account);
       const fetched = await this.fetchOne(account);
       if (!this.store.getAccount(id)) continue; // removed mid-fetch
@@ -3531,7 +3543,7 @@ export class AccountsService {
       case "opencode":
         return this.fetchSecondaryProvider(account);
       case "agy":
-        return this.fetchAgyCredentialProbe(account);
+        return this.fetchAgyLimits(account);
       case "muse": {
         // Muse has no usage probe: MSP usage/read reports only what one
         // process observed on its own model calls.
@@ -3608,13 +3620,62 @@ export class AccountsService {
     }
   }
 
-  private async fetchAgyCredentialProbe(account: AccountRow): Promise<PutAccountLimitsInput> {
-    const dir = this.agyAuthDocument(account.homePath) ? account.homePath : this.vaultDirOf(account);
+  /**
+   * agy's limits: `agy -p /usage --output-format json` in the account home
+   * (HOME=<account home>, as for the sign-in check). Only a Google sign-in
+   * (oauth-personal / oauth-business) in a populated, Honeybee-owned home is
+   * run; an API key, an Agent Platform account, a native account or a
+   * vault-only copy reads its files only and stays `unsupported`. The run is
+   * single-flight per account with the other provider reads, so a lease mint
+   * waits while agy may be refreshing its token.
+   */
+  private async fetchAgyLimits(account: AccountRow): Promise<PutAccountLimitsInput> {
+    const inHome = this.agyAuthDocument(account.homePath) !== null;
+    const dir = inHome ? account.homePath : this.vaultDirOf(account);
     const missing = this.agyMissingMaterial(dir);
     if (missing) return { readable: false, unreadableReason: "auth_failed", error: `${missing} is missing from the account home and vault` };
     const doc = this.agyAuthDocument(dir)!;
-    if (!agyAuthUsesOauth(doc) || this.isNative(account)) return { readable: false, unreadableReason: "unsupported", error: "agy has no limits source" };
-    return { readable: false, unreadableReason: "unsupported", error: "agy has no limits source" };
+    if (!agyAuthUsesOauth(doc)) return { readable: false, unreadableReason: "unsupported", error: `agy reports quota only for a Google sign-in, not ${doc.method}` };
+    if (!inHome || this.isNative(account) || account.source !== "local") return { readable: false, unreadableReason: "unsupported", error: "agy has no limits source" };
+    if (this.agyDocumentState(dir) === "expired") {
+      return { readable: false, unreadableReason: "auth_expired", error: `agy sign-in expired without a refresh token; log in: hive account login ${account.id}` };
+    }
+    const joined = this.secondaryProviderFetches.get(account.id);
+    if (joined) return joined;
+    const pending = (async (): Promise<PutAccountLimitsInput> => {
+      const result = await this.agyUsageProbe({ ...this.homeEnvOf(account), ...this.credentialEnvOf(account) });
+      // agy may have refreshed its Google token: record the new generation as the sign-in check does.
+      const current = this.store.getAccount(account.id);
+      if (current) {
+        this.agyUsageProbedAt.set(account.id, { at: this.now(), revision: this.credentialRevision(current) });
+        if (result.readable) this.agyGeneration(current);
+      }
+      this.log(`account.agy.usage_probe account=${account.id} readable=${result.readable}${result.readable ? "" : ` reason=${result.unreadableReason}`}`);
+      return result;
+    })();
+    this.secondaryProviderFetches.set(account.id, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.secondaryProviderFetches.get(account.id) === pending) this.secondaryProviderFetches.delete(account.id);
+    }
+  }
+
+  /**
+   * agy is a process, not an HTTP read: within AGY_USAGE_MIN_INTERVAL_MS of
+   * its last run, successful or not, against unchanged credential bytes, the
+   * stored row is the answer and agy is not run again (repeated
+   * account.limits calls, admission probes, a failing agy). A new sign-in
+   * changes the bytes and runs it at once.
+   */
+  private recentAgyUsageRow(account: AccountRow): AccountLimitsRow | null {
+    if (account.harness !== "agy") return null;
+    const last = this.agyUsageProbedAt.get(account.id);
+    if (!last || this.now() - last.at >= AGY_USAGE_MIN_INTERVAL_MS) return null;
+    const row = this.store.getAccountLimits(account.id);
+    // A failed run kept the last readable row (older than the run): it is still the answer for the floor.
+    if (!row || last.revision !== this.credentialRevision(account)) return null;
+    return row;
   }
 
   private async agyRequestedSignInCheck(account: AccountRow): Promise<AccountRow> {
@@ -5418,6 +5479,9 @@ export const CLAUDE_COMPETING_AUTH_ENV_SCRUB: Readonly<Record<string, string>> =
   ANTHROPIC_AUTH_TOKEN: "",
   ANTHROPIC_API_KEY: "",
 });
+
+/** The least time between two agy `/usage` runs for one account with unchanged credentials. */
+export const AGY_USAGE_MIN_INTERVAL_MS = 60_000;
 
 export const AGY_COMPETING_AUTH_ENV_SCRUB: Readonly<Record<string, string>> = Object.freeze({
   HIVE_AGY_AUTH_METHOD: "",

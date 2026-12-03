@@ -906,12 +906,16 @@ function agyHome(account: AccountRow, files: Record<string, string>): void {
   }
 }
 
-test("limits.agy: background refreshes never run agy; one sign-in check runs on an explicit verify; signed out sets auth_needed; a missing token is absent", async () => {
+test("limits.agy: background refreshes run only the /usage probe, never the sign-in check; one sign-in check runs on an explicit verify; signed out sets auth_needed; a missing token is absent", async () => {
   const r = rig({ accounts: { limitsRefreshMs: 1000 } });
   try {
     let answer: "signed_in" | "signed_out" | "unavailable" = "signed_in";
     const checks: Array<Record<string, string>> = [];
-    const svc = service(r, { agySignInCheck: async (env) => { checks.push(env); return answer; } });
+    const usage: Array<Record<string, string>> = [];
+    const svc = service(r, {
+      agySignInCheck: async (env) => { checks.push(env); return answer; },
+      agyUsageProbe: async (env) => { usage.push(env); return { readable: false, unreadableReason: "unsupported", error: "agy reports no quota for this account" }; },
+    });
     const account = addAccount(r, "agy", "personal", { status: "auth_needed", vault: { [AGY_AUTH]: '{"method":"oauth-personal"}', [AGY_TOKEN]: agyToken(r.now() + 3_600_000) } });
     assert.equal(svc.homeEnvOf(account).HOME, account.homePath);
     assert.equal(svc.homeEnvOf(account).AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
@@ -923,18 +927,21 @@ test("limits.agy: background refreshes never run agy; one sign-in check runs on 
 
     const [fromVault] = await svc.refreshLimits([account.id]);
     assert.equal(fromVault?.unreadableReason, "unsupported");
-    assert.equal(checks.length, 0, "a vault-only account is not run");
+    assert.equal(checks.length + usage.length, 0, "a vault-only account is not run");
     assert.equal(r.store.getAccount(account.id)?.status, "ok");
 
     agyHome(account, { [AGY_AUTH]: '{"method":"oauth-personal"}', [AGY_TOKEN]: agyToken(r.now() + 3_600_000) });
     const [fileOnly] = await svc.refreshLimits([account.id]);
     assert.equal(fileOnly?.unreadableReason, "unsupported");
+    assert.equal(usage.length, 1, "a populated home runs the /usage probe");
+    assert.equal(usage[0]?.HOME, account.homePath);
     for (let sweep = 0; sweep < 3; sweep++) {
-      r.setNow(r.now() + 1001);
+      r.setNow(r.now() + 60_001);
       svc.periodicRefreshTick();
       await waitFor(() => (r.store.getAccountLimits(account.id)?.fetchedAt ?? 0) >= r.now() ? true : null, `periodic sweep ${sweep}`, 2000);
     }
     assert.equal(checks.length, 0, "the periodic limits sweep never runs agy's sign-in check");
+    assert.equal(usage.length, 4, "each sweep past the one-minute floor runs /usage once");
 
     const verified = await svc.verifyCredentials(r.store.getAccount(account.id)!);
     assert.equal(checks.length, 1, "an explicit verify runs exactly one sign-in check");
