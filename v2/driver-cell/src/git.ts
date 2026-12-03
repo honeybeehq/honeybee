@@ -369,14 +369,15 @@ export function gitWriteInProgress(spaceDir: string): string | null {
   return infoLock ? `.git/${infoLock}` : null;
 }
 
+const GIT_WRITE_TOGETHER_MS = 5;
+
 export function gitLastWrite(spaceDir: string): { path: string; at: number } | null {
   const gitDir = gitDirOf(spaceDir);
   if (gitDir == null || !existsSync(gitDir)) return null;
-  let latest: { path: string; at: number } | null = null;
+  const seen: { path: string; at: number }[] = [];
   const consider = (abs: string, rel: string) => {
     try {
-      const at = lstatSync(abs).mtimeMs;
-      if (latest == null || at >= latest.at) latest = { path: rel, at };
+      seen.push({ path: rel, at: lstatSync(abs).mtimeMs });
     } catch {}
   };
   consider(gitDir, ".git");
@@ -391,5 +392,18 @@ export function gitLastWrite(spaceDir: string): { path: string; at: number } | n
   for (const entry of entriesOf(join(gitDir, "refs", "remotes"))) {
     if (entry.isDirectory()) consider(join(gitDir, "refs", "remotes", entry.name), `.git/refs/remotes/${entry.name}`);
   }
-  return latest;
+  return newestWrite(seen);
+}
+
+function newestWrite(seen: ReadonlyArray<{ path: string; at: number }>): { path: string; at: number } | null {
+  let newest: { path: string; at: number } | null = null;
+  for (const write of seen) if (newest == null || write.at >= newest.at) newest = write;
+  if (newest == null) return null;
+  const depth = (path: string) => path.split("/").length;
+  let reported = newest;
+  for (const write of seen) {
+    if (!write.path.startsWith(`${newest.path}/`) || newest.at - write.at > GIT_WRITE_TOGETHER_MS) continue;
+    if (depth(write.path) > depth(reported.path) || (depth(write.path) === depth(reported.path) && write.at > reported.at)) reported = write;
+  }
+  return { path: reported.path, at: newest.at };
 }
