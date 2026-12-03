@@ -1,5 +1,5 @@
-import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const logPath = process.env.AGY_STUB_LOG;
@@ -18,7 +18,7 @@ let nextServerRequest = 1;
 const given = process.argv.slice(2);
 const geminiAt = given.indexOf("--gemini-dir");
 const geminiDir = geminiAt >= 0 ? given[geminiAt + 1] : null;
-const accountHome = geminiDir ? dirname(dirname(realpathSync(join(geminiDir, "antigravity-cli")))) : process.env.HOME ?? "";
+const accountHome = geminiDir ? (basename(dirname(geminiDir)) === ".gemini-sessions" ? dirname(dirname(geminiDir)) : dirname(geminiDir)) : process.env.HOME ?? "";
 log({ argv: geminiAt >= 0 ? [...given.slice(0, geminiAt), ...given.slice(geminiAt + 2)] : given, autoUpdateDisabled: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, authMethodEnv: process.env.HIVE_AGY_AUTH_METHOD ?? null });
 log({ geminiDir, home: process.env.HOME ?? null });
 log({ startedAt: Date.now(), pid: process.pid, startedIn: geminiDir });
@@ -48,6 +48,27 @@ function configOptions(state) {
     ...(levels.length > 0 ? [{ id: "thought_level", name: "Thinking Level", category: "thought_level", type: "select", currentValue: state.level, options: levels.map((value) => ({ value, name: value })) }] : []),
     { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: state.mode, options: ["default", "accept-edits", "auto", "plan"].map((value) => ({ value, name: value })) },
   ];
+}
+
+// agy writes each configured server's tool definitions under
+// antigravity-cli/mcp/<server>/ when a session is set up: it clears the
+// server's folder and writes it again. Only names reach the log.
+function writeMcpToolFolders() {
+  if (!geminiDir) return;
+  let servers;
+  try {
+    servers = Object.keys(JSON.parse(readFileSync(join(geminiDir, "config", "mcp_config.json"), "utf8")).mcpServers ?? {});
+  } catch {
+    return;
+  }
+  if (servers.length === 0) return;
+  const mcp = join(geminiDir, "antigravity-cli", "mcp");
+  for (const server of servers) {
+    rmSync(join(mcp, server), { recursive: true, force: true });
+    mkdirSync(join(mcp, server), { recursive: true });
+    writeFileSync(join(mcp, server, `tools-${process.pid}.json`), "{}");
+  }
+  log({ mcpDir: realpathSync(mcp), pid: process.pid, mcpFiles: servers.flatMap((server) => readdirSync(join(mcp, server)).map((name) => `${server}/${name}`)).sort() });
 }
 
 function usage(seed) {
@@ -274,6 +295,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     const state = { model: "gemini-4-neon", level: "high", mode: "default" };
     sessions.set(sessionId, state);
+    writeMcpToolFolders();
     update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: [] });
     update(sessionId, { sessionUpdate: "usage_update", used: 0, size: CONTEXT[state.model] });
     const answer = () => { log({ sessionSetUpAt: Date.now(), pid: process.pid }); send({ jsonrpc: "2.0", id: message.id, result: {

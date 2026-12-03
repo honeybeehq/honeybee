@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
@@ -574,8 +574,12 @@ test("an agy bee given --mcp-config gets its servers through agy's own mcp_confi
     const sessionDir = join(a.home, ".gemini-sessions", beeId);
     const placed = stubLog(log).find((m) => "geminiDir" in m) as { geminiDir: string };
     assert.equal(placed.geminiDir, sessionDir, "agy runs in the session's own folder");
-    assert.equal(lstatSync(join(sessionDir, "antigravity-cli")).isSymbolicLink(), true);
-    assert.equal(realpathSync(join(sessionDir, "antigravity-cli")), realpathSync(join(a.home, ".gemini", "antigravity-cli")), "the sign-in and conversations stay the account's");
+    assert.equal(lstatSync(join(sessionDir, "antigravity-cli")).isSymbolicLink(), false, "antigravity-cli is the session's own folder");
+    assert.equal(realpathSync(join(sessionDir, "antigravity-cli", "honeybee-auth.json")), realpathSync(join(a.home, ".gemini", "antigravity-cli", "honeybee-auth.json")), "the sign-in stays the account's");
+    const wrote = stubLog(log).find((m) => "mcpDir" in m) as { mcpDir: string; mcpFiles: string[] };
+    assert.equal(wrote.mcpDir, realpathSync(join(sessionDir, "antigravity-cli", "mcp")), "agy writes its tool definitions inside the session's folder");
+    assert.deepEqual(wrote.mcpFiles.map((name) => name.split("/")[0]), ["apiary-kernel", "local", "own"]);
+    assert.equal(existsSync(join(a.home, ".gemini", "antigravity-cli", "mcp")), false, "and never in the account's");
     assert.equal(realpathSync(join(sessionDir, "config", "skills")), realpathSync(join(a.home, ".gemini", "config", "skills")), "the account's skills are the session's");
     const file = join(sessionDir, "config", "mcp_config.json");
     assert.equal(lstatSync(file).isSymbolicLink(), false);
@@ -598,6 +602,59 @@ test("an agy bee given --mcp-config gets its servers through agy's own mcp_confi
     await client.request("delete", { beeId });
     await waitFor(() => !existsSync(sessionDir) ? true : null, "deleting the bee removes its agy folder", 30_000);
     assert.equal(existsSync(join(a.home, ".gemini", "antigravity-cli")), true, "and leaves the account's own files");
+  } finally {
+    await daemon.stop();
+    cleanup();
+  }
+});
+
+test("two agy sessions of one account write their MCP tool definitions to folders of their own, and a session folder from before that is upgraded when the bee starts again", { timeout: 240_000 }, async () => {
+  const { client, daemon, dir, log, cleanup, account } = await rig();
+  try {
+    const a = await account("a");
+    const vendor = join(a.home, ".gemini", "antigravity-cli");
+    mkdirSync(join(vendor, "conversations"));
+    writeFileSync(join(vendor, "conversations", "conv-1.pb"), "a conversation");
+    const configPath = join(dir, "bee-mcp.json");
+    writeFileSync(configPath, JSON.stringify({ mcpServers: { "apiary-kernel": { type: "http", url: "http://127.0.0.1:9/mcp" }, foundation: { command: "/usr/local/bin/foundation", args: ["mcp"] } } }));
+    const view = (beeId: string) => client.request<ViewResult>("view", { beeId });
+    const spawn = (name: string) => client.request<SpawnResult>("spawn", { name, agent: "agy", cwd: dir, args: ["acp", "--mcp-config", configPath], account: a.id });
+    const [one, two] = await Promise.all([spawn("agy-mcp-one"), spawn("agy-mcp-two")]);
+    for (const { beeId } of [one, two]) {
+      await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, `agy ${beeId} booted`, 60_000);
+    }
+    const sessionDir = (beeId: string) => join(a.home, ".gemini-sessions", beeId);
+    const mcpDir = (beeId: string) => join(sessionDir(beeId), "antigravity-cli", "mcp");
+    const wrote = () => stubLog(log).filter((m) => "mcpDir" in m) as Array<{ mcpDir: string; pid: number; mcpFiles: string[] }>;
+    assert.equal(wrote().length, 2);
+    assert.equal(new Set(wrote().map((m) => m.mcpDir)).size, 2, "the two agy processes wrote two different folders on disk");
+    assert.deepEqual(wrote().map((m) => m.mcpDir).sort(), [one.beeId, two.beeId].map((beeId) => realpathSync(mcpDir(beeId))).sort(), "each agy wrote inside its own session's folder");
+    for (const { beeId } of [one, two]) {
+      const mine = wrote().find((m) => m.mcpDir === realpathSync(mcpDir(beeId)))!;
+      assert.equal(lstatSync(join(sessionDir(beeId), "antigravity-cli")).isSymbolicLink(), false);
+      assert.equal(lstatSync(mcpDir(beeId)).isSymbolicLink(), false);
+      assert.deepEqual(readdirSync(mcpDir(beeId)).sort(), ["apiary-kernel", "foundation"]);
+      for (const server of ["apiary-kernel", "foundation"]) {
+        assert.deepEqual(readdirSync(join(mcpDir(beeId), server)), [`tools-${mine.pid}.json`], "the other agy clearing and writing the same server's folder did not touch this one");
+      }
+      assert.equal(readFileSync(join(sessionDir(beeId), "antigravity-cli", "conversations", "conv-1.pb"), "utf8"), "a conversation", "conversations stay the account's");
+    }
+    assert.equal(existsSync(join(vendor, "mcp")), false, "the account's own folder got no tool definitions");
+
+    await client.request("stop", { beeId: one.beeId });
+    await waitFor(async () => (await view(one.beeId)).view.runtimeState === "stopped" ? true : null, "the first stopped", 30_000);
+    rmSync(join(sessionDir(one.beeId), "antigravity-cli"), { recursive: true });
+    symlinkSync(vendor, join(sessionDir(one.beeId), "antigravity-cli"));
+    await client.request("send", { beeId: one.beeId, body: "after the upgrade" });
+    await waitFor(async () => wrote().length === 3 && (await view(one.beeId)).view.runtimeState === "idle" ? true : null, "the first started again from its old folder", 60_000);
+    assert.ok(stubLog(log).some((m) => m.method === "session/resume"), "it resumed its session");
+    assert.equal(lstatSync(join(sessionDir(one.beeId), "antigravity-cli")).isSymbolicLink(), false, "the old link is now the session's own folder");
+    assert.equal(wrote().at(-1)!.mcpDir, realpathSync(mcpDir(one.beeId)));
+    assert.equal(existsSync(join(vendor, "mcp")), false, "nothing was written through the old link");
+    assert.equal(readFileSync(join(vendor, "conversations", "conv-1.pb"), "utf8"), "a conversation", "and the account's files are all there");
+    assert.equal(existsSync(join(vendor, "honeybee-auth.json")), true);
+    const other = wrote().find((m) => m.mcpDir === realpathSync(mcpDir(two.beeId)))!;
+    assert.deepEqual(readdirSync(join(mcpDir(two.beeId), "apiary-kernel")), [`tools-${other.pid}.json`], "the running session's folder was not touched by the other's restart");
   } finally {
     await daemon.stop();
     cleanup();

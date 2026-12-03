@@ -236,24 +236,44 @@ with no `items`; a tool loaded on demand does not.
 So Honeybee hands agy no server in `session/new`. A session with MCP servers
 runs in a folder of its own, `<account home>/.gemini-sessions/<bee id>`, named
 with `--gemini-dir`:
-- Everything in the account's `.gemini` is linked into it, and everything in
-  `.gemini/config` except `mcp_config.json`. Sign-in, conversations, skills and
-  settings stay the account's, so a conversation started in the account's
-  folder resumes in the session's.
+- `config/` and `antigravity-cli/` are folders of the session's own. Each
+  holds a link to every entry of the account's folder of the same name, except
+  the two things the session owns: `config/mcp_config.json` and
+  `antigravity-cli/mcp/`. Every other entry of the account's `.gemini` is
+  linked as it is. Sign-in, conversations, skills and settings stay the
+  account's, so a conversation started in the account's folder resumes in the
+  session's, and a token agy refreshes in a session (it rewrites the file in
+  place) lands in the account.
 - `config/mcp_config.json` is written for the session (mode `0600`): the
   servers in the account's own `mcp_config.json`, then the session's, which win
   a shared name. The account's file is never written.
+- `antigravity-cli/mcp/` (mode `0700`) is where agy writes each server's tool
+  definitions, in `mcp/<server>/`. It starts empty, is kept from one start of
+  the session to the next, and is never the account's or another session's.
+  When two agy processes write one `mcp/<server>/`, one of them loads its tools
+  up front and drops the largest. That happened while sessions shared the
+  account's folder, whenever one started or resumed beside another.
+- No link is made to a SQLite `-wal`, `-shm` or `-journal` file. SQLite finds
+  them beside the real database a link points at, so sessions and the account
+  share one database through one log.
+- An entry agy first makes in the session's `antigravity-cli/` or `config/`,
+  because the account's folder did not have it yet, is the session's and stays
+  so.
 - The folder is made again at every start of the session and removed when the
-  bee is deleted. A file agy itself wrote there is kept.
-A session with no MCP servers runs in the account's `.gemini`, as before.
+  bee is deleted; archiving keeps it. A file agy itself wrote there is kept. A
+  folder from before `antigravity-cli/` was the session's own, where it was one
+  link to the account's, is changed over at the session's next start: the link
+  is removed and nothing behind it.
+A session with no MCP servers runs in the account's `.gemini`, as before. So do
+Honeybee's own runs of agy (sign-in, sign-in check, limits probe).
 
-Two sessions of one account never start at the same moment. agy writes each
-server's tool definitions under the account's shared
-`antigravity-cli/mcp/<server>/` when it starts, and of two sessions starting at
-once one can come up with its tools loaded up front and the largest dropped. So
-a session whose account has another agy session still booting waits for it, at
-most 30 seconds (`runtime.start.held … code=agy_account_starting` in the daemon
-log). Sessions of different accounts do not wait for each other.
+Two sessions of one account never start at the same moment. A session whose
+account has another agy session still booting waits for it, at most 30 seconds
+(`runtime.start.held … code=agy_account_starting` in the daemon log). Sessions
+of different accounts do not wait for each other. The wait dates from when
+sessions shared the account's `antigravity-cli/mcp/` and only kept two starts
+apart, not a start beside a running session. It stays until starting sessions
+of one account at once is measured with real agy.
 
 The session's servers are Honeybee's own gateways, as stdio entries, and those
 in `--mcp-config <file>`: the per-bee file Apiary writes, in Claude's format
