@@ -2,7 +2,8 @@
 // AGY_STUB_LOG: append one JSON line per call (argv, the env the probe
 // controls, whether stdin is closed, whether the account's token is under HOME).
 // AGY_STUB_MODE_FILE: {mode, usage, version?} chooses the answer.
-import { appendFileSync, existsSync, fstatSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const argv = process.argv.slice(2);
@@ -31,6 +32,9 @@ appendFileSync(process.env.AGY_STUB_LOG, `${JSON.stringify({
   },
 })}\n`);
 
+// agy may refresh the account's Google token during any run.
+if (control.rewriteToken && argv[0] !== "--version") writeFileSync(join(home, ".gemini/antigravity-cli/antigravity-oauth-token"), control.rewriteToken);
+
 if (argv[0] === "--version") {
   process.stdout.write(`${control.version ?? "agy 1.5.22"}\n`);
   process.exit(0);
@@ -40,7 +44,22 @@ if (!usage) {
   process.stderr.write("agy stub: unexpected arguments\n");
   process.exit(64);
 }
+// A helper that outlives agy and holds its stdout/stderr open.
+function lingeringGrandchild() {
+  const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "inherit"] });
+  appendFileSync(`${process.env.AGY_STUB_LOG}.grandchildren`, `${helper.pid}\n`);
+  helper.unref();
+}
+
 switch (control.mode) {
+  case "linger_exit":
+    lingeringGrandchild();
+    process.stdout.write(`${JSON.stringify(control.usage)}\n`, () => process.exit(0));
+    break;
+  case "linger_hang":
+    lingeringGrandchild();
+    setInterval(() => {}, 1_000);
+    break;
   case "ok":
     process.stdout.write(`${JSON.stringify(control.usage)}\n`);
     break;

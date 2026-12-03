@@ -16,7 +16,7 @@
  * so the binary's own `--version` gates the run. Errors never carry agy's
  * output: they are fixed sentences plus an exit code.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type { PutAccountLimitsInput } from "../../core/src/index.ts";
@@ -34,7 +34,11 @@ const VERSION_TIMEOUT_MS = 5_000;
 const MAX_OUTPUT_BYTES = 1 << 20;
 const WINDOW_MINUTES: Readonly<Record<string, number>> = { "5h": 300, weekly: 10_080 };
 /** Matches the sign-in check's signed-out wording. */
-const SIGNED_OUT = /\bsign in\b|not logged in|not signed in|unauthenticated|invalid_grant|UNAUTHENTICATED|login required/i;
+/**
+ * Explicit signed-out signals only: a background sweep must not flip a healthy
+ * account to auth_needed on prose such as "sign in to upgrade".
+ */
+const SIGNED_OUT = /\bnot (?:signed|logged) in\b|\bplease (?:sign|log) in\b|\b(?:sign[- ]in|login|log[- ]in) (?:is )?required\b|\bUNAUTHENTICATED\b|\binvalid_grant\b/i;
 const SIGNED_OUT_MESSAGE = "agy reports this account is signed out; sign in again";
 
 export type AgyUsageProbe = (env: Record<string, string>) => Promise<PutAccountLimitsInput>;
@@ -159,28 +163,61 @@ interface RunResult {
   spawnError: NodeJS.ErrnoException | null;
 }
 
-/** Run agy with stdin closed, bounded output and a hard timeout (SIGKILL). */
+/** After the direct child exits, how long its output may still drain before the run settles anyway. */
+const DRAIN_GRACE_MS = 500;
+/** After a timeout kill, the run settles by then even if no exit is ever reported. */
+const KILL_SETTLE_MS = 2_000;
+
+function killGroup(child: ChildProcess): void {
+  if (child.pid === undefined) return;
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    try { child.kill("SIGKILL"); } catch { /* already gone */ }
+  }
+}
+
+/**
+ * Run agy with stdin closed, bounded output and a hard timeout. agy runs in a
+ * process group of its own: a timeout kills the whole group, and so does the
+ * end of every run, so a helper agy left behind cannot outlive the probe. The
+ * run settles on the child's exit (plus a short drain for its output), never
+ * on its pipes closing, which a surviving descendant could hold open forever.
+ */
 function run(path: string, args: readonly string[], env: Record<string, string>, timeoutMs: number): Promise<RunResult> {
   return new Promise((resolvePromise) => {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let settled = false;
-    const child = spawn(path, [...args], { cwd: tmpdir(), env, stdio: ["ignore", "pipe", "pipe"], detached: false });
+    let drain: NodeJS.Timeout | undefined;
+    let ceiling: NodeJS.Timeout | undefined;
+    const child = spawn(path, [...args], { cwd: tmpdir(), env, stdio: ["ignore", "pipe", "pipe"], detached: true });
     const finish = (result: Omit<RunResult, "stdout" | "stderr" | "timedOut">): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (drain) clearTimeout(drain);
+      if (ceiling) clearTimeout(ceiling);
+      killGroup(child);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
       resolvePromise({ ...result, stdout, stderr, timedOut });
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      killGroup(child);
+      ceiling = setTimeout(() => finish({ code: null, signal: "SIGKILL", spawnError: null }), KILL_SETTLE_MS);
+      ceiling.unref();
     }, timeoutMs);
     timer.unref();
     child.stdout.on("data", (chunk: Buffer) => { if (stdout.length < MAX_OUTPUT_BYTES) stdout += chunk.toString("utf8"); });
     child.stderr.on("data", (chunk: Buffer) => { if (stderr.length < MAX_OUTPUT_BYTES) stderr += chunk.toString("utf8"); });
     child.on("error", (error: NodeJS.ErrnoException) => finish({ code: null, signal: null, spawnError: error }));
+    child.on("exit", (code, signal) => {
+      drain = setTimeout(() => finish({ code, signal, spawnError: null }), DRAIN_GRACE_MS);
+      drain.unref();
+    });
     child.on("close", (code, signal) => finish({ code, signal, spawnError: null }));
   });
 }

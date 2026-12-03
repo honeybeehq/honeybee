@@ -117,6 +117,11 @@ test("agy.usage.parse: Gemini buckets are the routing windows, every bucket is a
   assert.equal(turned.unreadableReason, "unsupported", "an agy that spent a turn on /usage has no usage command");
   const signedOut = parseAgyUsage(JSON.stringify({ status: "ERROR", error: "You are not signed in. Please sign in." }));
   assert.deepEqual([signedOut.unreadableReason, signedOut.error], ["auth_failed", "agy reports this account is signed out; sign in again"]);
+  const prose = parseAgyUsage(JSON.stringify({ status: "ERROR", error: "Quota service unavailable. Sign in to upgrade your plan." }));
+  assert.equal(prose.unreadableReason, "provider_error", "free prose mentioning sign in is not a signed-out signal");
+  for (const signal of ["UNAUTHENTICATED", "invalid_grant", "You are not logged in", "Please sign in", "Sign-in required", "login required"]) {
+    assert.equal(parseAgyUsage(JSON.stringify({ status: "ERROR", error: signal })).unreadableReason, "auth_failed", signal);
+  }
   const failed = parseAgyUsage(JSON.stringify({ status: "ERROR", error: "backend unavailable token=SENTINEL" }));
   assert.deepEqual([failed.unreadableReason, failed.error], ["provider_error", "agy /usage did not succeed (status ERROR)"]);
 
@@ -191,13 +196,59 @@ test("agy.usage.probe: the fake agy runs with the account env, the forced agy en
   }
 });
 
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+async function gone(pids: number[]): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (pids.some(alive) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  for (const pid of pids) assert.equal(alive(pid), false, `helper ${pid} was killed with agy's process group`);
+}
+
+function grandchildren(agy: ReturnType<typeof fakeAgy>): number[] {
+  const path = `${agy.log}.grandchildren`;
+  return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(Number) : [];
+}
+
+test("agy.usage.probe: a helper agy leaves holding stdout open never keeps the run open; the whole process group dies", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hb-agy-linger-"));
+  const spawned: number[] = [];
+  try {
+    const agy = fakeAgy(join(dir, "bin"));
+    const env = { HOME: join(dir, "home") };
+    await defaultAgyUsageProbe(agy.command, 3_000)(env); // caches --version
+
+    agy.set("linger_exit");
+    let started = Date.now();
+    const exited = await defaultAgyUsageProbe(agy.command, 3_000)(env);
+    assert.equal(exited.readable, true, "agy answered and exited; its helper is not waited for");
+    assert.ok(Date.now() - started < 2_500, `settled ${Date.now() - started}ms after start`);
+    spawned.push(...grandchildren(agy));
+    assert.equal(spawned.length, 1);
+    await gone(spawned);
+
+    agy.set("linger_hang");
+    started = Date.now();
+    const hung = await defaultAgyUsageProbe(agy.command, 800)(env);
+    assert.equal(hung.unreadableReason, "timeout");
+    assert.ok(Date.now() - started < 4_000, `settled ${Date.now() - started}ms after start`);
+    spawned.push(...grandchildren(agy).filter((pid) => !spawned.includes(pid)));
+    assert.equal(spawned.length, 2);
+    await gone(spawned);
+  } finally {
+    for (const pid of spawned) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 interface Rig { dir: string; store: CoreStore; now: () => number; setNow: (t: number) => void; log: string[]; svc: AccountsService; agy: ReturnType<typeof fakeAgy>; cleanup: () => void }
 
-function rig(): Rig {
+function rig(limitsFetchTimeoutMs = 5_000): Rig {
   const dir = mkdtempSync(join(tmpdir(), "hb-agy-limits-"));
   const agy = fakeAgy(join(dir, "bin"));
   writeFileSync(join(dir, "config.json"), JSON.stringify({
-    accounts: { vaultDir: join(dir, "vault"), homesDir: join(dir, "homes"), tmuxSocket: `hb-agy-${process.pid}-${Math.random().toString(36).slice(2, 8)}`, limitsRefreshMs: 0, limitsFetchTimeoutMs: 5_000 },
+    accounts: { vaultDir: join(dir, "vault"), homesDir: join(dir, "homes"), tmuxSocket: `hb-agy-${process.pid}-${Math.random().toString(36).slice(2, 8)}`, limitsRefreshMs: 0, limitsFetchTimeoutMs },
     agents: { agy: { command: agy.command, args: [], adapter: "agy" } },
   }));
   const cfg = loadNodeConfig(dir);
@@ -310,6 +361,53 @@ test("limits.agy: account.limits reads agy's /usage in the account home; throttl
 
     assert.doesNotMatch(r.log.join("\n"), /SENTINEL|agy-access/);
     assert.ok(r.log.some((line) => line === `account.agy.usage_probe account=${personal.id} readable=true`));
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("limits.agy: a timed-out run whose helper holds agy's output open frees the account: no stuck refresh, the lease mints, the next read runs", async () => {
+  const r = rig(2_000);
+  const spawned: number[] = [];
+  try {
+    const account = addAgy(r, "personal", { method: "oauth-personal" });
+    r.agy.set("linger_hang");
+    const started = Date.now();
+    const [row] = await r.svc.refreshLimits([account.id]);
+    assert.equal(row?.unreadableReason, "timeout");
+    assert.ok(Date.now() - started < 5_000, `settled ${Date.now() - started}ms after start`);
+    assert.match(row?.error ?? "", /agy \/usage probe timed out|limits fetch timed out/);
+    // The probe kills agy's group and settles within its timeout plus a bounded grace.
+    const settleBy = Date.now() + 4_000;
+    while (r.svc.refreshBusy(account) && Date.now() < settleBy) await new Promise((res) => setTimeout(res, 50));
+    assert.equal(r.svc.refreshBusy(account), false, "the run left no in-flight read behind");
+    spawned.push(...grandchildren(r.agy));
+    await gone(spawned);
+    const lease = await r.svc.mintLease(account);
+    assert.ok(lease.files.length > 0, "a lease mint is not refused as mid-rotation");
+
+    r.agy.set("ok");
+    r.setNow(r.now() + AGY_USAGE_MIN_INTERVAL_MS);
+    const [next] = await r.svc.refreshLimits([account.id]);
+    assert.equal(next?.readable, true);
+    assert.equal(next?.weeklyPct, 3.6);
+  } finally {
+    for (const pid of spawned) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    r.cleanup();
+  }
+});
+
+test("limits.agy: a run that changed the token files records a new generation even when its answer is unreadable", async () => {
+  const r = rig();
+  try {
+    const account = addAgy(r, "personal", { method: "oauth-personal" });
+    const before = r.svc.agyGeneration(account)?.generation;
+    r.agy.set("fail", { rewriteToken: token(r.now() + 9_000_000) });
+    const [row] = await r.svc.refreshLimits([account.id]);
+    assert.equal(row?.readable, false);
+    const after = r.store.getAccount(account.id)!;
+    assert.equal(r.svc.agyGeneration(after)?.generation, (before ?? 0) + 1);
+    assert.ok(r.log.some((line) => line.startsWith(`account.agy.generation account=${account.id}`)));
   } finally {
     r.cleanup();
   }

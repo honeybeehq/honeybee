@@ -293,7 +293,7 @@ answers that slash command itself: no model turn, no tokens (`num_turns: 0`).
 It runs in the account home the way the sign-in check does: `HOME=<account
 home>`, the daemon's Google keys blanked, `AGY_CLI_DISABLE_AUTO_UPDATE=true`
 and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, stdin closed, killed after
-`accounts.limitsFetchTimeoutMs` (15 s by default). It never reads the
+one second under `accounts.limitsFetchTimeoutMs` (15 s by default). It never reads the
 person's own `~/.gemini`. agy's output never reaches a log or an error.
 
 agy's buckets become the row like this (`usedPercent = (1 -
@@ -328,9 +328,11 @@ These are `readable: false`:
 
 agy runs at most once a minute per account while its sign-in files are
 unchanged; a call within that minute returns the stored row. One run per
-account is in flight at a time, and a lease mint waits for it, because agy may
-refresh its Google token during the run. A readable answer records a new
-credential generation when the token changed.
+account is in flight at a time. While it runs, a lease mint for the account is
+refused with the retryable `lease_unavailable` (agy may refresh its Google
+token during the run). agy runs in a process group of its own; a timeout kills
+the whole group, so a helper agy leaves behind cannot keep the run open. Any
+run that changed the token files records a new credential generation.
 
 `hive account verify <selector>` also runs one sign-in check (`agy models` in
 the account home). A signed-out account is otherwise learned from a session's

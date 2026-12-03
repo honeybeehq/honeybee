@@ -1328,7 +1328,8 @@ export class AccountsService {
     };
     this.codexLeaseRefresh = opts.codexLeaseRefresh ?? defaultCodexLeaseRefresh(this.cfg.agents.codex?.command ?? "codex");
     this.agySignInCheck = opts.agySignInCheck ?? defaultAgySignInCheck(this.cfg.agents.agy?.command ?? "agy", this.cfg.accounts.limitsFetchTimeoutMs);
-    this.agyUsageProbe = opts.agyUsageProbe ?? defaultAgyUsageProbe(this.cfg.agents.agy?.command ?? "agy", this.cfg.accounts.limitsFetchTimeoutMs);
+    // A second under the limits bound, so agy's own kill (and its typed timeout) normally lands first.
+    this.agyUsageProbe = opts.agyUsageProbe ?? defaultAgyUsageProbe(this.cfg.agents.agy?.command ?? "agy", Math.max(1_000, this.cfg.accounts.limitsFetchTimeoutMs - 1_000));
     for (const account of this.store.listAccounts()) {
       if (account.harness !== "agy" || account.source !== "local" || account.native === true) continue;
       const owned = this.ownedHomeRefusal(account, "writes into") === null;
@@ -3644,11 +3645,12 @@ export class AccountsService {
     if (joined) return joined;
     const pending = (async (): Promise<PutAccountLimitsInput> => {
       const result = await this.agyUsageProbe({ ...this.homeEnvOf(account), ...this.credentialEnvOf(account) });
-      // agy may have refreshed its Google token: record the new generation as the sign-in check does.
+      // agy may have refreshed its Google token, whatever it answered: record
+      // a changed credential as a new generation (a no-op when unchanged).
       const current = this.store.getAccount(account.id);
       if (current) {
         this.agyUsageProbedAt.set(account.id, { at: this.now(), revision: this.credentialRevision(current) });
-        if (result.readable) this.agyGeneration(current);
+        this.agyGeneration(current);
       }
       this.log(`account.agy.usage_probe account=${account.id} readable=${result.readable}${result.readable ? "" : ` reason=${result.unreadableReason}`}`);
       return result;
