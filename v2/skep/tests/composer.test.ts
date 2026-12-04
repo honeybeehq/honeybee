@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Composer, ESCAPE_PAIR_MS, composerLines } from "../src/composer.ts";
+import { Composer, CHORD_MS, composerLines } from "../src/composer.ts";
 import type { KeyEvent, KeyName } from "../src/keys.ts";
 
 const key = (name: KeyName): KeyEvent => ({ type: "key", name });
@@ -62,14 +62,17 @@ test("Ctrl-C clears a draft, then leaves", () => {
   assert.deepEqual(composer.key(key("ctrl-c"), 0), { type: "leave" });
 });
 
-test("interrupt needs two escapes close together", () => {
+test("Ctrl-X Ctrl-X interrupts; Esc never does, and a Ctrl-X that waited too long starts over", () => {
   const composer = new Composer();
   assert.equal(composer.key(key("escape"), 0).type, "ignored");
-  assert.equal(composer.key(key("escape"), ESCAPE_PAIR_MS + 1).type, "ignored");
-  assert.equal(composer.key(key("escape"), ESCAPE_PAIR_MS + 100).type, "interrupt");
-  composer.key(key("escape"), 5000);
-  composer.key(text("x"), 5001);
-  assert.equal(composer.key(key("escape"), 5002).type, "ignored");
+  assert.equal(composer.key(key("escape"), 1).type, "ignored");
+  assert.equal(composer.key(key("ctrl-x"), 10).type, "chord");
+  assert.equal(composer.key(key("ctrl-x"), 20).type, "interrupt");
+  assert.equal(composer.key(key("ctrl-x"), 30).type, "chord");
+  assert.equal(composer.key(key("ctrl-x"), 30 + CHORD_MS).type, "chord");
+  composer.key(text("x"), 40 + CHORD_MS);
+  assert.equal(composer.key(key("ctrl-x"), 50 + CHORD_MS).type, "chord");
+  assert.equal(composer.key(key("ctrl-e"), 60 + CHORD_MS).type, "editor");
 });
 
 test("Ctrl-X Ctrl-E opens the editor; Ctrl-E alone goes to the line end", () => {

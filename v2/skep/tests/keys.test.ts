@@ -92,3 +92,22 @@ test("6: a paste split as text, Enter, Enter in three reads does not send", () =
   assert.deepEqual(keys.push("\r", 1020), [{ type: "paste", text: "\n" }]);
   assert.deepEqual(keys.push("\r", 2000), [{ type: "key", name: "enter" }]);
 });
+
+test("SGR and X10 mouse reports give wheel keys only; clicks, releases and drags are dropped, never typed", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("\x1b[<64;10;5M\x1b[<65;10;5M"), [{ type: "key", name: "wheel-up" }, { type: "key", name: "wheel-down" }]);
+  assert.deepEqual(keys.push("\x1b[<68;10;5M"), [{ type: "key", name: "wheel-up" }]);
+  assert.deepEqual(keys.push("a\x1b[<0;10;5M\x1b[<0;10;5mb\x1b[<32;11;5M"), [{ type: "text", text: "a" }, { type: "text", text: "b" }]);
+  assert.deepEqual(keys.push("\x1b[M`!!\x1b[Ma!!"), [{ type: "key", name: "wheel-up" }, { type: "key", name: "wheel-down" }]);
+  assert.deepEqual(keys.push("\x1b[<6", 1000), []);
+  assert.deepEqual(keys.push("4;1;1M", 1001), [{ type: "key", name: "wheel-up" }]);
+});
+
+test("Alt-↑/↓ in both encodings and the new control keys", () => {
+  const keys = new KeyParser();
+  assert.deepEqual(keys.push("\x1b[1;3A"), [{ type: "key", name: "alt-up" }]);
+  assert.deepEqual(keys.push("\x1b[1;3B"), [{ type: "key", name: "alt-down" }]);
+  assert.deepEqual(keys.push("\x1b\x1b[A"), [{ type: "key", name: "alt-up" }]);
+  assert.deepEqual(keys.push("\x1b\x1b[B"), [{ type: "key", name: "alt-down" }]);
+  assert.deepEqual(["\x02", "\x06", "\x0e", "\x10", "\x18"].flatMap((chunk) => keys.push(chunk)), ["ctrl-b", "ctrl-f", "ctrl-n", "ctrl-p", "ctrl-x"].map((name) => ({ type: "key", name })));
+});

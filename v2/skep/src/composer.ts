@@ -11,10 +11,11 @@ export type ComposerAction =
   | { type: "leave" }
   | { type: "interrupt" }
   | { type: "editor" }
+  | { type: "chord" }
   | { type: "changed" }
   | { type: "ignored" };
 
-export const ESCAPE_PAIR_MS = 600;
+export const CHORD_MS = 1500;
 export const URGENCY_COMMANDS: Readonly<Record<string, Urgency>> = { now: "now", next: "next", queue: "idle", idle: "idle" };
 const URGENCY_CYCLE: Readonly<Record<Urgency, Urgency>> = { next: "now", now: "idle", idle: "next" };
 
@@ -23,7 +24,6 @@ export class Composer {
   cursor = 0;
   urgency: Urgency = "next";
   private commandMode = false;
-  private lastEscapeAt = -Infinity;
   private ctrlXAt = -Infinity;
   private readonly images = new Map<string, string>();
   private imageCount = 0;
@@ -87,9 +87,8 @@ export class Composer {
   }
 
   key(event: KeyEvent, now: number): ComposerAction {
-    const afterCtrlX = now - this.ctrlXAt < 1500;
+    const afterCtrlX = now - this.ctrlXAt < CHORD_MS;
     this.ctrlXAt = -Infinity;
-    if (event.type !== "key" || event.name !== "escape") this.lastEscapeAt = -Infinity;
     if (event.type === "paste") {
       this.insert(event.text);
       this.settle();
@@ -114,16 +113,10 @@ export class Composer {
         if (this.empty) return { type: "leave" };
         this.clear();
         return { type: "changed" };
-      case "escape":
-        if (now - this.lastEscapeAt <= ESCAPE_PAIR_MS) {
-          this.lastEscapeAt = -Infinity;
-          return { type: "interrupt" };
-        }
-        this.lastEscapeAt = now;
-        return { type: "ignored" };
       case "ctrl-x":
+        if (afterCtrlX) return { type: "interrupt" };
         this.ctrlXAt = now;
-        return { type: "ignored" };
+        return { type: "chord" };
       case "ctrl-e":
         if (afterCtrlX) return { type: "editor" };
         this.cursor = this.lineEnd();

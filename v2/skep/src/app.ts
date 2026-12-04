@@ -8,10 +8,11 @@ import { attachmentFolder, discardStaged, pastedImages, readClipboard, storeImag
 import { KeyParser, type KeyEvent } from "./keys.ts";
 import { HivedLink, stateLine, type LinkState } from "./link.ts";
 import { Sender, type KernelExecution } from "./sender.ts";
-import { listFrame } from "./listView.ts";
+import { LIST_TABS, filterEntries, inTab, listFrame, needsYou, nextNeedingYou, type ListTab } from "./listView.ts";
+import { Switcher } from "./switcher.ts";
 import { FALLBACK_HARNESS, NewSessionForm, formDefaults, formFrame, offeredHarnesses, type SessionSource, type SpawnRequest } from "./newSession.ts";
 import { Roster, openQuestions, refreshFor, type Change, type OpenQuestion } from "./roster.ts";
-import { fitHint, sessionFrame, stateWord } from "./sessionView.ts";
+import { fitHint, sessionFrame, stateWord, type TranscriptWindow } from "./sessionView.ts";
 import { OWN_MARK, line, lines, ownSpan, span, type Line, type Screen, type Style } from "./term.ts";
 import { writeErr } from "./text.ts";
 import { TranscriptFeed, type Row } from "./transcript.ts";
@@ -41,6 +42,10 @@ export const CONFIRM_MS = 10_000;
 export const MAX_ROWS = 4000;
 export const TRIM_BATCH = 500;
 export const SPAWN_TIMEOUT_MS = 30_000;
+export const WHEEL_LINES = 3;
+const CHORD_STATUS = "Ctrl-X … Ctrl-X interrupts the turn · Ctrl-E opens the editor";
+const MOUSE_ON_STATUS = "The mouse wheel scrolls. To select text, hold Shift (Ghostty), Option (iTerm2) or Fn (Terminal.app) while you drag, or type /mouse to turn the wheel off.";
+const MOUSE_OFF_STATUS = "The mouse wheel is off, so a plain drag selects text. Alt-↑/↓ and PgUp/PgDn still scroll; /mouse turns the wheel back on.";
 
 export type ActState = "sending" | "done" | "refused" | "unsent" | "unconfirmed" | "taken" | "held";
 
@@ -83,6 +88,7 @@ export class SessionState {
   pendingMore = false;
   answerBinding: OpenQuestion | "none" | null = null;
   overlay: { question: OpenQuestion; lines: Line[]; scroll: number } | null = null;
+  switcher: Switcher | null = null;
   confirm: { name: string; until: number } | null = null;
   leaveWarnedAt = -Infinity;
   heldReturns: string[] = [];
@@ -176,6 +182,10 @@ export class App {
   private readonly keys = new KeyParser();
   private readonly acts = new Map<string, ActRecord[]>();
   private readonly returned = new Map<string, string[]>();
+  private readonly parked = new Map<string, string>();
+  private listTab: ListTab = "all";
+  private listFilter: string | null = null;
+  private mouseOn = true;
   private readonly sendChains = new Map<string, Promise<void>>();
   private actNumber = 0;
   private selectedId: string | null = null;
@@ -256,12 +266,12 @@ export class App {
 
   carry(reason: string): Carry {
     const open = this.session;
-    const ids = new Set<string>([...this.acts.keys(), ...this.returned.keys(), ...(open ? [open.beeId] : [])]);
+    const ids = new Set<string>([...this.acts.keys(), ...this.returned.keys(), ...this.parked.keys(), ...(open ? [open.beeId] : [])]);
     const sessions: SessionCarry[] = [];
     for (const beeId of ids) {
       const unconfirmed = (this.acts.get(beeId) ?? []).filter((record) => record.state === "unconfirmed" || record.state === "sending").map((record) => record.item);
       const held = (this.acts.get(beeId) ?? []).filter((record) => record.state === "held").map((record) => record.item);
-      const returned = this.returned.get(beeId) ?? [];
+      const returned = [...(this.parked.has(beeId) ? [this.parked.get(beeId)!] : []), ...(this.returned.get(beeId) ?? [])];
       const isOpen = open?.beeId === beeId;
       if (!isOpen && unconfirmed.length === 0 && held.length === 0 && returned.length === 0) continue;
       sessions.push({ beeId, draft: isOpen ? open.composer.outgoing : "", command: isOpen ? open.composer.isCommand : false, urgency: isOpen ? open.composer.urgency : "next", unconfirmed, held, returned });
@@ -289,6 +299,7 @@ export class App {
     const out = this.allUnsettled().map((record) => describeUnsettled(record));
     if (this.carried && !this.carryApplied) for (const carried of this.carried.sessions) if (carried.draft) out.push(`Unsent draft for session ${carried.beeId}, carried over from before skep restarted:\n${carried.draft}`);
     for (const [beeId, texts] of this.returned) for (const text of texts) out.push(`Text for session ${beeId} that was not sent:\n${text}`);
+    for (const [beeId, text] of this.parked) out.push(`Unsent draft for session ${beeId}:\n${text}`);
     return out;
   }
 
@@ -434,13 +445,21 @@ export class App {
   }
 
   private openSession(beeId: string, fromList: boolean): void {
-    this.session?.feed?.close();
+    const previous = this.session;
+    if (previous && previous.beeId !== beeId && !previous.composer.empty) this.parked.set(previous.beeId, previous.composer.outgoing);
+    previous?.feed?.close();
     this.session = new SessionState(beeId, fromList, this.sessionActs(beeId), (id) => this.beeName(id));
     const returned = this.returned.get(beeId);
     if (returned?.length) {
       this.returned.delete(beeId);
       this.session.composer.set(returned.join("\n\n"));
       this.session.status = "Text that was refused or not sent while you were away is back in the composer.";
+    }
+    const parked = this.parked.get(beeId);
+    if (parked !== undefined) {
+      this.parked.delete(beeId);
+      restoreText(this.session.composer, parked);
+      this.session.status ??= "Your unsent draft for this session is back in the composer.";
     }
     void this.openFeed(this.session);
     void this.refreshPending(this.session);
@@ -537,8 +556,9 @@ export class App {
   }
 
   private listEntries(): ReturnType<Roster["entries"]> {
-    const entries = this.roster.entries();
-    if (this.selectedId === null) {
+    const entries = filterEntries(inTab(this.roster.entries(), this.listTab), this.listFilter ?? "");
+    const narrowed = this.listTab !== "all" || this.listFilter !== null;
+    if (this.selectedId === null || (narrowed && !entries.some((entry) => entry.beeId === this.selectedId))) {
       this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, entries.length - 1));
       this.selectedId = entries[this.selectedIndex]?.beeId ?? null;
       this.selectionLost = false;
@@ -553,7 +573,7 @@ export class App {
   private listFrameNow(): ReturnType<typeof listFrame> {
     const entries = this.listEntries();
     const note = this.note ?? (this.selectionLost ? "The session you had chosen left the list. ↑/↓ to choose another." : null);
-    return listFrame({ entries, selected: this.selectionLost ? -1 : this.selectedIndex, banners: this.banners(), now: Date.now(), note, help: this.listHelp }, this.screen.rows, this.screen.columns);
+    return listFrame({ entries, total: this.roster.entries(), tab: this.listTab, filter: this.listFilter, selected: this.selectionLost ? -1 : this.selectedIndex, banners: this.banners(), now: Date.now(), note, help: this.listHelp }, this.screen.rows, this.screen.columns);
   }
 
   private actLines(session: SessionState): Line[] {
@@ -596,7 +616,10 @@ export class App {
     if (session.status) strips.push(...lines(wrapText(session.status, width)));
     const composer = composerLines(session.composer, width, `message ${flat(bee?.name ?? "this session", 30)} · Tab urgency · Alt-Enter new line`);
     const lane = this.sender.lane === "apiary" ? " via Apiary" : "";
-    const body = session.overlay
+    const switched = session.switcher?.lines(this.roster.entries(), Date.now());
+    const body: TranscriptWindow = switched
+      ? { lines: switched.lines, scroll: Math.max(0, switched.lines.length - switched.selectedLine - 3), more: "none", top: true }
+      : session.overlay
       ? { lines: [line(session.overlay.question.id === question?.id ? "The open question" : "This question is no longer open", session.overlay.question.id === question?.id ? "title" : "warn"), ...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
       : { lines: session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };
     return sessionFrame({
@@ -605,8 +628,10 @@ export class App {
       banners: this.banners(),
       strips,
       composer: composer.lines,
-      composerCursor: composer.cursor,
-      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Esc Esc interrupt", "Tab urgency", "/help", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
+      composerCursor: switched ? null : composer.cursor,
+      hint: switched
+        ? fitHint(["type to filter", "↑/↓ choose", "Enter open", "Esc close"], width)
+        : fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Ctrl-X Ctrl-X interrupt", "Ctrl-P switch", "Tab urgency", "/help", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
     }, body, this.screen.rows, width);
   }
 
@@ -661,11 +686,78 @@ export class App {
     this.quit();
   }
 
+  private jumpTo(index: number): void {
+    const entries = this.listEntries();
+    const entry = entries[index];
+    if (!entry) return;
+    this.selectedIndex = index;
+    this.selectedId = entry.beeId;
+    this.selectionLost = false;
+  }
+
+  private nextNeedingYou(): void {
+    const entries = this.listEntries();
+    const index = nextNeedingYou(entries, this.selectionLost ? -1 : this.selectedIndex);
+    if (index === null) this.note = this.listTab === "all" && this.listFilter === null ? "No session needs you right now." : "No session in this list needs you right now.";
+    else this.jumpTo(index);
+  }
+
+  private openChosen(): void {
+    this.listEntries();
+    if (this.selectionLost) {
+      this.note = "The session you had chosen left the list; nothing was opened.";
+      return this.draw();
+    }
+    if (this.selectedId === null || !this.roster.view(this.selectedId)) return this.draw();
+    this.listFilter = null;
+    this.openSession(this.selectedId, true);
+  }
+
+  private setFilter(text: string | null): void {
+    this.listFilter = text;
+    this.listEntries();
+  }
+
+  private onFilterKey(filter: string, event: KeyEvent): void {
+    if (event.type === "text" || event.type === "paste") return this.setFilter(filter + event.text.replace(/\s+/g, " "));
+    switch (event.name) {
+      case "escape":
+      case "ctrl-c":
+        return this.setFilter(null);
+      case "backspace":
+        return this.setFilter(filter.length === 0 ? null : filter.slice(0, -1));
+      case "ctrl-u":
+        return this.setFilter("");
+      case "ctrl-w":
+        return this.setFilter(filter.replace(/\S+\s*$/, ""));
+      case "enter":
+        return this.openChosen();
+      default:
+        return this.onListMove(event);
+    }
+  }
+
+  private onListMove(event: KeyEvent): void {
+    if (event.type !== "key") return;
+    if (event.name === "down" || event.name === "wheel-down") this.moveSelection(1);
+    if (event.name === "up" || event.name === "wheel-up") this.moveSelection(-1);
+    if (event.name === "ctrl-n") this.nextNeedingYou();
+    if (event.name === "tab") {
+      this.listTab = LIST_TABS[(LIST_TABS.indexOf(this.listTab) + 1) % LIST_TABS.length]!;
+      this.listEntries();
+    }
+  }
+
   private onListKey(event: KeyEvent): void {
     this.note = null;
+    if (event.type === "key" && (event.name === "wheel-up" || event.name === "wheel-down") && this.listHelp) return;
     if (this.listHelp) {
       this.listHelp = false;
       if (!(event.type === "key" && event.name === "ctrl-c")) return this.draw();
+    }
+    if (this.listFilter !== null) {
+      this.onFilterKey(this.listFilter, event);
+      return this.draw();
     }
     if (event.type === "text") {
       if (event.text === "q") return this.quitFromList();
@@ -676,38 +768,58 @@ export class App {
       }
       if (event.text === "j") this.moveSelection(1);
       if (event.text === "k") this.moveSelection(-1);
+      if (event.text === "/") this.setFilter("");
+      if (/^[1-9]$/.test(event.text)) {
+        const index = Number(event.text) - 1;
+        if (index < this.listEntries().length) {
+          this.jumpTo(index);
+          return this.openChosen();
+        }
+        this.note = `There is no session ${event.text} in this list.`;
+      }
     } else if (event.type === "key") {
       if (event.name === "ctrl-c") return this.quitFromList();
-      if (event.name === "down") this.moveSelection(1);
-      if (event.name === "up") this.moveSelection(-1);
-      if (event.name === "enter") {
-        this.listEntries();
-        if (this.selectionLost) this.note = "The session you had chosen left the list; nothing was opened.";
-        else if (this.selectedId !== null && this.roster.view(this.selectedId)) return this.openSession(this.selectedId, true);
-      }
+      if (event.name === "enter") return this.openChosen();
+      this.onListMove(event);
     }
     this.draw();
   }
 
+  private onSwitcherKey(session: SessionState, switcher: Switcher, event: KeyEvent): void {
+    const action = switcher.press(event, this.roster.entries());
+    if (action.type === "open") {
+      session.switcher = null;
+      return this.openSession(action.beeId, session.fromList);
+    }
+    if (action.type === "close") session.switcher = null;
+    this.draw();
+  }
+
   private onSessionKey(session: SessionState, event: KeyEvent): void {
+    if (session.switcher) return this.onSwitcherKey(session, session.switcher, event);
     if (event.type === "key") {
-      const page = Math.max(1, this.screen.rows - 10);
-      if (session.overlay) {
-        if (event.name === "ctrl-c") {
-          session.overlay = null;
-          return this.draw();
-        }
-        if (event.name === "pageup") session.overlay.scroll = Math.min(session.overlay.lines.length, session.overlay.scroll + page);
-        if (event.name === "pagedown") session.overlay.scroll = Math.max(0, session.overlay.scroll - page);
-        if (event.name === "pageup" || event.name === "pagedown") return this.draw();
-      }
-      if (event.name === "pageup") {
-        session.scroll = Math.min(session.lines.length, session.scroll + page);
-        if (session.scroll + this.screen.rows >= session.lines.length) void this.older(session);
+      const delta = scrollDelta(event.name, Math.max(1, this.screen.rows - 10));
+      if (session.overlay && event.name === "ctrl-c") {
+        session.overlay = null;
         return this.draw();
       }
-      if (event.name === "pagedown") {
-        session.scroll = Math.max(0, session.scroll - page);
+      if (delta !== null && session.overlay) {
+        session.overlay.scroll = Math.max(0, Math.min(session.overlay.lines.length, session.overlay.scroll + delta));
+        return this.draw();
+      }
+      if (delta !== null) {
+        session.scroll = Math.max(0, Math.min(session.lines.length, session.scroll + delta));
+        if (delta > 0 && session.scroll + this.screen.rows >= session.lines.length) void this.older(session);
+        return this.draw();
+      }
+      if (event.name === "ctrl-p") {
+        session.switcher = new Switcher(session.beeId, this.roster.entries());
+        return this.draw();
+      }
+      if (event.name === "ctrl-n") {
+        const next = this.roster.entries().find((entry) => entry.beeId !== session.beeId && needsYou(entry));
+        if (next) return this.openSession(next.beeId, session.fromList);
+        session.status = "No other session needs you right now.";
         return this.draw();
       }
       if (event.name === "ctrl-o") {
@@ -724,6 +836,7 @@ export class App {
         return;
       }
     }
+    if (session.status === CHORD_STATUS) session.status = null;
     if ((event.type === "paste" || (event.type === "text" && event.text.length > 1)) && this.attachPasted(session, event.text)) return this.draw();
     this.onComposerAction(session, session.composer.key(event, Date.now()));
     this.bindAnswer(session);
@@ -831,6 +944,9 @@ export class App {
         break;
       case "command":
         if (this.command(session, action.name, action.arg)) session.composer.clear();
+        break;
+      case "chord":
+        session.status = CHORD_STATUS;
         break;
       case "changed":
       case "ignored":
@@ -946,8 +1062,13 @@ export class App {
       case "new":
         this.openForm(this.sourceOf(beeId), arg);
         return true;
+      case "mouse":
+        this.mouseOn = !this.mouseOn;
+        this.screen.mouse(this.mouseOn);
+        session.status = this.mouseOn ? MOUSE_ON_STATUS : MOUSE_OFF_STATUS;
+        return true;
       case "help":
-        session.status = "Tab cycles urgency (next, now, when idle) · /new [first message] starts a new session like this one · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /take <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · Ctrl-V pastes a clipboard image; pasted or dragged image paths attach too · start with // to send a message that begins with a slash";
+        session.status = "Keys: Ctrl-P switch session · Ctrl-N next one that needs you · Ctrl-X Ctrl-X interrupt · Ctrl-X Ctrl-E editor · PgUp/PgDn, Ctrl-B/F, Alt-↑/↓ or the wheel scroll · End follows · Tab cycles urgency (next, now, when idle) · Commands: /mouse turns the wheel off so a plain drag selects text · /new [first message] starts a new session like this one · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /take <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · Ctrl-V pastes a clipboard image; pasted or dragged image paths attach too · start with // to send a message that begins with a slash";
         return true;
       default:
         session.status = `/${flat(name, 30)} is not a command, so nothing was sent. To send it as a message, start it with //.`;
@@ -1106,6 +1227,12 @@ export class App {
     const chain = (this.sendChains.get(beeId) ?? Promise.resolve()).then(run, run);
     this.sendChains.set(beeId, chain);
   }
+}
+
+export function scrollDelta(name: string, page: number): number | null {
+  const half = Math.max(1, Math.floor(page / 2));
+  const steps: Readonly<Record<string, number>> = { pageup: page, pagedown: -page, "ctrl-b": half, "ctrl-f": -half, "alt-up": WHEEL_LINES, "alt-down": -WHEEL_LINES, "wheel-up": WHEEL_LINES, "wheel-down": -WHEEL_LINES };
+  return steps[name] ?? null;
 }
 
 function describeAct(act: Act): string {

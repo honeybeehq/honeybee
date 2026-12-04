@@ -1,7 +1,8 @@
 export type KeyName =
   | "enter" | "newline" | "backspace" | "delete" | "tab" | "escape"
   | "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
-  | "ctrl-a" | "ctrl-c" | "ctrl-d" | "ctrl-e" | "ctrl-k" | "ctrl-l" | "ctrl-o" | "ctrl-u" | "ctrl-v" | "ctrl-w" | "ctrl-x";
+  | "alt-up" | "alt-down" | "wheel-up" | "wheel-down"
+  | "ctrl-a" | "ctrl-b" | "ctrl-c" | "ctrl-d" | "ctrl-e" | "ctrl-f" | "ctrl-k" | "ctrl-l" | "ctrl-n" | "ctrl-o" | "ctrl-p" | "ctrl-u" | "ctrl-v" | "ctrl-w" | "ctrl-x";
 
 export type KeyEvent =
   | { type: "key"; name: KeyName }
@@ -14,6 +15,7 @@ const PASTE_END = "\x1b[201~";
 const SEQUENCES: ReadonlyArray<[string, KeyName]> = [
   ["\x1b[A", "up"], ["\x1b[B", "down"], ["\x1b[C", "right"], ["\x1b[D", "left"],
   ["\x1bOA", "up"], ["\x1bOB", "down"], ["\x1bOC", "right"], ["\x1bOD", "left"],
+  ["\x1b[1;3A", "alt-up"], ["\x1b[1;3B", "alt-down"], ["\x1b\x1b[A", "alt-up"], ["\x1b\x1b[B", "alt-down"], ["\x1b\x1bOA", "alt-up"], ["\x1b\x1bOB", "alt-down"],
   ["\x1b[H", "home"], ["\x1b[F", "end"], ["\x1bOH", "home"], ["\x1bOF", "end"],
   ["\x1b[1~", "home"], ["\x1b[4~", "end"], ["\x1b[3~", "delete"],
   ["\x1b[5~", "pageup"], ["\x1b[6~", "pagedown"],
@@ -22,9 +24,17 @@ const SEQUENCES: ReadonlyArray<[string, KeyName]> = [
 
 const CONTROL: Readonly<Record<string, KeyName>> = {
   "\r": "enter", "\n": "newline", "\t": "tab", "\x7f": "backspace", "\x08": "backspace",
-  "\x01": "ctrl-a", "\x03": "ctrl-c", "\x04": "ctrl-d", "\x05": "ctrl-e", "\x0b": "ctrl-k",
-  "\x0c": "ctrl-l", "\x0f": "ctrl-o", "\x15": "ctrl-u", "\x16": "ctrl-v", "\x17": "ctrl-w", "\x18": "ctrl-x",
+  "\x01": "ctrl-a", "\x02": "ctrl-b", "\x03": "ctrl-c", "\x04": "ctrl-d", "\x05": "ctrl-e", "\x06": "ctrl-f", "\x0b": "ctrl-k",
+  "\x0c": "ctrl-l", "\x0e": "ctrl-n", "\x0f": "ctrl-o", "\x10": "ctrl-p", "\x15": "ctrl-u", "\x16": "ctrl-v", "\x17": "ctrl-w", "\x18": "ctrl-x",
 };
+
+const SGR_MOUSE = /^\x1b\[<(\d+);\d+;\d+[Mm]/;
+const X10_MOUSE = /^\x1b\[M[\s\S]{3}/;
+
+export function wheelOf(button: number): KeyName | null {
+  const kind = button & 0b11000011;
+  return kind === 64 ? "wheel-up" : kind === 65 ? "wheel-down" : null;
+}
 
 export const PASTE_QUIET_MS = 40;
 export const PENDING_MS = 60;
@@ -114,6 +124,15 @@ export class KeyParser {
       }
       const head = input[0]!;
       if (head === "\x1b") {
+        const sgr = SGR_MOUSE.exec(input);
+        const x10 = sgr ? null : X10_MOUSE.exec(input);
+        if (sgr || x10) {
+          flushText();
+          const wheel = sgr ? (sgr[0].endsWith("M") ? wheelOf(Number(sgr[1])) : null) : wheelOf(x10![0].charCodeAt(3) - 32);
+          if (wheel) events.push({ type: "key", name: wheel });
+          input = input.slice((sgr ?? x10)![0].length);
+          continue;
+        }
         const match = SEQUENCES.find(([sequence]) => input.startsWith(sequence));
         if (match) {
           flushText();
@@ -128,7 +147,7 @@ export class KeyParser {
             input = input.slice(csi[0].length);
             continue;
           }
-          if (PASTE_START.startsWith(input) || /^\x1b[[O][0-9;]*$/.test(input)) {
+          if (PASTE_START.startsWith(input) || /^\x1b[[O][0-9;]*$/.test(input) || /^\x1b\[(?:<[0-9;]*|M[\s\S]{0,2})$/.test(input)) {
             flushText();
             this.pending = input;
             return events;

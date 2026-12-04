@@ -40,6 +40,7 @@ export interface Screen {
   onResize(fn: () => void): void;
   onInput(fn: (chunk: string) => void): void;
   suspend<T>(fn: () => T): T;
+  mouse(on: boolean): void;
 }
 
 const CSI = "\x1b[";
@@ -91,8 +92,12 @@ export function composeFrame(frame: Frame, rows: number, columns: number, colour
   return out;
 }
 
+export const MOUSE_ON = `${CSI}?1000h${CSI}?1006h`;
+export const MOUSE_OFF = `${CSI}?1006l${CSI}?1000l`;
+
 export class TtyScreen implements Screen {
   private entered = false;
+  private mouseOn = true;
   private readonly input = process.stdin;
   private readonly output = process.stdout;
 
@@ -110,13 +115,13 @@ export class TtyScreen implements Screen {
     if (this.input.isTTY) this.input.setRawMode(true);
     this.input.setEncoding("utf8");
     this.input.resume();
-    this.output.write(`${CSI}?1049h${CSI}?2004h${CSI}?7l${CSI}2J`);
+    this.output.write(`${CSI}?1049h${CSI}?2004h${CSI}?7l${this.mouseOn ? MOUSE_ON : ""}${CSI}2J`);
   }
 
   leave(): void {
     if (!this.entered) return;
     this.entered = false;
-    this.output.write(`${CSI}0m${CSI}?7h${CSI}?2004l${CSI}?25h${CSI}?1049l`);
+    this.output.write(`${CSI}0m${MOUSE_OFF}${CSI}?7h${CSI}?2004l${CSI}?25h${CSI}?1049l`);
     if (this.input.isTTY) this.input.setRawMode(false);
     this.input.pause();
   }
@@ -124,6 +129,12 @@ export class TtyScreen implements Screen {
   draw(frame: Frame): void {
     if (!this.entered) return;
     this.output.write(composeFrame(frame, this.rows, this.columns));
+  }
+
+  mouse(on: boolean): void {
+    if (on === this.mouseOn) return;
+    this.mouseOn = on;
+    if (this.entered) this.output.write(on ? MOUSE_ON : MOUSE_OFF);
   }
 
   onResize(fn: () => void): void {

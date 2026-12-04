@@ -5,6 +5,7 @@ import { writeErr, writeOut } from "./text.ts";
 import { KernelLink, kernelHome } from "./kernel.ts";
 import { HivedLink } from "./link.ts";
 import { LIST_KEYS } from "./listView.ts";
+import { SESSION_KEYS } from "./sessionView.ts";
 import { changes, openQuestions } from "./roster.ts";
 import { CLIENT_NAME } from "./name.ts";
 import { versionLine } from "./version.ts";
@@ -46,6 +47,13 @@ const USAGE = [
   "",
   "In the list:",
   ...LIST_KEYS.map((text) => `  ${text}`),
+  "",
+  "In a session:",
+  ...SESSION_KEYS.map((text) => `  ${text}`),
+  "  /help          lists its commands",
+  "",
+  "The mouse wheel scrolls, so a plain drag no longer selects text. Hold Shift (Ghostty),",
+  "Option (iTerm2) or Fn (Terminal.app) while you drag, or type /mouse to turn the wheel off.",
   "",
   "New session (n in the list, /new [first message] in a session):",
   "  starts on the chosen session's harness, model and directory, or the last one skep started;",

@@ -33,6 +33,8 @@ class FakeScreen implements Screen {
   onResize(): void {}
   onInput(fn: (chunk: string) => void): void { this.input = fn; }
   suspend<T>(fn: () => T): T { return fn(); }
+  mouseOn = true;
+  mouse(on: boolean): void { this.mouseOn = on; }
   type(...chunks: string[]): void {
     for (const chunk of chunks) {
       if (chunk.length > 1 && /^[^\x00-\x1f\x7f]+$/u.test(chunk)) for (const char of chunk) this.input(char);
@@ -97,7 +99,7 @@ test("1: no session text can carry an escape, a colour or a direction mark to th
   (hostile.bee as unknown as Record<string, unknown>).agent = `agent${HOSTILE}`;
   (hostile.bee as unknown as Record<string, unknown>).handle = `h${HOSTILE}`;
   roster.load({ views: [hostile], questions: [{ ...question("q1", "b1", [`opt${HOSTILE}`]), text: `asks${HOSTILE}` }] });
-  assertSafeFrame(listFrame({ entries: roster.entries(), selected: 0, banners: [`banner${HOSTILE}`], now: 0, note: `note${HOSTILE}` }, 20, 200));
+  assertSafeFrame(listFrame({ entries: roster.entries(), total: roster.entries(), tab: "all", filter: `f${HOSTILE}`, selected: 0, banners: [`banner${HOSTILE}`], now: 0, note: `note${HOSTILE}` }, 20, 200));
   assertSafeFrame({ lines: questionStrip(roster.question("b1"), 80, 10) });
   assertSafeFrame({ lines: queueStrip([{ id: 1, body: `mail${HOSTILE}`, urgency: "next" } as never], false, 80) });
   const renderer = new TranscriptRenderer({ width: 80, expanded: true });
@@ -213,7 +215,14 @@ test("new: interrupt goes at once, never behind a stuck send", async () => {
   screen.type("\x1b");
   screen.type("\x1b");
   await tick();
+  assert.deepEqual(order, ["send"], "Esc Esc no longer interrupts");
+  screen.type("\x18");
+  await tick();
+  assert.match(screen.text(), /Ctrl-X … Ctrl-X interrupts the turn · Ctrl-E opens the editor/);
+  screen.type("\x18");
+  await tick();
   assert.deepEqual(order, ["send", "bee.interrupt"]);
+  assert.doesNotMatch(screen.text(), /Ctrl-X …/);
   release();
   await tick();
   app.crash("end");
@@ -723,4 +732,130 @@ test("list keys: ? shows the keys including n, any key closes it; j/k/q still do
   screen.type("k", "q");
   assert.equal(await run, 0);
   void app;
+});
+
+const crowd = (): ViewResult[] => [
+  view("a", "alpha"),
+  view("b", "bravo", { working: true }),
+  view("c", "charlie", { waitingForYou: true }),
+  view("d", "delta"),
+  view("e", "echo", { waitingForYou: true }),
+];
+
+test("list: / filters by name and Esc clears it; Enter opens the match and clears the filter", async () => {
+  const { screen, app } = boot(() => ({}), crowd(), [], null);
+  await tick();
+  screen.type("/", "e", "l");
+  await tick();
+  assert.match(screen.text(), /\/ el {3}1 of 5/);
+  assert.match(screen.text(), /delta/);
+  assert.doesNotMatch(screen.text(), /bravo/);
+  screen.type("\x1b");
+  await tick();
+  assert.match(screen.text(), /bravo/);
+  screen.type("/", "d", "e", "l", ENTER);
+  await tick();
+  assert.match(screen.text().split("\n")[0]!, /^delta/);
+  screen.type("\x03");
+  await tick();
+  assert.match(screen.text(), /bravo[\s\S]*delta/);
+  app.crash("end");
+});
+
+test("list: Tab switches All, Needs you and Working; 1-9 open the numbered row of the view", async () => {
+  const { screen, app } = boot(() => ({}), crowd(), [], null);
+  await tick();
+  screen.type("\t");
+  await tick();
+  assert.doesNotMatch(screen.text(), /alpha|bravo|delta/);
+  assert.match(screen.text(), /1 your turn +charlie[\s\S]*2 your turn +echo/);
+  screen.type("\t");
+  await tick();
+  assert.match(screen.text(), /bravo/);
+  assert.doesNotMatch(screen.text(), /charlie/);
+  screen.type("\t");
+  await tick();
+  assert.match(screen.text(), /alpha[\s\S]*delta/);
+  screen.type("9");
+  await tick();
+  assert.match(screen.text(), /no session 9 in this list/);
+  screen.type("\t", "2");
+  await tick();
+  assert.match(screen.text().split("\n")[0]!, /^echo/);
+  app.crash("end");
+});
+
+test("list: Ctrl-N chooses the next session that needs you and wraps; n still starts a new session", async () => {
+  const { screen, app } = boot(() => ({}), crowd(), [], null);
+  await tick();
+  screen.type("\x0e");
+  await tick();
+  assert.match(screen.text(), /> .*echo/);
+  screen.type("\x0e");
+  await tick();
+  assert.match(screen.text(), /> .*charlie/);
+  screen.type("\x0e");
+  await tick();
+  assert.match(screen.text(), /> .*echo/);
+  screen.type("\x1b[<65;10;5M");
+  await tick();
+  assert.match(screen.text(), /> .*bravo/);
+  screen.type("n");
+  await tick();
+  assert.match(screen.text(), /New session/i);
+  app.crash("end");
+});
+
+test("session: Ctrl-P switches sessions and keeps each draft; Ctrl-N opens the next one that needs you", async () => {
+  const { screen, app } = boot(() => ({}), crowd(), [], "a");
+  await tick();
+  screen.type("draft for alpha");
+  screen.type("\x10");
+  await tick();
+  assert.match(screen.text(), /Switch session[\s\S]*> .*charlie/);
+  screen.type("d", "e", "l");
+  await tick();
+  assert.match(screen.text(), /> .*delta/);
+  assert.doesNotMatch(screen.text(), /charlie/);
+  screen.type(ENTER);
+  await tick();
+  assert.match(screen.text().split("\n")[0]!, /^delta/);
+  assert.equal(app.draft(), "");
+  screen.type("\x0e");
+  await tick();
+  assert.match(screen.text().split("\n")[0]!, /^charlie/);
+  screen.type("\x10", "a", "l", "p", ENTER);
+  await tick();
+  assert.match(screen.text().split("\n")[0]!, /^alpha/);
+  assert.equal(app.draft(), "draft for alpha");
+  screen.type("\x10");
+  await tick();
+  screen.type("\x1b");
+  await tick();
+  assert.doesNotMatch(screen.text(), /Switch session/);
+  assert.equal(app.draft(), "draft for alpha");
+  app.crash("end");
+});
+
+test("session: wheel, Alt-↑/↓, Ctrl-B/F and PgUp/PgDn scroll the transcript; /mouse turns the wheel off", async () => {
+  const { screen, app } = boot(() => ({}), [view("b1")]);
+  await tick();
+  const session = (app as unknown as { session: SessionState }).session;
+  session.lines = Array.from({ length: 200 }, (_, index) => line(`row ${index}`));
+  const page = screen.rows - 10;
+  const steps: Array<[string, number]> = [["\x1b[<64;5;5M", 3], ["\x1b[1;3A", 6], ["\x1b\x1b[A", 9], ["\x02", 9 + page / 2], ["\x06", 9], ["\x1b[5~", 9 + page], ["\x1b[6~", 9], ["\x1b[1;3B", 6], ["\x1b[<65;5;5M", 3]];
+  for (const [keys, scroll] of steps) {
+    screen.type(keys);
+    assert.equal(session.scroll, scroll, JSON.stringify(keys));
+  }
+  await tick();
+  assert.match(screen.text(), /3 lines below/);
+  assert.equal(app.draft(), "");
+  screen.type("/mouse", ENTER);
+  await tick();
+  assert.equal(screen.mouseOn, false);
+  assert.match(screen.text(), /a plain drag selects text/);
+  screen.type("/mouse", ENTER);
+  assert.equal(screen.mouseOn, true);
+  app.crash("end");
 });
