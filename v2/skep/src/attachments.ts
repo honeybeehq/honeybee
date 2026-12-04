@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -124,20 +124,26 @@ export function pastedImages(input: string): PastedPaths {
   return { kind: "images", images };
 }
 
-export function attachmentFolder(beeId: string, cwd: string | null): string {
-  if (cwd && isAbsolute(cwd)) {
-    try {
-      const root = join(cwd, `.${CLIENT_NAME}`);
-      const folder = join(root, "attachments");
-      mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const ignore = join(root, ".gitignore");
-      if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
-      return folder;
-    } catch {}
+export type AttachmentFolder = { folder: string } | { problem: string };
+
+export function attachmentFolder(cwd: string | null | undefined): AttachmentFolder {
+  if (!cwd || !isAbsolute(cwd)) return { problem: "skep does not know this session's working folder yet" };
+  try {
+    if (!statSync(cwd).isDirectory()) return { problem: `${cwd} is not a folder on this computer` };
+  } catch {
+    return { problem: `this session's folder ${cwd} is not on this computer` };
   }
-  const folder = join(tmpdir(), `${CLIENT_NAME}-attachments`, beeId.replace(/[^\w.-]/g, "_"));
-  mkdirSync(folder, { recursive: true, mode: 0o700 });
-  return folder;
+  const root = join(cwd, `.${CLIENT_NAME}`);
+  const folder = join(root, "attachments");
+  try {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const ignore = join(root, ".gitignore");
+    if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
+    accessSync(folder, constants.W_OK);
+    return { folder };
+  } catch (error) {
+    return { problem: `skep cannot write to ${root} (${(error as NodeJS.ErrnoException).code ?? "error"})` };
+  }
 }
 
 function storedName(name: string, now = Date.now()): string {
@@ -188,15 +194,26 @@ async function onPath(command: string): Promise<boolean> {
   return (await run("/bin/sh", ["-c", `command -v ${command}`])).ok;
 }
 
-export async function readClipboard(folder: string, platform = process.platform): Promise<ClipboardRead> {
-  const target = join(folder, storedName("clipboard.png"));
+export function discardStaged(image: ImageFile): void {
+  if (basename(join(image.path, "..")).startsWith(`${CLIENT_NAME}-clipboard-`)) rmSync(join(image.path, ".."), { recursive: true, force: true });
+}
+
+export async function readClipboard(platform = process.platform): Promise<ClipboardRead> {
+  const staging = mkdtempSync(join(tmpdir(), `${CLIENT_NAME}-clipboard-`));
+  const target = join(staging, "clipboard.png");
+  const read = await readInto(target, platform);
+  if (read.kind !== "image" || read.image.path !== target) rmSync(staging, { recursive: true, force: true });
+  return read;
+}
+
+async function readInto(target: string, platform: NodeJS.Platform): Promise<ClipboardRead> {
   if (platform === "darwin") {
     const answer = await run("osascript", ["-e", MAC_CLIPBOARD_SCRIPT, target]);
     const said = String(answer.out).trim();
     if (answer.ok && said === "png" && sniffImage(target)) return { kind: "image", image: { path: target, name: "clipboard.png" } };
     if (answer.ok && said.startsWith("file:")) {
       const found = imageAt(said.slice(5));
-      if (!("kind" in found)) return { kind: "image", image: storeImage(folder, found) };
+      if (!("kind" in found)) return { kind: "image", image: found };
     }
     const text = await run("pbpaste", []);
     if (!text.ok) return { kind: "unavailable", reason: "pbpaste failed" };

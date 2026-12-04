@@ -4,7 +4,7 @@ import { RpcError, type ListResult, type NodeHarnessesResult, type SpawnResult, 
 import { actLabel, keyed, type Act, type ActOutcome, type KeyedAct } from "./acts.ts";
 import { Composer, URGENCY_COMMANDS, composerLines, type ComposerAction, type Urgency } from "./composer.ts";
 import { editInEditor } from "./editor.ts";
-import { attachmentFolder, pastedImages, readClipboard, storeImage, type ImageFile } from "./attachments.ts";
+import { attachmentFolder, discardStaged, pastedImages, readClipboard, storeImage, type ImageFile } from "./attachments.ts";
 import { KeyParser, type KeyEvent } from "./keys.ts";
 import { HivedLink, stateLine, type LinkState } from "./link.ts";
 import { Sender, type KernelExecution } from "./sender.ts";
@@ -83,6 +83,8 @@ export class SessionState {
   confirm: { name: string; until: number } | null = null;
   leaveWarnedAt = -Infinity;
   heldReturns: string[] = [];
+  cwd: string | null = null;
+  cwdLooked = false;
   readonly beeId: string;
   readonly fromList: boolean;
   readonly acts: ActRecord[];
@@ -716,11 +718,23 @@ export class App {
       return false;
     }
     if (found.kind === "text") return false;
+    if (!this.knowsCwd(session) && !session.cwdLooked) {
+      void this.learnCwd(session).then(() => {
+        if (this.session !== session) return;
+        if (!this.attachPasted(session, text)) session.composer.key({ type: "paste", text }, Date.now());
+        this.draw();
+      });
+      return true;
+    }
+    const target = this.attachmentFolder(session);
+    if ("problem" in target) {
+      session.status = `Image not attached: ${target.problem}. Pasted as text.`;
+      return false;
+    }
     try {
-      const folder = this.attachmentFolder(session);
-      for (const image of found.images) this.attachImage(session, storeImage(folder, image));
+      for (const image of found.images.map((image) => storeImage(target.folder, image))) this.attachImage(session, image);
     } catch (error) {
-      session.status = `Could not attach the image (${error instanceof Error ? error.message : String(error)}); pasted as text.`;
+      session.status = `Image not attached (${error instanceof Error ? error.message : String(error)}); pasted as text.`;
       return false;
     }
     return true;
@@ -731,15 +745,41 @@ export class App {
     session.status = `Attached ${chip} · Backspace removes it`;
   }
 
-  private attachmentFolder(session: SessionState): string {
-    return attachmentFolder(session.beeId, this.roster.view(session.beeId)?.bee?.cwd ?? null);
+  private attachmentFolder(session: SessionState): ReturnType<typeof attachmentFolder> {
+    return attachmentFolder(this.roster.view(session.beeId)?.bee?.cwd ?? session.cwd);
+  }
+
+  private knowsCwd(session: SessionState): boolean {
+    return Boolean(this.roster.view(session.beeId)?.bee?.cwd ?? session.cwd);
+  }
+
+  private async learnCwd(session: SessionState): Promise<void> {
+    if (this.knowsCwd(session) || session.cwdLooked) return;
+    session.cwdLooked = true;
+    try {
+      session.cwd = (await this.link.request<ViewResult>("view", { beeId: session.beeId })).bee?.cwd ?? null;
+    } catch {}
   }
 
   private async pasteClipboard(session: SessionState): Promise<void> {
-    const clipboard = await Promise.resolve().then(() => readClipboard(this.attachmentFolder(session))).catch((error: unknown) => ({ kind: "unavailable" as const, reason: error instanceof Error ? error.message : String(error) }));
-    if (this.session !== session) return;
-    if (clipboard.kind === "image") this.attachImage(session, clipboard.image);
-    else if (clipboard.kind === "text") {
+    const clipboard = await readClipboard().catch((error: unknown) => ({ kind: "unavailable" as const, reason: error instanceof Error ? error.message : String(error) }));
+    if (this.session !== session) {
+      if (clipboard.kind === "image") discardStaged(clipboard.image);
+      return;
+    }
+    if (clipboard.kind === "image") {
+      await this.learnCwd(session);
+      if (this.session !== session) return discardStaged(clipboard.image);
+      const target = this.attachmentFolder(session);
+      try {
+        if ("problem" in target) session.status = `Image on the clipboard not attached: ${target.problem}.`;
+        else this.attachImage(session, storeImage(target.folder, clipboard.image));
+      } catch (error) {
+        session.status = `Image on the clipboard not attached (${error instanceof Error ? error.message : String(error)}).`;
+      } finally {
+        discardStaged(clipboard.image);
+      }
+    } else if (clipboard.kind === "text") {
       if (!this.attachPasted(session, clipboard.text)) session.composer.key({ type: "paste", text: clipboard.text.replace(/\r\n?/g, "\n") }, Date.now());
     } else if (clipboard.kind === "empty") session.status = "The clipboard is empty.";
     else session.status = `Ctrl-V cannot read the clipboard here: ${clipboard.reason}. Paste text with your terminal's paste key.`;

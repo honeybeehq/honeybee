@@ -112,6 +112,8 @@ test("an attached image is one chip: Backspace and arrows treat it whole, send c
   assert.deepEqual(composer.chips(), []);
   composer.attach({ path: "/tmp/d.png", name: "d.png" });
   assert.deepEqual(typed(composer, key("enter")).at(-1), { type: "send", text: "see [image 1: /tmp/d.png] and ", urgency: "next" });
+  composer.attach({ path: "/tmp/e.png", name: "e.png" });
+  assert.deepEqual(typed(composer, key("enter")).at(-1), { type: "send", text: "[image 1: /tmp/e.png]", urgency: "next" });
 });
 
 test("a typed lookalike of a chip is plain text", () => {

@@ -68,7 +68,9 @@ export class Composer {
 
   get outgoing(): string {
     let body = this.text;
-    for (const chip of this.chips()) body = body.split(chip).join(`${chip.slice(0, chip.indexOf(":"))}: ${this.images.get(chip)!}]`);
+    const chips = this.chips();
+    if (chips.some((chip) => body.trimEnd().endsWith(chip))) body = body.trimEnd();
+    for (const chip of chips) body = body.split(chip).join(`${chip.slice(0, chip.indexOf(":"))}: ${this.images.get(chip)!}]`);
     return body;
   }
 
