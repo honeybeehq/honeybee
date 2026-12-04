@@ -1,6 +1,7 @@
 import { span, type Line } from "./term.ts";
 import { cellWidth, graphemeList, sanitizeText } from "./text.ts";
 import type { KeyEvent } from "./keys.ts";
+import type { ImageFile } from "./attachments.ts";
 
 export type Urgency = "now" | "next" | "idle";
 
@@ -24,6 +25,8 @@ export class Composer {
   private commandMode = false;
   private lastEscapeAt = -Infinity;
   private ctrlXAt = -Infinity;
+  private readonly images = new Map<string, string>();
+  private imageCount = 0;
 
   get empty(): boolean {
     return this.text.length === 0;
@@ -43,6 +46,38 @@ export class Composer {
     this.text = "";
     this.cursor = 0;
     this.commandMode = false;
+    this.images.clear();
+    this.imageCount = 0;
+  }
+
+  attach(image: ImageFile): string {
+    if (this.chips().length === 0) this.imageCount = 0;
+    this.imageCount += 1;
+    const chip = `[image ${this.imageCount}: ${image.name.replace(/[\[\]\n]/g, "_")}]`;
+    this.images.set(chip, image.path);
+    const before = this.text.slice(0, this.cursor);
+    const after = this.text.slice(this.cursor);
+    this.insert(`${before.length > 0 && !/\s$/.test(before) ? " " : ""}${chip}${/^\s/.test(after) ? "" : " "}`);
+    this.commandMode = false;
+    return chip;
+  }
+
+  chips(): string[] {
+    return [...this.images.keys()].filter((chip) => this.text.includes(chip));
+  }
+
+  get outgoing(): string {
+    let body = this.text;
+    for (const chip of this.chips()) body = body.split(chip).join(`${chip.slice(0, chip.indexOf(":"))}: ${this.images.get(chip)!}]`);
+    return body;
+  }
+
+  private chipEndingAt(index: number): string | undefined {
+    return this.chips().find((chip) => this.text.slice(0, index).endsWith(chip));
+  }
+
+  private chipStartingAt(index: number): string | undefined {
+    return this.chips().find((chip) => this.text.startsWith(chip, index));
   }
 
   private settle(): void {
@@ -99,23 +134,27 @@ export class Composer {
         if (this.empty) return { type: "ignored" };
         this.cursor = this.lineEnd();
         return { type: "changed" };
-      case "backspace":
+      case "backspace": {
         if (this.cursor === 0) return { type: "ignored" };
-        this.text = this.text.slice(0, this.cursor - 1) + this.text.slice(this.cursor);
-        this.cursor -= 1;
+        const size = this.chipEndingAt(this.cursor)?.length ?? 1;
+        this.text = this.text.slice(0, this.cursor - size) + this.text.slice(this.cursor);
+        this.cursor -= size;
         this.settle();
         return { type: "changed" };
+      }
       case "delete":
-      case "ctrl-d":
+      case "ctrl-d": {
         if (this.cursor >= this.text.length) return { type: "ignored" };
-        this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + 1);
+        const size = this.chipStartingAt(this.cursor)?.length ?? 1;
+        this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + size);
         this.settle();
         return { type: "changed" };
+      }
       case "left":
-        this.cursor = Math.max(0, this.cursor - 1);
+        this.cursor = Math.max(0, this.cursor - (this.chipEndingAt(this.cursor)?.length ?? 1));
         return { type: "changed" };
       case "right":
-        this.cursor = Math.min(this.text.length, this.cursor + 1);
+        this.cursor = Math.min(this.text.length, this.cursor + (this.chipStartingAt(this.cursor)?.length ?? 1));
         return { type: "changed" };
       case "up":
       case "down":
@@ -151,7 +190,8 @@ export class Composer {
       const match = /^\/(\S*)\s*([\s\S]*)$/.exec(text.trim())!;
       return { type: "command", name: match[1]!.toLowerCase(), arg: match[2]!.trim() };
     }
-    const body = this.commandMode ? text.slice(1) : text;
+    const outgoing = this.outgoing;
+    const body = this.commandMode ? outgoing.slice(1) : outgoing;
     const urgency = this.urgency;
     this.clear();
     this.urgency = "next";
@@ -199,6 +239,7 @@ export function composerPrefix(composer: Composer): string {
 export function composerLines(composer: Composer, width: number, placeholder: string): { lines: Line[]; cursor: { row: number; col: number } } {
   const prefix = composerPrefix(composer);
   const style = composer.isCommand ? "cyan" : composer.urgency === "next" ? undefined : "yellow";
+  const chips = composer.chips();
   const room = Math.max(4, width - prefix.length - 1);
   const logical = composer.text.split("\n").map(sanitizeText);
   const before = composer.text.slice(0, composer.cursor).split("\n");
@@ -210,10 +251,24 @@ export function composerLines(composer: Composer, width: number, placeholder: st
   const out: Line[] = shown.map((text, index) => {
     const lead = index === 0 && first === 0 ? prefix : " ".repeat(prefix.length);
     const body = first + index === cursorLine ? dropCells(text, shift) : text;
-    return [span(lead, style), span(body)];
+    return [span(lead, style), ...chipSpans(body, chips)];
   });
   if (composer.empty) out[0] = [span(prefix, style), span(placeholder, "dim")];
   return { lines: out, cursor: { row: cursorLine - first, col: prefix.length + cursorCol - shift } };
+}
+
+function chipSpans(text: string, chips: string[]): Line {
+  if (chips.length === 0) return [span(text)];
+  const pattern = new RegExp(chips.map((chip) => chip.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+  const out: Line = [];
+  let at = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (match.index > at) out.push(span(text.slice(at, match.index)));
+    out.push(span(match[0], "cyan"));
+    at = match.index + match[0].length;
+  }
+  if (at < text.length || out.length === 0) out.push(span(text.slice(at)));
+  return out;
 }
 
 function dropCells(text: string, cells: number): string {

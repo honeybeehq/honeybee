@@ -91,3 +91,31 @@ test("cursor moves between lines and the view keeps the cursor line", () => {
   assert.deepEqual(view.lines.map((value) => value.map((part) => part.text).join("")), ["› abcdef", "  xy"]);
   assert.deepEqual(view.cursor, { row: 1, col: 4 });
 });
+
+test("an attached image is one chip: Backspace and arrows treat it whole, send carries its path", () => {
+  const composer = new Composer();
+  typed(composer, text("see"));
+  assert.equal(composer.attach({ path: "/tmp/a b.png", name: "a b.png" }), "[image 1: a b.png]");
+  assert.equal(composer.text, "see [image 1: a b.png] ");
+  typed(composer, text("and"));
+  composer.attach({ path: "/tmp/c.png", name: "c].png" });
+  assert.equal(composer.text, "see [image 1: a b.png] and [image 2: c_.png] ");
+  typed(composer, key("backspace"), key("backspace"));
+  assert.equal(composer.text, "see [image 1: a b.png] and ");
+  assert.deepEqual(composer.chips(), ["[image 1: a b.png]"]);
+  typed(composer, key("left"), key("left"), key("left"), key("left"), key("left"), key("left"));
+  assert.equal(composer.cursor, 4);
+  typed(composer, key("right"));
+  assert.equal(composer.cursor, 22);
+  typed(composer, key("left"), key("delete"));
+  assert.equal(composer.text, "see  and ");
+  assert.deepEqual(composer.chips(), []);
+  composer.attach({ path: "/tmp/d.png", name: "d.png" });
+  assert.deepEqual(typed(composer, key("enter")).at(-1), { type: "send", text: "see [image 1: /tmp/d.png] and ", urgency: "next" });
+});
+
+test("a typed lookalike of a chip is plain text", () => {
+  const composer = new Composer();
+  typed(composer, text("[image 1: x.png]"), key("backspace"));
+  assert.equal(composer.text, "[image 1: x.png");
+});

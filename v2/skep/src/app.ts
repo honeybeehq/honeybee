@@ -4,6 +4,7 @@ import { RpcError, type ListResult, type NodeHarnessesResult, type SpawnResult, 
 import { actLabel, keyed, type Act, type ActOutcome, type KeyedAct } from "./acts.ts";
 import { Composer, URGENCY_COMMANDS, composerLines, type ComposerAction, type Urgency } from "./composer.ts";
 import { editInEditor } from "./editor.ts";
+import { attachmentFolder, pastedImages, readClipboard, storeImage, type ImageFile } from "./attachments.ts";
 import { KeyParser, type KeyEvent } from "./keys.ts";
 import { HivedLink, stateLine, type LinkState } from "./link.ts";
 import { Sender, type KernelExecution } from "./sender.ts";
@@ -245,7 +246,7 @@ export class App {
   }
 
   draft(): string {
-    return this.session?.composer.text ?? "";
+    return this.session?.composer.outgoing ?? "";
   }
 
   carry(reason: string): Carry {
@@ -258,7 +259,7 @@ export class App {
       const returned = this.returned.get(beeId) ?? [];
       const isOpen = open?.beeId === beeId;
       if (!isOpen && unconfirmed.length === 0 && held.length === 0 && returned.length === 0) continue;
-      sessions.push({ beeId, draft: isOpen ? open.composer.text : "", command: isOpen ? open.composer.isCommand : false, urgency: isOpen ? open.composer.urgency : "next", unconfirmed, held, returned });
+      sessions.push({ beeId, draft: isOpen ? open.composer.outgoing : "", command: isOpen ? open.composer.isCommand : false, urgency: isOpen ? open.composer.urgency : "next", unconfirmed, held, returned });
     }
     return { open: open?.beeId ?? null, sessions, reason };
   }
@@ -698,9 +699,52 @@ export class App {
         session.scroll = 0;
         return this.draw();
       }
+      if (event.name === "ctrl-v") {
+        void this.pasteClipboard(session);
+        return;
+      }
     }
+    if ((event.type === "paste" || (event.type === "text" && event.text.length > 1)) && this.attachPasted(session, event.text)) return this.draw();
     this.onComposerAction(session, session.composer.key(event, Date.now()));
     this.bindAnswer(session);
+  }
+
+  private attachPasted(session: SessionState, text: string): boolean {
+    const found = pastedImages(text);
+    if (found.kind === "unreadable") {
+      session.status = `${flat(found.path, 80)}: ${found.reason}; pasted as text.`;
+      return false;
+    }
+    if (found.kind === "text") return false;
+    try {
+      const folder = this.attachmentFolder(session);
+      for (const image of found.images) this.attachImage(session, storeImage(folder, image));
+    } catch (error) {
+      session.status = `Could not attach the image (${error instanceof Error ? error.message : String(error)}); pasted as text.`;
+      return false;
+    }
+    return true;
+  }
+
+  private attachImage(session: SessionState, image: ImageFile): void {
+    const chip = session.composer.attach(image);
+    session.status = `Attached ${chip} · Backspace removes it`;
+  }
+
+  private attachmentFolder(session: SessionState): string {
+    return attachmentFolder(session.beeId, this.roster.view(session.beeId)?.bee?.cwd ?? null);
+  }
+
+  private async pasteClipboard(session: SessionState): Promise<void> {
+    const clipboard = await Promise.resolve().then(() => readClipboard(this.attachmentFolder(session))).catch((error: unknown) => ({ kind: "unavailable" as const, reason: error instanceof Error ? error.message : String(error) }));
+    if (this.session !== session) return;
+    if (clipboard.kind === "image") this.attachImage(session, clipboard.image);
+    else if (clipboard.kind === "text") {
+      if (!this.attachPasted(session, clipboard.text)) session.composer.key({ type: "paste", text: clipboard.text.replace(/\r\n?/g, "\n") }, Date.now());
+    } else if (clipboard.kind === "empty") session.status = "The clipboard is empty.";
+    else session.status = `Ctrl-V cannot read the clipboard here: ${clipboard.reason}. Paste text with your terminal's paste key.`;
+    this.bindAnswer(session);
+    this.draw();
   }
 
   private bindAnswer(session: SessionState): void {
@@ -844,7 +888,7 @@ export class App {
         this.openForm(this.sourceOf(beeId), arg);
         return true;
       case "help":
-        session.status = "Tab cycles urgency (next, now, when idle) · /new [first message] starts a new session like this one · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /take <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · start with // to send a message that begins with a slash";
+        session.status = "Tab cycles urgency (next, now, when idle) · /new [first message] starts a new session like this one · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /take <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · Ctrl-V pastes a clipboard image; pasted or dragged image paths attach too · start with // to send a message that begins with a slash";
         return true;
       default:
         session.status = `/${flat(name, 30)} is not a command, so nothing was sent. To send it as a message, start it with //.`;
