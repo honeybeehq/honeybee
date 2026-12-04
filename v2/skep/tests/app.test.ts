@@ -142,7 +142,7 @@ test("2: an unconfirmed send survives leaving and reopening, and is resent only 
   await tick();
   screen.type("hello", ENTER);
   await tick(60);
-  assert.match(screen.text(), /┃ 1 \? message “hello” not confirmed/);
+  assert.match(screen.text(), /┃ 1 \? “hello” not confirmed/);
   screen.type(ENTER);
   await tick(60);
   assert.equal(sends().length, 1, "a bare Enter must not act");
@@ -152,13 +152,13 @@ test("2: an unconfirmed send survives leaving and reopening, and is resent only 
   assert.match(screen.text(), /sessions/);
   screen.type(ENTER);
   await tick();
-  assert.match(screen.text(), /┃ 1 \? message “hello” not confirmed/);
+  assert.match(screen.text(), /┃ 1 \? “hello” not confirmed/);
   fail = false;
   screen.type("/resend 1", ENTER);
   await tick(60);
   assert.equal(sends().length, 2);
   assert.equal(sends()[0]!.params.idempotencyKey, sends()[1]!.params.idempotencyKey);
-  assert.match(screen.text(), /already accepted/);
+  assert.match(screen.text(), /already sent “hello”/);
   app.crash("end");
 });
 
@@ -241,7 +241,8 @@ test("new: sends in one session keep their order", async () => {
   release();
   await tick(60);
   assert.deepEqual(order, ["start one", "end one", "start two", "end two"]);
-  assert.match(screen.text(), /message #1 “one” accepted[\s\S]*message #2 “two” accepted/);
+  assert.match(screen.text(), /✓ sent “one”[\s\S]*✓ sent “two”/);
+  assert.ok(!/#1|#2|through Apiary/.test(screen.text()));
   app.crash("end");
 });
 
@@ -459,8 +460,9 @@ test("r3-6: skep's own act lines start with a mark session text cannot draw", as
   await tick();
   screen.type("hi", ENTER);
   await tick(60);
-  const act = screen.last.lines.find((value) => lineText(value).includes("accepted"));
-  assert.equal(act?.[0]?.style, "inverse");
+  const act = screen.last.lines.find((value) => lineText(value).includes("sent"));
+  assert.equal(act?.[0]?.own, true);
+  assert.equal(act?.[0]?.text, "┃");
   app.crash("end");
 });
 

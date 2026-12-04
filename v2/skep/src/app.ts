@@ -34,6 +34,8 @@ const KERNEL_REFUSALS: Readonly<Record<string, string>> = {
   silent: `The program on Apiary's port took skep's hello three times without answering, so skep stopped sending it until Apiary's endpoint file changes. ${STRAIGHT}`,
 };
 export const ACT_LINES = 4;
+export const SETTLED_SHOWN_MS = 5000;
+export const FAILED_SHOWN_MS = 120_000;
 export const LEAVE_AGAIN_MS = 3000;
 export const CONFIRM_MS = 10_000;
 export const MAX_ROWS = 4000;
@@ -47,6 +49,7 @@ export interface ActRecord {
   item: KeyedAct;
   state: ActState;
   text: string;
+  settledAt?: number;
 }
 
 export interface SessionCarry {
@@ -159,7 +162,7 @@ export interface AppDeps {
   carry?: Carry | null;
 }
 
-const ACT_STYLE: Readonly<Record<ActState, Style | undefined>> = { sending: "dim", done: undefined, refused: "red", unsent: "red", unconfirmed: "yellow", taken: "dim", held: "yellow" };
+const ACT_STYLE: Readonly<Record<ActState, Style | undefined>> = { sending: "dim", done: "dim", refused: "red", unsent: "red", unconfirmed: "yellow", taken: "dim", held: "yellow" };
 
 export class App {
   private readonly roster = new Roster();
@@ -554,11 +557,26 @@ export class App {
   }
 
   private actLines(session: SessionState): Line[] {
-    const shown = session.acts.filter((record, index) => record.state === "sending" || record.state === "unconfirmed" || index >= session.acts.length - ACT_LINES);
-    const out: Line[] = shown.map((record) => [ownSpan(`${OWN_MARK} ${record.number}`, "inverse"), span(` ${record.text}`, ACT_STYLE[record.state])]);
+    const now = Date.now();
+    const shown = session.acts.filter((record, index) => {
+      if (record.state === "sending" || record.state === "unconfirmed" || record.state === "held") return true;
+      if (index < session.acts.length - ACT_LINES) return false;
+      const age = now - (record.settledAt ?? now);
+      return record.state === "refused" || record.state === "unsent" ? age < FAILED_SHOWN_MS : age < SETTLED_SHOWN_MS;
+    });
+    const out: Line[] = shown.map((record) => {
+      const numbered = record.state === "unconfirmed" || record.state === "held";
+      return [ownSpan(numbered ? `${OWN_MARK} ${record.number}` : OWN_MARK, ACT_STYLE[record.state] ?? "dim"), span(` ${record.text}`, ACT_STYLE[record.state])];
+    });
     const retry = session.acts.find((record) => record.state === "unconfirmed");
-    if (retry) out.push(line(`  /resend ${retry.number} sends act ${retry.number} again with the same key, so Honeybee keeps one copy · /take ${retry.number} puts its text back in the composer.`, "yellow"));
+    if (retry) out.push(line(`  /resend ${retry.number} sends it again with the same key, so Honeybee keeps one copy · /take ${retry.number} puts its text back in the composer`, "dim"));
     return out;
+  }
+
+  private settle(record: ActRecord): void {
+    record.settledAt = Date.now();
+    const wait = record.state === "refused" || record.state === "unsent" ? FAILED_SHOWN_MS : SETTLED_SHOWN_MS;
+    setTimeout(() => this.draw(), wait + 50).unref();
   }
 
   private sessionFrameNow(session: SessionState): ReturnType<typeof sessionFrame> {
@@ -878,6 +896,7 @@ export class App {
         }
         record.state = "taken";
         record.text = `${describeAct(record.item.act)} taken back into the composer; if it did land, sending it again makes a second copy`;
+        this.settle(record);
         session.composer.clear();
         restoreText(session.composer, record.item.act.body);
         return false;
@@ -1056,7 +1075,7 @@ export class App {
     const record = this.record(beeId, item, "sending", `… ${label} waiting to send`);
     this.draw();
     const run = async (): Promise<void> => {
-      record.text = `… ${label} sending through ${this.sender.lane === "apiary" ? "Apiary" : "Honeybee"}`;
+      record.text = `… sending ${label}`;
       this.draw();
       let outcome: ActOutcome;
       try {
@@ -1066,6 +1085,7 @@ export class App {
       }
       record.state = outcome.status;
       record.text = outcomeLine(item.act, outcome);
+      this.settle(record);
       if (item.act.kind === "send" && (outcome.status === "refused" || outcome.status === "unsent")) {
         const target = this.session?.beeId === beeId ? this.session : null;
         if (target && this.editing) target.heldReturns.push(item.act.body);
@@ -1089,7 +1109,9 @@ export class App {
 }
 
 function describeAct(act: Act): string {
-  return act.kind === "send" ? `${actLabel(act)} “${flat(act.body, 40)}”` : actLabel(act);
+  if (act.kind !== "send") return actLabel(act);
+  const when = act.urgency === "now" ? " (now)" : act.urgency === "idle" ? " (when idle)" : "";
+  return `“${flat(act.body, 40)}”${when}`;
 }
 
 function heldText(act: Act, reason: string): string {
@@ -1108,18 +1130,17 @@ export function restoreText(composer: Composer, body: string): void {
 }
 
 export function outcomeLine(act: Act, outcome: ActOutcome): string {
-  const through = outcome.lane === "apiary" ? "through Apiary" : "straight to Honeybee";
   const label = describeAct(act);
+  const lane = outcome.lane === "apiary" ? "Apiary" : "Honeybee";
   if (outcome.status === "done") {
-    const id = (outcome.result as { messageId?: unknown } | null)?.messageId;
-    const what = act.kind === "send" && typeof id === "number" ? `message #${id} “${flat(act.body, 40)}”` : label;
-    const accepted = `✓ ${what} ${outcome.deduped ? "was already accepted" : "accepted"}`;
+    const verb = act.kind === "send" ? "sent" : "done:";
+    const accepted = `✓ ${outcome.deduped ? `already ${verb}` : verb} ${label}`;
     if (outcome.resumed?.startsWith("this key already holds")) return `${accepted}: ${outcome.resumed}`;
     if (outcome.resumed) return `${accepted}: ${flat(outcome.resumed, 80)}, so it was finished straight to Honeybee with the same key`;
-    return `${accepted} ${through}`;
+    return accepted;
   }
-  if (outcome.status === "unconfirmed") return `? ${label} not confirmed ${through}: ${flat(outcome.message, 100)}`;
+  if (outcome.status === "unconfirmed") return `? ${label} not confirmed: ${flat(outcome.message, 100)}`;
   if (outcome.status === "held") return heldText(act, outcome.message);
-  if (outcome.status === "unsent") return `✗ ${label} not sent: ${through} is not answering${act.kind === "send" ? "; the text is back in the composer" : ""}`;
-  return `✗ ${label} refused ${through}: ${flat(outcome.message, 100)}${act.kind === "send" ? "; the text is back in the composer" : ""}`;
+  if (outcome.status === "unsent") return `✗ ${label} not sent: ${lane} is not answering${act.kind === "send" ? "; the text is back in the composer" : ""}`;
+  return `✗ ${label} refused: ${flat(outcome.message, 100)}${act.kind === "send" ? "; the text is back in the composer" : ""}`;
 }
