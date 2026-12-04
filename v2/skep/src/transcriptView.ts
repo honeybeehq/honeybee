@@ -2,6 +2,8 @@ import type { TranscriptProjectedEvent } from "../../adapters/src/transcript.ts"
 import { line, ownSpan, span, type Line, type Style } from "./term.ts";
 import { cellWidth, clipCells, graphemeList, sanitizeBlock, segmentWidth } from "./text.ts";
 import type { Row } from "./transcript.ts";
+import { quoteHeader, readCard, readableAttachments, readableLinks, shortTime, splitQuiet, type Card, type NameOf } from "./envelope.ts";
+import { commandOf, humanOutput, prettyLines } from "./toolOutput.ts";
 
 export const PREVIEW_LINES = 4;
 export const ERROR_PREVIEW_LINES = 8;
@@ -58,16 +60,26 @@ function oneLine(text: string, max: number): string {
   return clipCells(clean(text).replace(/\s+/g, " ").trim(), Math.max(8, max));
 }
 
-function inputSummary(input: unknown, max: number): string {
+function firstLine(text: string, max: number): string {
+  const lines = clean(text).trim().split("\n");
+  const more = lines.length - 1;
+  const head = clipCells(lines[0]!.trim(), Math.max(8, max - (more > 0 ? 14 : 0)));
+  return more > 0 ? `${head} … +${more} line${more === 1 ? "" : "s"}` : head;
+}
+
+function inputSummary(input: unknown, max: number, nameOf: NameOf): string {
   if (input === undefined || input === null) return "";
   if (typeof input === "string") return oneLine(input, max);
   if (typeof input !== "object") return oneLine(String(input), max);
   const record = input as Record<string, unknown>;
-  for (const key of ["command", "file_path", "path", "pattern", "query", "url", "description", "prompt"]) {
+  for (const key of ["file_path", "path", "target_file", "TargetFile", "AbsolutePath", "target_directory", "pattern", "query", "url", "description", "prompt", "toolSummary"]) {
     const value = record[key];
     if (typeof value === "string" && value.length > 0) return oneLine(value, max);
   }
-  return oneLine(JSON.stringify(input) ?? "", max);
+  const shown = (value: unknown): string => (typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(value) ? nameOf(value) ?? `${value.slice(0, 8)}` : String(value));
+  const pairs = Object.entries(record).filter(([, value]) => value !== null && value !== undefined && typeof value !== "object").map(([key, value]) => `${key}: ${shown(value)}`);
+  if (pairs.length > 0) return oneLine(pairs.join(" · "), max);
+  return oneLine(Object.keys(record).join(", "), max);
 }
 
 function bodyLines(text: string): string[] {
@@ -79,19 +91,38 @@ function name(value: unknown, fallback: string): string {
   return typeof value === "string" && value.trim().length > 0 ? oneLine(value, 60) : fallback;
 }
 
+function shortLabel(value: unknown, command: string | null): string {
+  if (typeof value !== "string") return "";
+  const text = value.trim().replace(/^mcp__.+?__(?=.)/, "");
+  if (text.length === 0 || text.length > 40 || text.includes("\n") || (command !== null && text === command.trim())) return "";
+  return oneLine(text, 40);
+}
+
+const SHELL_TOOLS = new Set(["bash", "shell", "run_command", "run_terminal_command", "exec_command", "execute", "terminal"]);
+export const MESSAGE_PREVIEW_LINES = 12;
+export const NOTICE_PREVIEW_LINES = 4;
+export const ASSISTANT_PREVIEW_LINES = 14;
+
 export interface RenderOptions {
   width: number;
   expanded: boolean;
+  nameOf?: NameOf;
+  now?: number;
 }
 
 export class TranscriptRenderer {
   private readonly toolNames = new Map<string, string>();
   private readonly shellsStarted = new Set<string>();
-  private last: "none" | "user" | "assistant" | "step" = "none";
+  private readonly recentTitles: string[] = [];
+  private last: "none" | "user" | "assistant" | "step" | "interrupt" = "none";
+  private inTurn = false;
+  private stepsInTurn = false;
   private readonly options: RenderOptions;
+  private readonly nameOf: NameOf;
 
   constructor(options: RenderOptions) {
     this.options = options;
+    this.nameOf = options.nameOf ?? (() => null);
   }
 
   rows(rows: readonly Row[]): Line[] {
@@ -118,15 +149,25 @@ export class TranscriptRenderer {
     if (this.last === "assistant") out.push([]);
   }
 
-  private block(output: string, gutter: string, limit: number, style: Style = "dim", end: "head" | "tail" = "head", styleOf?: (text: string) => Style): Line[] {
+  private step(): void {
+    this.last = "step";
+    if (this.inTurn) this.stepsInTurn = true;
+  }
+
+  private remember(title: string): void {
+    this.recentTitles.push(title.trim());
+    if (this.recentTitles.length > 8) this.recentTitles.shift();
+  }
+
+  private block(output: string, gutter: string, limit: number, style: Style = "dim", end: "head" | "tail" = "head", styleOf?: (text: string) => Style, wrap = false): Line[] {
     const width = this.options.width;
-    const all = bodyLines(output);
-    if (all.length === 0) return [];
     const room = Math.max(10, width - gutter.length);
+    const all = wrap ? bodyLines(output).flatMap((text) => wrapText(text, room)) : bodyLines(output);
+    if (all.length === 0) return [];
     const styled = (text: string): Line => line(`${gutter}${text}`, styleOf ? styleOf(text) : style);
     if (this.options.expanded) {
       const out: Line[] = [];
-      for (const text of all) for (const part of wrapText(text, room)) out.push(styled(part));
+      for (const text of all) for (const part of wrap ? [text] : wrapText(text, room)) out.push(styled(part));
       return out;
     }
     const hidden = all.length - limit;
@@ -139,50 +180,216 @@ export class TranscriptRenderer {
     return hidden > 0 ? [...shown, more("more")] : shown;
   }
 
+  private folded(label: string, text: string, gutter: string): Line[] {
+    const count = bodyLines(text).length;
+    if (!this.options.expanded) return [line(`${gutter}◇ ${label}${count > 0 ? ` · ${count} line${count === 1 ? "" : "s"} · Ctrl-O shows all` : ""}`, "dim")];
+    return [line(`${gutter}◇ ${label}`, "dim"), ...this.block(text, `${gutter}  `, Infinity, "dim", "head", undefined, true)];
+  }
+
+  private turnRule(out: Line[]): boolean {
+    const midTurn = this.inTurn && this.stepsInTurn;
+    if (!midTurn && this.last !== "none") out.push([ownSpan("─".repeat(Math.max(4, this.options.width)), "dim")]);
+    else if (midTurn) this.gap(out);
+    return midTurn;
+  }
+
+  private textBody(text: string, limit: number, style?: Style): Line[] {
+    const width = this.options.width;
+    const room = Math.max(10, width - 2);
+    const out: Line[] = [];
+    let quoting = false;
+    for (const raw of clean(this.links(text)).split("\n")) {
+      const quoted = quoteHeader(raw);
+      if (quoted !== null) {
+        if (this.options.expanded) out.push(...this.full("  ↳ ", raw));
+        else out.push(line(`  ↳ ${oneLine(quoted, room - 2)}`, "dim"));
+        quoting = true;
+        continue;
+      }
+      if (quoting && /^>/.test(raw)) {
+        for (const part of wrapText(raw.replace(/^> ?/, ""), room - 2)) out.push(line(`  │ ${part}`, "dim"));
+        continue;
+      }
+      quoting = false;
+      if (raw.length === 0) out.push([]);
+      else for (const part of wrapText(raw, room)) out.push(line(`  ${part}`, style));
+    }
+    while (out.length > 0 && out.at(-1)!.length === 0) out.pop();
+    if (this.options.expanded || out.length <= limit) return out;
+    const hidden = out.length - limit;
+    return [...out.slice(0, limit), line(`  … ${hidden} more line${hidden === 1 ? "" : "s"} · Ctrl-O shows all`, "dim")];
+  }
+
+  private links(text: string): string {
+    return this.options.expanded ? text : readableAttachments(readableLinks(text, this.nameOf));
+  }
+
+  private meta(meta: Record<string, unknown>): Line[] {
+    if (!this.options.expanded) return [];
+    const parts = Object.entries(meta).filter(([key]) => key !== "version").map(([key, value]) => `${key} ${typeof value === "string" ? value : JSON.stringify(value)}`);
+    return parts.length > 0 ? this.block(parts.join(" · "), "  ", Infinity, "dim", "head", undefined, true) : [];
+  }
+
+  private userMessage(text: string, compactSummary: boolean): Line[] {
+    const out: Line[] = [];
+    const card = readCard("user", text, this.nameOf, compactSummary);
+    if (card.kind === "interrupted") {
+      if (this.last !== "interrupt") out.push(line("  — interrupted —", "yellow"));
+      this.last = "interrupt";
+      return out;
+    }
+    if (card.kind === "context") {
+      this.gap(out);
+      out.push(...this.folded(card.label, card.text, ""));
+      this.last = "step";
+      return out;
+    }
+    const midTurn = this.turnRule(out);
+    if (card.kind === "hive") {
+      out.push(...this.hiveCard(card, midTurn));
+      this.last = "user";
+      return out;
+    }
+    if (card.text.length > 0 || card.folds.length === 0) {
+      out.push(midTurn ? [span("› you", "you"), span(" · while working", "dim")] : line("› you", "you"));
+      out.push(...this.textBody(card.text, MESSAGE_PREVIEW_LINES));
+    }
+    for (const fold of card.folds) out.push(...this.folded(fold.label, fold.text, card.text.length > 0 ? "  " : ""));
+    this.last = "user";
+    return out;
+  }
+
+  private hiveCard(card: Extract<Card, { kind: "hive" }>, midTurn: boolean): Line[] {
+    const loud = card.label === "message" || card.label === "answer";
+    const tail = [card.label, card.urgent ? "urgent" : "", midTurn ? "while working" : "", shortTime(card.at, this.options.now)].filter(Boolean).join(" · ");
+    const head: Line = loud ? [span(`◆ ${card.sender}`, "cyan"), span(` · ${tail}`, "dim")] : [span(`◇ ${card.sender} · ${tail}`, "dim")];
+    return [head, ...this.textBody(this.options.expanded ? card.raw : card.body, loud ? MESSAGE_PREVIEW_LINES : NOTICE_PREVIEW_LINES, loud ? undefined : "dim"), ...this.meta(card.meta)];
+  }
+
+  private commandLines(command: string): Line[] {
+    return this.options.expanded ? this.full("  $ ", command) : [line(`  $ ${firstLine(command, this.options.width - 4)}`, "dim")];
+  }
+
+  private full(prefix: string, text: string, style: Style = "dim"): Line[] {
+    const room = Math.max(10, this.options.width - cellWidth(prefix));
+    const indent = " ".repeat(cellWidth(prefix));
+    const parts = bodyLines(text).flatMap((part) => wrapText(part, room));
+    return parts.map((part, index) => line(`${index === 0 ? prefix : indent}${part}`, style));
+  }
+
+  private permission(text: string): Line[] | null {
+    const asked = /^Permission requested: ([\s\S]*?)(?: \[([^[\]]*)\])?$/.exec(text);
+    if (asked) {
+      const title = asked[1]!;
+      const choices = (asked[2] ?? "").split(", ").map((choice) => choice.replace(/ \([^)]*\)$/, "")).filter(Boolean).join(" / ");
+      const known = this.recentTitles.includes(title.trim());
+      const room = this.options.width - 24 - cellWidth(choices);
+      const out: Line[] = [[span("  ? asks permission", "yellow"), span(`${known ? "" : `: ${firstLine(title, room)}`}${choices ? ` · ${choices}` : ""}`, "dim")]];
+      if (!known && this.options.expanded) out.push(...this.block(title, "      ", Infinity, "dim", "head", undefined, true));
+      return out;
+    }
+    const answered = /^Permission (allowed|denied|cancelled|answered [^:\n]+): [\s\S]*$/.exec(text);
+    if (!answered) return null;
+    const verdict = answered[1]!;
+    return [verdict === "denied" ? line("    ✗ denied", "red") : line(`    ${verdict === "allowed" ? "✓" : "–"} ${verdict}`, "dim")];
+  }
+
   event(event: TranscriptProjectedEvent): Line[] {
     const width = this.options.width;
     const out: Line[] = [];
     switch (event.kind) {
+      case "turn_start":
+        if (!(this.inTurn && this.stepsInTurn)) this.stepsInTurn = false;
+        this.inTurn = true;
+        return out;
       case "message": {
         const text = typeof event.text === "string" ? event.text : "";
-        if (event.role === "user") {
-          if (this.last !== "none") out.push([ownSpan("─".repeat(Math.max(4, width)), "dim")]);
-          out.push(line("› you", "you"), ...wrapText(text, width - 2).map((part) => line(`  ${part}`)));
-          this.last = "user";
+        if (event.role === "user") return this.userMessage(text, event.isCompactSummary === true);
+        if (event.role === "assistant") {
+          const { text: said, quiet } = splitQuiet(text);
+          if (said.trim().length > 0) {
+            this.gap(out);
+            const failed = /^API Error:/.test(said.trim());
+            const saidLines = wrapText(clean(this.links(said)).replace(/\n+$/, ""), width).map((part) => line(part, failed ? "red" : undefined));
+            const hidden = saidLines.length - ASSISTANT_PREVIEW_LINES;
+            if (this.options.expanded || hidden <= 0) out.push(...saidLines);
+            else out.push(...saidLines.slice(0, ASSISTANT_PREVIEW_LINES), line(`… ${hidden} more line${hidden === 1 ? "" : "s"} · Ctrl-O shows all`, "dim"));
+            this.last = "assistant";
+          }
+          if (quiet) out.push(line("  · quiet", "dim"));
+          if (this.inTurn) this.stepsInTurn = true;
           return out;
         }
-        this.gap(out);
-        if (event.role === "assistant") out.push(...wrapText(text, width).map((part) => line(part)));
-        else out.push(...wrapText(text, width - 2).map((part) => line(`  ${part}`, "dim")));
-        this.last = "assistant";
+        const permission = this.permission(text.trim());
+        if (permission) {
+          out.push(...permission);
+          this.step();
+          return out;
+        }
+        this.stepGap(out);
+        const card = readCard(event.role, text, this.nameOf);
+        if (card.kind === "context") out.push(...this.folded(card.label, card.text, "  "));
+        else if (card.kind === "hive") out.push(...this.hiveCard(card, false).map((value, index) => (index === 0 ? [span("  "), ...value] : value)));
+        else if (card.kind === "interrupted") out.push(line("  — interrupted —", "yellow"));
+        else {
+          if (card.text.length > 0) out.push(...this.block(this.links(card.text), "  ", NOTICE_PREVIEW_LINES, "dim", "head", undefined, true));
+          for (const fold of card.folds) out.push(...this.folded(fold.label, fold.text, "  "));
+        }
+        this.step();
         return out;
       }
       case "thinking":
         this.stepGap(out);
-        out.push(line(event.redacted || !event.text ? "  ∴ thinking…" : `  ∴ ${oneLine(event.text, width - 4)}`, "dim"));
-        this.last = "step";
+        if (this.options.expanded && !event.redacted && event.text) out.push(...this.full("  ∴ ", event.text));
+        else out.push(line(event.redacted || !event.text ? "  ∴ thinking…" : `  ∴ ${oneLine(event.text, width - 4)}`, "dim"));
+        this.step();
         return out;
       case "tool_call": {
         this.stepGap(out);
-        const tool = name(event.name, "tool");
-        if (typeof event.callId === "string") this.toolNames.set(event.callId, tool);
-        out.push(line(`  ▸ ${tool} ${inputSummary(event.input, width - cellWidth(tool) - 6)}`, "dim"));
-        this.last = "step";
+        const command = commandOf(event.input);
+        const label = shortLabel(event.name, command);
+        if (typeof event.callId === "string") this.toolNames.set(event.callId, command !== null && SHELL_TOOLS.has(label.toLowerCase()) ? "" : label);
+        if (typeof event.name === "string") this.remember(event.name);
+        if (command !== null) {
+          this.remember(command);
+          const tool = label && !SHELL_TOOLS.has(label.toLowerCase()) ? `${label} ` : "";
+          if (this.options.expanded) out.push(...this.full(`  $ ${tool}`, command));
+          else out.push(line(`  $ ${tool}${firstLine(command, width - 4 - cellWidth(tool))}`, "dim"));
+          const options = Object.fromEntries(Object.entries(event.input as Record<string, unknown>).filter(([key]) => !["command", "CommandLine", "cmd"].includes(key)));
+          if (this.options.expanded && Object.keys(options).length > 0) out.push(...this.block(prettyLines(options).join("\n"), "      ", Infinity, "dim", "head", undefined, true));
+        } else {
+          const tool = label || name(event.name, "tool");
+          out.push(line(`  ▸ ${tool} ${inputSummary(event.input, width - cellWidth(tool) - 6, this.nameOf)}`.trimEnd(), "dim"));
+          if (this.options.expanded && event.input !== null && event.input !== undefined) out.push(...this.block(typeof event.input === "object" ? prettyLines(event.input).join("\n") : String(event.input), "      ", Infinity, "dim", "head", undefined, true));
+        }
+        this.step();
         return out;
       }
       case "tool_result": {
-        const tool = name(event.name, this.toolNames.get(event.callId) ?? "tool");
-        const output = typeof event.output === "string" ? event.output : "";
+        const known = this.toolNames.get(event.callId);
+        const tool = known !== undefined ? known : shortLabel(event.name, null);
+        const human = humanOutput(typeof event.output === "string" ? event.output : "");
+        const output = human.text;
         const count = bodyLines(output).length;
         const images = Array.isArray(event.images) && event.images.length > 0
           ? ` · ${event.images.map((image) => `${name(String(image?.mimeType ?? "").replace("image/", ""), "image")} image, ${formatBytes(Number(image?.data))}`).join(", ")} (not shown in a terminal)`
           : "";
-        if (event.isError) {
-          out.push(line(`    ✗ ${tool} failed${count > 1 ? ` (${count} lines)` : ""}`, "red"), ...this.block(output, "      ", ERROR_PREVIEW_LINES, "red", "tail"));
+        const exit = human.exitCode;
+        const failed = event.isError || human.failed === true || (exit !== null && exit !== 0);
+        const lines = [count > 0 ? `${count} line${count === 1 ? "" : "s"}` : "", ...(human.notes ?? [])].filter(Boolean).join(" · ");
+        const details = this.options.expanded && human.details ? [line("      ┄ reported with the output", "dim"), ...this.block(human.details, "        ", Infinity, "dim", "head", undefined, true)] : [];
+        if (failed) {
+          const status = exit !== null && exit !== 0 ? `exit ${exit}` : "failed";
+          out.push(line(`    ✗ ${[tool ? `${tool} ${status}` : status, lines].filter(Boolean).join(" · ")}`, "red"), ...this.block(output, "      ", ERROR_PREVIEW_LINES, "red", "tail"), ...details);
         } else {
-          out.push(line(`    ✓ ${tool}${count > 0 ? ` · ${count} line${count === 1 ? "" : "s"}` : ""}${images}`, "dim"), ...this.block(output, "      ", PREVIEW_LINES));
+          const head = [tool, exit !== null ? `exit ${exit}` : "", lines].filter(Boolean).join(" · ") || "done";
+          out.push(line(`    ✓ ${head}${images}`, "dim"));
+          if (human.summary !== undefined && !this.options.expanded) {
+            const cue = count > 1 || human.summary !== output.trim() || human.details ? " · Ctrl-O shows all" : "";
+            out.push(line(`      ${oneLine(human.summary, width - 8 - cue.length)}${cue}`, "dim"));
+          } else out.push(...this.block(output, "      ", PREVIEW_LINES), ...details);
         }
-        this.last = "step";
+        this.step();
         return out;
       }
       case "shell": {
@@ -190,46 +397,55 @@ export class TranscriptRenderer {
         const command = typeof event.command === "string" ? event.command : "";
         if (event.status === "started") {
           this.shellsStarted.add(event.callId);
-          out.push(line(`  $ ${oneLine(command, width - 4)}`, "dim"));
-          this.last = "step";
+          out.push(...this.commandLines(command));
+          this.step();
           return out;
         }
-        if (!this.shellsStarted.has(event.callId)) out.push(line(`  $ ${oneLine(command, width - 4)}`, "dim"));
+        if (!this.shellsStarted.has(event.callId)) out.push(...this.commandLines(command));
         const failed = typeof event.exitCode === "number" && event.exitCode !== 0;
         const took = typeof event.durationMs === "number" ? ` · ${(event.durationMs / 1000).toFixed(1)} s` : "";
-        const output = [event.stdout, event.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
+        const output = humanOutput([event.stdout, event.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n")).text;
         out.push(failed ? line(`    ✗ exit ${event.exitCode}${took}`, "red") : line(`    ✓ done${took}`, "dim"));
         out.push(...this.block(output, "      ", failed ? ERROR_PREVIEW_LINES : PREVIEW_LINES, failed ? "red" : "dim", failed ? "tail" : "head"));
-        this.last = "step";
+        this.step();
         return out;
       }
       case "file_edit":
         this.stepGap(out);
         for (const file of Array.isArray(event.files) ? event.files : []) {
           const kind = typeof file.changeKind === "string" ? `${name(file.changeKind, "")} ` : "";
-          const head: Line = [span(`  ✎ ${kind}${name(file.path, "a file")}`, "dim")];
+          const path = this.options.expanded && typeof file.path === "string" && file.path.length > 0 ? clean(file.path).replace(/\s+/g, " ") : name(file.path, "a file");
+          const head: Line = [span(`  ✎ ${kind}${path}`, "dim")];
           if (typeof file.addedLines === "number") head.push(span(` +${file.addedLines}`, "green"));
           if (typeof file.removedLines === "number") head.push(span(` -${file.removedLines}`, "red"));
           out.push(head);
           if (typeof file.diff === "string") out.push(...this.block(file.diff, "      ", DIFF_PREVIEW_LINES, "dim", "head", diffStyle));
         }
-        this.last = "step";
+        this.step();
         return out;
       case "web_search":
         this.stepGap(out);
-        out.push(line(`  ⌕ ${oneLine(event.query ?? "", width - 4)}`, "dim"));
-        this.last = "step";
+        if (this.options.expanded) out.push(...this.full("  ⌕ ", event.query ?? ""));
+        else out.push(line(`  ⌕ ${oneLine(event.query ?? "", width - 4)}`, "dim"));
+        this.step();
         return out;
       case "interrupt":
-        out.push(line("  — interrupted —", "yellow"));
-        this.last = "step";
+        this.inTurn = false;
+        this.stepsInTurn = false;
+        if (this.last !== "interrupt") out.push(line("  — interrupted —", "yellow"));
+        this.last = "interrupt";
         return out;
       case "compaction":
         out.push(line("  — context compacted —", "dim"));
-        this.last = "step";
+        this.step();
         return out;
       case "turn_end":
-        if (event.interrupted) out.push(line("  — turn interrupted —", "yellow"));
+        this.inTurn = false;
+        this.stepsInTurn = false;
+        if (event.interrupted && this.last !== "interrupt") {
+          out.push(line("  — turn interrupted —", "yellow"));
+          this.last = "interrupt";
+        }
         return out;
       default:
         return out;
@@ -250,8 +466,8 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1048576).toFixed(1)} MB`;
 }
 
-export function rowLines(rows: readonly Row[], width: number, expanded = false): Line[] {
-  return new TranscriptRenderer({ width, expanded }).rows(rows);
+export function rowLines(rows: readonly Row[], width: number, expanded = false, nameOf?: NameOf): Line[] {
+  return new TranscriptRenderer({ width, expanded, ...(nameOf ? { nameOf } : {}) }).rows(rows);
 }
 
 export function eventLines(event: TranscriptProjectedEvent, width: number): Line[] {

@@ -15,6 +15,7 @@ import { OWN_MARK, line, lines, ownSpan, span, type Line, type Screen, type Styl
 import { writeErr } from "./text.ts";
 import { TranscriptFeed, type Row } from "./transcript.ts";
 import { TranscriptRenderer, wrapText } from "./transcriptView.ts";
+import type { NameOf } from "./envelope.ts";
 import { answerFor, cancelTarget, flat, queueStrip, questionLines, questionStrip } from "./strips.ts";
 
 const VIEW_COALESCE_MS = 50;
@@ -86,11 +87,13 @@ export class SessionState {
   readonly acts: ActRecord[];
   expanded = false;
   private renderer = new TranscriptRenderer({ width: 80, expanded: false });
+  private readonly nameOf: NameOf;
 
-  constructor(beeId: string, fromList: boolean, acts: ActRecord[]) {
+  constructor(beeId: string, fromList: boolean, acts: ActRecord[], nameOf: NameOf = () => null) {
     this.beeId = beeId;
     this.fromList = fromList;
     this.acts = acts;
+    this.nameOf = nameOf;
   }
 
   layout(width: number): void {
@@ -106,7 +109,7 @@ export class SessionState {
   }
 
   private rebuild(): void {
-    this.renderer = new TranscriptRenderer({ width: this.width, expanded: this.expanded });
+    this.renderer = new TranscriptRenderer({ width: this.width, expanded: this.expanded, nameOf: this.nameOf });
     this.lines = this.renderer.rows(this.rows);
   }
 
@@ -157,6 +160,13 @@ const ACT_STYLE: Readonly<Record<ActState, Style | undefined>> = { sending: "dim
 
 export class App {
   private readonly roster = new Roster();
+
+  private beeName(beeId: string): string | null {
+    const bee = this.roster.view(beeId)?.bee;
+    const name = typeof bee?.name === "string" && bee.name.length > 0 ? bee.name : null;
+    const handle = typeof bee?.handle === "string" && bee.handle.length > 0 ? bee.handle : null;
+    return name !== null && !/-[0-9a-f]{12,}$/.test(name) ? name : handle ?? name;
+  }
   private readonly keys = new KeyParser();
   private readonly acts = new Map<string, ActRecord[]>();
   private readonly returned = new Map<string, string[]>();
@@ -419,7 +429,7 @@ export class App {
 
   private openSession(beeId: string, fromList: boolean): void {
     this.session?.feed?.close();
-    this.session = new SessionState(beeId, fromList, this.sessionActs(beeId));
+    this.session = new SessionState(beeId, fromList, this.sessionActs(beeId), (id) => this.beeName(id));
     const returned = this.returned.get(beeId);
     if (returned?.length) {
       this.returned.delete(beeId);
@@ -575,7 +585,7 @@ export class App {
       strips,
       composer: composer.lines,
       composerCursor: composer.cursor,
-      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Esc Esc interrupt", "Tab urgency", "/help", `Ctrl-O ${session.expanded ? "previews" : "all output"}`, "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
+      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Esc Esc interrupt", "Tab urgency", "/help", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
     }, body, this.screen.rows, width);
   }
 
@@ -681,7 +691,7 @@ export class App {
       }
       if (event.name === "ctrl-o") {
         session.toggleExpanded();
-        session.status = session.expanded ? "Showing all tool output · Ctrl-O shows previews again" : null;
+        session.status = session.expanded ? "Showing everything in full · Ctrl-O shows previews again" : null;
         return this.draw();
       }
       if (event.name === "end" && session.composer.empty) {
