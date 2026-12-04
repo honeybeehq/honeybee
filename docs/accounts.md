@@ -253,9 +253,9 @@ with `--gemini-dir`:
   When two agy processes write one `mcp/<server>/`, one of them loads its tools
   up front and drops the largest. That happened while sessions shared the
   account's folder, whenever one started or resumed beside another.
-- No link is made to a SQLite `-wal`, `-shm` or `-journal` file. SQLite finds
-  them beside the real database a link points at, so sessions and the account
-  share one database through one log.
+- No link is made in `antigravity-cli/` to a SQLite `-wal`, `-shm` or
+  `-journal` file. SQLite finds them beside the real database a link points
+  at, so sessions and the account share one database through one log.
 - An entry agy first makes in the session's `antigravity-cli/` or `config/`,
   because the account's folder did not have it yet, is the session's and stays
   so.
