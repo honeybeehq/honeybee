@@ -631,7 +631,7 @@ export class App {
       composerCursor: switched ? null : composer.cursor,
       hint: switched
         ? fitHint(["type to filter", "↑/↓ choose", "Enter open", "Esc close"], width)
-        : fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Ctrl-X Ctrl-X interrupt", "Ctrl-P switch", "Tab urgency", "/help", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
+        : fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Ctrl-X Ctrl-X interrupt", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "/help", "Ctrl-P switch", ...(session.composer.empty ? [] : ["Tab urgency"]), "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
     }, body, this.screen.rows, width);
   }
 

@@ -14,8 +14,8 @@ function machineValue(value: string): boolean {
   return UUID_LIKE.test(value) || value.startsWith("apiary://") || /^[0-9a-f]{32,}$/.test(value) || /^[a-z]+-[0-9a-f]{12,}$/.test(value);
 }
 
-function machineKey(key: string, value: unknown): boolean {
-  if (/(^id$|Id$|Ids$|Link$|^node$|^sha$|Sha$|^cwd$|At$|^ts$)/.test(key)) return true;
+export function machineKey(key: string, value: unknown): boolean {
+  if (/(^id$|Id$|Ids$|Link$|Key$|^node$|^sha$|Sha$|^cwd$|At$|^ts$)/.test(key)) return true;
   return typeof value === "string" && machineValue(value);
 }
 
@@ -29,7 +29,7 @@ interface Pair {
 function pairs(record: Record<string, unknown>, parent: string): Pair[] {
   const out: Pair[] = [];
   for (const [key, item] of Object.entries(record)) {
-    if (item === null || item === undefined || item === "") continue;
+    if (item === null || item === undefined || item === "" || item === false) continue;
     const path = parent ? `${parent}.${key}` : key;
     const first = FIRST_KEYS.indexOf(key);
     const rank = machineKey(key, item) ? 1000 : first >= 0 ? first : 100;
@@ -46,7 +46,8 @@ export function summaryOf(value: unknown): string {
   if (value === null || typeof value !== "object") return scalar(value);
   const all = pairs(value as Record<string, unknown>, "");
   const human = all.filter((pair) => pair.rank < 1000);
-  const chosen = (human.length > 0 ? human : all).sort((left, right) => left.rank - right.rank);
+  const top = human.filter((pair) => !pair.path.includes("."));
+  const chosen = (top.length >= 2 ? top : human.length > 0 ? human : all).sort((left, right) => left.rank - right.rank);
   const counts = new Map<string, number>();
   for (const pair of chosen) counts.set(pair.key, (counts.get(pair.key) ?? 0) + 1);
   const seen = new Set<string>();

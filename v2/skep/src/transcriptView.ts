@@ -3,7 +3,7 @@ import { line, ownSpan, span, type Line, type Style } from "./term.ts";
 import { cellWidth, clipCells, graphemeList, sanitizeBlock, segmentWidth } from "./text.ts";
 import type { Row } from "./transcript.ts";
 import { quoteHeader, readCard, readableAttachments, readableLinks, shortTime, splitQuiet, type Card, type NameOf } from "./envelope.ts";
-import { commandOf, humanOutput, prettyLines } from "./toolOutput.ts";
+import { commandOf, humanOutput, machineKey, prettyLines } from "./toolOutput.ts";
 
 export const PREVIEW_LINES = 4;
 export const ERROR_PREVIEW_LINES = 8;
@@ -69,17 +69,27 @@ function firstLine(text: string, max: number): string {
 
 function inputSummary(input: unknown, max: number, nameOf: NameOf): string {
   if (input === undefined || input === null) return "";
-  if (typeof input === "string") return oneLine(input, max);
+  if (typeof input === "string") return oneLine(tidy(input), max);
   if (typeof input !== "object") return oneLine(String(input), max);
   const record = input as Record<string, unknown>;
   for (const key of ["file_path", "path", "target_file", "TargetFile", "AbsolutePath", "target_directory", "pattern", "query", "url", "description", "prompt", "toolSummary"]) {
     const value = record[key];
-    if (typeof value === "string" && value.length > 0) return oneLine(value, max);
+    if (typeof value === "string" && value.length > 0) return oneLine(tidy(value), max);
   }
-  const shown = (value: unknown): string => (typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(value) ? nameOf(value) ?? `${value.slice(0, 8)}` : String(value));
-  const pairs = Object.entries(record).filter(([, value]) => value !== null && value !== undefined && typeof value !== "object").map(([key, value]) => `${key}: ${shown(value)}`);
+  const pairs = Object.entries(record).flatMap(([key, value]) => {
+    if (value === null || value === undefined || value === false || value === "" || typeof value === "object") return [];
+    if (!machineKey(key, value)) return [`${key}: ${tidy(String(value))}`];
+    const known = typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(value) ? nameOf(value) : null;
+    return known ? [`${key.replace(/Id$/, "")}: ${known}`] : [];
+  });
   if (pairs.length > 0) return oneLine(pairs.join(" · "), max);
-  return oneLine(Object.keys(record).join(", "), max);
+  return oneLine(Object.keys(record).filter((key) => typeof record[key] === "object" && !machineKey(key, record[key])).join(", "), max);
+}
+
+function tidy(text: string): string {
+  const home = process.env.HOME;
+  const homed = home && home.length > 1 ? text.split(`${home}/`).join("~/") : text;
+  return homed.replace(/-[0-9a-f]{12,}(?:-[0-9a-f]{12,})*(?![0-9a-zA-Z])/g, "-…");
 }
 
 function bodyLines(text: string): string[] {
@@ -111,7 +121,7 @@ export interface RenderOptions {
 }
 
 export class TranscriptRenderer {
-  private readonly toolNames = new Map<string, string>();
+  private readonly calls = new Set<string>();
   private readonly shellsStarted = new Set<string>();
   private readonly recentTitles: string[] = [];
   private last: "none" | "user" | "assistant" | "step" | "interrupt" = "none";
@@ -171,7 +181,7 @@ export class TranscriptRenderer {
       return out;
     }
     const hidden = all.length - limit;
-    const more = (where: string): Line => line(`${gutter}… ${hidden} ${where} line${hidden === 1 ? "" : "s"} · Ctrl-O shows all`, "dim");
+    const more = (where: string): Line => line(`${gutter}… ${hidden} ${where} line${hidden === 1 ? "" : "s"}`, "dim");
     if (end === "tail") {
       const shown = all.slice(-limit).map((text) => styled(clipCells(text, room)));
       return hidden > 0 ? [more("earlier"), ...shown] : shown;
@@ -182,7 +192,7 @@ export class TranscriptRenderer {
 
   private folded(label: string, text: string, gutter: string): Line[] {
     const count = bodyLines(text).length;
-    if (!this.options.expanded) return [line(`${gutter}◇ ${label}${count > 0 ? ` · ${count} line${count === 1 ? "" : "s"} · Ctrl-O shows all` : ""}`, "dim")];
+    if (!this.options.expanded) return [line(`${gutter}◇ ${label}${count > 0 ? ` · ${count} line${count === 1 ? "" : "s"}` : ""}`, "dim")];
     return [line(`${gutter}◇ ${label}`, "dim"), ...this.block(text, `${gutter}  `, Infinity, "dim", "head", undefined, true)];
   }
 
@@ -217,7 +227,7 @@ export class TranscriptRenderer {
     while (out.length > 0 && out.at(-1)!.length === 0) out.pop();
     if (this.options.expanded || out.length <= limit) return out;
     const hidden = out.length - limit;
-    return [...out.slice(0, limit), line(`  … ${hidden} more line${hidden === 1 ? "" : "s"} · Ctrl-O shows all`, "dim")];
+    return [...out.slice(0, limit), line(`  … ${hidden} more line${hidden === 1 ? "" : "s"}`, "dim")];
   }
 
   private links(text: string): string {
@@ -267,7 +277,7 @@ export class TranscriptRenderer {
   }
 
   private commandLines(command: string): Line[] {
-    return this.options.expanded ? this.full("  $ ", command) : [line(`  $ ${firstLine(command, this.options.width - 4)}`, "dim")];
+    return this.options.expanded ? this.full("  $ ", command) : [line(`  $ ${firstLine(tidy(command), this.options.width - 4)}`, "dim")];
   }
 
   private full(prefix: string, text: string, style: Style = "dim"): Line[] {
@@ -313,7 +323,7 @@ export class TranscriptRenderer {
             const saidLines = wrapText(clean(this.links(said)).replace(/\n+$/, ""), width).map((part) => line(part, failed ? "red" : undefined));
             const hidden = saidLines.length - ASSISTANT_PREVIEW_LINES;
             if (this.options.expanded || hidden <= 0) out.push(...saidLines);
-            else out.push(...saidLines.slice(0, ASSISTANT_PREVIEW_LINES), line(`… ${hidden} more line${hidden === 1 ? "" : "s"} · Ctrl-O shows all`, "dim"));
+            else out.push(...saidLines.slice(0, ASSISTANT_PREVIEW_LINES), line(`… ${hidden} more line${hidden === 1 ? "" : "s"}`, "dim"));
             this.last = "assistant";
           }
           if (quiet) out.push(line("  · quiet", "dim"));
@@ -348,13 +358,13 @@ export class TranscriptRenderer {
         this.stepGap(out);
         const command = commandOf(event.input);
         const label = shortLabel(event.name, command);
-        if (typeof event.callId === "string") this.toolNames.set(event.callId, command !== null && SHELL_TOOLS.has(label.toLowerCase()) ? "" : label);
+        if (typeof event.callId === "string") this.calls.add(event.callId);
         if (typeof event.name === "string") this.remember(event.name);
         if (command !== null) {
           this.remember(command);
           const tool = label && !SHELL_TOOLS.has(label.toLowerCase()) ? `${label} ` : "";
           if (this.options.expanded) out.push(...this.full(`  $ ${tool}`, command));
-          else out.push(line(`  $ ${tool}${firstLine(command, width - 4 - cellWidth(tool))}`, "dim"));
+          else out.push(line(`  $ ${tool}${firstLine(tidy(command), width - 4 - cellWidth(tool))}`, "dim"));
           const options = Object.fromEntries(Object.entries(event.input as Record<string, unknown>).filter(([key]) => !["command", "CommandLine", "cmd"].includes(key)));
           if (this.options.expanded && Object.keys(options).length > 0) out.push(...this.block(prettyLines(options).join("\n"), "      ", Infinity, "dim", "head", undefined, true));
         } else {
@@ -366,8 +376,7 @@ export class TranscriptRenderer {
         return out;
       }
       case "tool_result": {
-        const known = this.toolNames.get(event.callId);
-        const tool = known !== undefined ? known : shortLabel(event.name, null);
+        const tool = this.calls.has(event.callId) ? "" : shortLabel(event.name, null);
         const human = humanOutput(typeof event.output === "string" ? event.output : "");
         const output = human.text;
         const count = bodyLines(output).length;
@@ -382,12 +391,10 @@ export class TranscriptRenderer {
           const status = exit !== null && exit !== 0 ? `exit ${exit}` : "failed";
           out.push(line(`    ✗ ${[tool ? `${tool} ${status}` : status, lines].filter(Boolean).join(" · ")}`, "red"), ...this.block(output, "      ", ERROR_PREVIEW_LINES, "red", "tail"), ...details);
         } else {
-          const head = [tool, exit !== null ? `exit ${exit}` : "", lines].filter(Boolean).join(" · ") || "done";
-          out.push(line(`    ✓ ${head}${images}`, "dim"));
-          if (human.summary !== undefined && !this.options.expanded) {
-            const cue = count > 1 || human.summary !== output.trim() || human.details ? " · Ctrl-O shows all" : "";
-            out.push(line(`      ${oneLine(human.summary, width - 8 - cue.length)}${cue}`, "dim"));
-          } else out.push(...this.block(output, "      ", PREVIEW_LINES), ...details);
+          const summary = human.summary !== undefined && human.summary.length > 0 && !this.options.expanded ? tidy(human.summary) : "";
+          const said = [tool, ...(human.notes ?? []), summary || (count > 0 ? `${count} line${count === 1 ? "" : "s"}` : "")].filter(Boolean).join(" · ") || (exit === 0 ? "exit 0" : "done");
+          out.push(line(`    ✓ ${oneLine(said, width - 6 - cellWidth(images))}${images}`, "dim"));
+          if (!summary) out.push(...this.block(output, "      ", PREVIEW_LINES), ...details);
         }
         this.step();
         return out;

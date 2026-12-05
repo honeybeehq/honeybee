@@ -87,7 +87,7 @@ test("unwrapping keeps every stream, flag and leftover field reachable", () => {
 test("context blocks fold, links read as names, and quiet and interrupts stay one line", () => {
   const view = renderer();
   const lines = plain(view.event({ kind: "message", ts: null, role: "user", text: "<apiary-session>\na\nb\n</apiary-session>\n\nhello [x](apiary://bee/34508836-819e-4c62-b1aa-69df1ffabeba) apiary://bee/34508836-819e-4c62-b1aa-69df1ffabeba" }));
-  assert.deepEqual(lines, ["› you", "  hello x callan", "  ◇ Apiary session context · 2 lines · Ctrl-O shows all"]);
+  assert.deepEqual(lines, ["› you", "  hello x callan", "  ◇ Apiary session context · 2 lines"]);
   assert.deepEqual(plain(renderer().event({ kind: "message", ts: null, role: "user", text: "see [image 1: /tmp/x y/.skep/attachments/mx8n6ux6cc48-CleanShot-2026.png]" })), ["› you", "  see [image 1: CleanShot-2026.png]"]);
   assert.deepEqual(plain(view.event({ kind: "message", ts: null, role: "assistant", text: "done\n\n<quiet/>" })), ["", "done", "  · quiet"]);
   assert.deepEqual(plain(view.event({ kind: "interrupt", ts: null })), ["  — interrupted —"]);

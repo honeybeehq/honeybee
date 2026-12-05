@@ -104,9 +104,9 @@ test("tool output shows a preview with a way to see all; failures show their end
   const renderer = new TranscriptRenderer({ width: 80, expanded: false });
   renderer.event({ kind: "tool_call", ts: "t", callId: "c1", name: "Read", input: { file_path: "/a.ts" } });
   const ok = plain(renderer.event({ kind: "tool_result", ts: "t", callId: "c1", isError: false, output }));
-  assert.equal(ok[0], "    ✓ Read · 30 lines");
+  assert.equal(ok[0], "    ✓ 30 lines");
   assert.equal(ok[1], "      line 1");
-  assert.match(ok.at(-1)!, /26 more lines · Ctrl-O shows all/);
+  assert.equal(ok.at(-1), "      … 26 more lines");
   const failed = plain(renderer.event({ kind: "tool_result", ts: "t", callId: "c2", isError: true, output }));
   assert.match(failed[1]!, /22 earlier lines/);
   assert.equal(failed.at(-1), "      line 30");
