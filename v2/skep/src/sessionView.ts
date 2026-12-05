@@ -27,7 +27,7 @@ export const SESSION_KEYS: KeyHelp = [
   ["Ctrl-X Ctrl-E", "write the message in $EDITOR"],
   ["Ctrl-O", "show everything in full, or previews again"],
   ["Tab", "cycle urgency: next, now, when idle"],
-  ["Ctrl-C", "clear the message, or go back"],
+  ["Ctrl-C", "clear the message, close a view, then go back or quit"],
   ["Ctrl-V", "paste a clipboard image; image paths attach too"],
 ];
 
@@ -36,8 +36,8 @@ export const SESSION_COMMANDS: KeyHelp = [
   ["/question", "show the open question in full"],
   ["/answer #n", "pick option n, or /answer <words>"],
   ["/cancel #", "cancel a queued message"],
-  ["/resend n", "send an unconfirmed act again"],
-  ["/take n", "put an unconfirmed act's text back in the composer"],
+  ["/resend n", "try send n again when it was not confirmed"],
+  ["/take n", "put unconfirmed send n back in the composer"],
   ["/stop, /archive", "stop or archive the session (type it twice)"],
   ["/revive", "start a stopped session again"],
   ["/mouse", "wheel off, so a plain drag selects text"],

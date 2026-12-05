@@ -19,7 +19,7 @@ test("a Hive message is a card with the sender's name and the body, and its meta
   const auto = plain(renderer().event({ kind: "message", ts: null, role: "user", text: AUTO }));
   assert.match(auto[0]!, /^◇ Apiary · automated · \d\d:\d\d$/);
   assert.equal(auto[1], '  proof ("Fast.") for task t is on main as 8dbf75e.');
-  assert.equal(plain(renderer().event({ kind: "message", ts: null, role: "user", text: BUZ.replace("34508836", "99998836") }))[0]!.startsWith("◆ bee 99998836 on Mac · message"), true);
+  assert.equal(plain(renderer().event({ kind: "message", ts: null, role: "user", text: BUZ.replace("34508836", "99998836") }))[0]!.startsWith("◆ another session on Mac · message"), true);
 });
 
 test("a message arriving mid-turn says so instead of starting a new turn", () => {

@@ -35,7 +35,7 @@ export function senderName(from: unknown, nameOf: NameOf): string {
   const known = nameOf(id);
   if (known) return known;
   const node = remote && !UUID.test(remote[1]!) ? ` on ${remote[1]}` : "";
-  return UUID.test(id) ? `bee ${shortId(id)}${node}` : `${id}${node}`;
+  return UUID.test(id) ? `another session${node}` : `${id}${node}`;
 }
 
 function hiveLabel(header: string, meta: Record<string, unknown>): string {
@@ -92,7 +92,7 @@ export function readCard(role: string, text: string, nameOf: NameOf, compactSumm
 export function readableLinks(text: string, nameOf: NameOf): string {
   return text
     .replace(/\[([^\]\n]+)\]\((apiary:\/\/[^)\s]+)\)/g, "$1")
-    .replace(/apiary:\/\/([a-z-]+)\/([A-Za-z0-9._:-]+)/g, (_, kind: string, id: string) => (kind === "bee" ? nameOf(id) ?? `bee ${shortId(id)}` : `${kind} ${shortId(id)}`));
+    .replace(/apiary:\/\/([a-z-]+)\/([A-Za-z0-9._:-]+)/g, (_, kind: string, id: string) => (kind === "bee" ? nameOf(id) ?? "a session" : `${kind} ${shortId(id)}`));
 }
 
 export function readableAttachments(text: string): string {

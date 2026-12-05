@@ -95,6 +95,19 @@ test("cursor moves between lines and the view keeps the cursor line", () => {
   assert.deepEqual(view.cursor, { row: 1, col: 4 });
 });
 
+test("a long draft wraps at words, never splits a chip, and keeps the cursor where it is", () => {
+  const composer = new Composer();
+  typed(composer, text("the footer wraps at narrow widths "));
+  composer.attach({ path: "/tmp/shot.png", name: "shot.png" });
+  typed(composer, text("fix it"));
+  const view = composerLines(composer, 24, "hint");
+  const rows = view.lines.map((value) => value.map((part) => part.text).join(""));
+  assert.deepEqual(rows, ["› the footer wraps at ", "  narrow widths ", "  [image 1: shot.png] ", "  fix it"]);
+  assert.deepEqual(view.cursor, { row: 3, col: 8 });
+  typed(composer, key("home"));
+  assert.deepEqual(composerLines(composer, 24, "hint").cursor, { row: 0, col: 2 });
+});
+
 test("an attached image is one chip: Backspace and arrows treat it whole, send carries its path", () => {
   const composer = new Composer();
   typed(composer, text("see"));

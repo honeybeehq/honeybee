@@ -236,20 +236,60 @@ export function composerLines(composer: Composer, width: number, placeholder: st
   const style = composer.isCommand ? "cyan" : composer.urgency === "next" ? undefined : "yellow";
   const chips = composer.chips();
   const room = Math.max(4, width - prefix.length - 1);
-  const logical = composer.text.split("\n").map(sanitizeText);
   const before = composer.text.slice(0, composer.cursor).split("\n");
   const cursorLine = before.length - 1;
-  const cursorCol = cellWidth(sanitizeText(before[before.length - 1] ?? ""));
-  const first = Math.max(0, Math.min(cursorLine - COMPOSER_MAX_ROWS + 1, logical.length - COMPOSER_MAX_ROWS));
-  const shown = logical.slice(first, first + COMPOSER_MAX_ROWS);
-  const scrolled = cursorCol >= room ? dropCells(logical[cursorLine] ?? "", cursorCol - room + 2) : null;
-  const out: Line[] = shown.map((text, index) => {
-    const lead = index === 0 && first === 0 ? prefix : " ".repeat(prefix.length);
-    if (first + index === cursorLine && scrolled) return [span(lead, style), span("…", "dim"), ...chipSpans(scrolled.text, chips)];
-    return [span(lead, style), ...chipSpans(text, chips)];
+  const cursorAt = graphemeList(sanitizeText(before[cursorLine] ?? "")).length;
+  const rows: string[] = [];
+  let cursor = { row: 0, col: 0 };
+  composer.text.split("\n").forEach((raw, index) => {
+    const text = sanitizeText(raw);
+    const parts = softRows(text, room, chips);
+    if (index === cursorLine) {
+      let left = cursorAt;
+      let row = 0;
+      while (row < parts.length - 1 && left >= parts[row]!.length) left -= parts[row++]!.length;
+      cursor = { row: rows.length + row, col: cellWidth(parts[row]!.slice(0, left).join("")) };
+    }
+    for (const part of parts) rows.push(part.join(""));
   });
+  const first = Math.max(0, Math.min(cursor.row - COMPOSER_MAX_ROWS + 1, rows.length - COMPOSER_MAX_ROWS));
+  const out: Line[] = rows.slice(first, first + COMPOSER_MAX_ROWS).map((text, index) => [span(index === 0 && first === 0 ? prefix : " ".repeat(prefix.length), style), ...chipSpans(text, chips)]);
   if (composer.empty) out[0] = [span(prefix, style), span(placeholder, "dim")];
-  return { lines: out, cursor: { row: cursorLine - first, col: prefix.length + cursorCol - (scrolled ? scrolled.dropped - 1 : 0) } };
+  return { lines: out, cursor: { row: cursor.row - first, col: prefix.length + cursor.col } };
+}
+
+function softRows(text: string, room: number, chips: readonly string[]): string[][] {
+  const parts = graphemeList(text);
+  const locked = new Array<boolean>(parts.length).fill(false);
+  for (const chip of chips) {
+    let at = text.indexOf(chip);
+    while (at !== -1) {
+      let offset = 0;
+      parts.forEach((part, index) => {
+        if (offset > at && offset < at + chip.length) locked[index] = true;
+        offset += part.length;
+      });
+      at = text.indexOf(chip, at + chip.length);
+    }
+  }
+  const rows: string[][] = [];
+  let start = 0;
+  let used = 0;
+  let space = -1;
+  for (let index = 0; index < parts.length; index += 1) {
+    const size = cellWidth(parts[index]!);
+    if (used + size > room && index > start) {
+      const cut = space > start ? space : index;
+      rows.push(parts.slice(start, cut));
+      start = cut;
+      used = cellWidth(parts.slice(start, index).join(""));
+      space = -1;
+    }
+    used += size;
+    if (/\s/.test(parts[index]!) && !locked[index]) space = index + 1;
+  }
+  rows.push(parts.slice(start));
+  return rows;
 }
 
 function chipSpans(text: string, chips: string[]): Line {
@@ -264,15 +304,4 @@ function chipSpans(text: string, chips: string[]): Line {
   }
   if (at < text.length || out.length === 0) out.push(span(text.slice(at)));
   return out;
-}
-
-function dropCells(text: string, cells: number): { text: string; dropped: number } {
-  let dropped = 0;
-  const parts = graphemeList(text);
-  let index = 0;
-  while (index < parts.length && dropped < cells) {
-    dropped += cellWidth(parts[index]!);
-    index += 1;
-  }
-  return { text: parts.slice(index).join(""), dropped };
 }

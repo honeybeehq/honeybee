@@ -610,7 +610,7 @@ export class App {
     const question = this.roster.question(session.beeId);
     const bee = view?.bee;
     const width = this.screen.columns;
-    const title = bee ? `${flat(bee.name, 40)}  ${flat(bee.handle ?? bee.id.slice(0, 8), 12)}  ${flat(bee.agent, 16)}` : session.beeId;
+    const title = bee ? [flat(bee.name, 40), bee.handle ? flat(bee.handle, 12) : "", flat(bee.agent, 16)].filter(Boolean).join("  ") : "this session";
     const strips: Line[] = [];
     if (session.note) strips.push(...lines(wrapText(session.note, width), "dim"));
     if (!session.overlay) strips.push(...questionStrip(question, width, Math.max(3, Math.floor(this.screen.rows / 4))));
@@ -621,7 +621,6 @@ export class App {
     strips.push(...this.actLines(session));
     if (session.status) strips.push(...lines(wrapText(session.status, width)));
     const composer = composerLines(session.composer, width, `message ${flat(bee?.name ?? "this session", 30)} · Tab urgency · Alt-Enter new line`);
-    const lane = this.sender.lane === "apiary" ? " via Apiary" : "";
     const asked = session.overlay?.question;
     const body: TranscriptWindow = session.overlay && !asked
       ? { lines: [...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none", top: true }
@@ -635,7 +634,7 @@ export class App {
       strips,
       composer: composer.lines,
       composerCursor: composer.cursor,
-      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Ctrl-X Ctrl-X interrupt", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "/help", "Ctrl-P switch", ...(session.composer.empty ? [] : ["Tab urgency"]), "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
+      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : "Enter send", `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Ctrl-X Ctrl-X interrupt", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "/help", "Ctrl-P switch", ...(session.composer.empty ? [] : ["Tab urgency"]), "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
     }, body, this.screen.rows, width);
   }
 
@@ -876,8 +875,7 @@ export class App {
   }
 
   private attachImage(session: SessionState, image: ImageFile): void {
-    const chip = session.composer.attach(image);
-    session.status = `Attached ${chip} · Backspace removes it`;
+    session.composer.attach(image);
   }
 
   private attachmentFolder(session: SessionState): ReturnType<typeof attachmentFolder> {
