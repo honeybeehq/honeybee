@@ -8,7 +8,7 @@ export type Urgency = "now" | "next" | "idle";
 export type ComposerAction =
   | { type: "send"; text: string; urgency: Urgency }
   | { type: "command"; name: string; arg: string }
-  | { type: "leave" }
+  | { type: "quit" }
   | { type: "interrupt" }
   | { type: "editor" }
   | { type: "chord" }
@@ -110,7 +110,7 @@ export class Composer {
         this.urgency = URGENCY_CYCLE[this.urgency];
         return { type: "changed" };
       case "ctrl-c":
-        if (this.empty) return { type: "leave" };
+        if (this.empty) return { type: "quit" };
         this.clear();
         return { type: "changed" };
       case "ctrl-x":

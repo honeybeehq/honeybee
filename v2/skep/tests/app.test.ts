@@ -148,8 +148,8 @@ test("2: an unconfirmed send survives leaving and reopening, and is resent only 
   screen.type(ENTER);
   await tick(60);
   assert.equal(sends().length, 1, "a bare Enter must not act");
-  screen.type("\x03");
-  screen.type("\x03");
+  screen.type("\x1b");
+  screen.type("\x1b");
   await tick();
   assert.match(screen.text(), /sessions/);
   screen.type(ENTER);
@@ -213,9 +213,8 @@ test("new: interrupt goes at once, never behind a stuck send", async () => {
   screen.type("slow one", ENTER);
   await tick();
   screen.type("\x1b");
-  screen.type("\x1b");
   await tick();
-  assert.deepEqual(order, ["send"], "Esc Esc no longer interrupts");
+  assert.deepEqual(order, ["send"], "Esc never interrupts");
   screen.type("\x18");
   await tick();
   assert.match(screen.text(), /Ctrl-X … Ctrl-X interrupts the turn · Ctrl-E opens the editor/);
@@ -413,8 +412,8 @@ test("r3-1: a send refused after the person left its session comes back into the
   await tick();
   screen.type("keep me", ENTER);
   await tick();
-  screen.type("\x03");
-  screen.type("\x03");
+  screen.type("\x1b");
+  screen.type("\x1b");
   await tick();
   release();
   await tick(60);
@@ -435,8 +434,8 @@ test("r3-2: a restart carries every session's unconfirmed acts and the open draf
   await tick();
   screen.type("to a", ENTER);
   await tick(60);
-  screen.type("\x03");
-  screen.type("\x03");
+  screen.type("\x1b");
+  screen.type("\x1b");
   screen.type("\x1b[B");
   await tick();
   screen.type(ENTER);
@@ -670,9 +669,9 @@ test("new session: n in the list opens the form on the chosen session's harness,
   assert.match(String(spawn.params.idempotencyKey), /^skep-spawn-/);
   assert.match(screen.text(), /^fresh/m, "the new session is open");
   assert.match(screen.text(), /Started look around \(CX\.new1\) on codex with your first message/);
-  screen.type("\x03");
+  screen.type("\x1b");
   await tick();
-  assert.match(screen.text(), /sessions/, "Ctrl-C goes back to the list");
+  assert.match(screen.text(), /sessions/, "Esc goes back to the list");
   app.crash("end");
 });
 
@@ -756,7 +755,7 @@ test("list: / filters by name and Esc clears it; Enter opens the match and clear
   screen.type("/", "d", "e", "l", ENTER);
   await tick();
   assert.match(screen.text().split("\n")[0]!, /^delta/);
-  screen.type("\x03");
+  screen.type("\x1b");
   await tick();
   assert.match(screen.text(), /bravo[\s\S]*delta/);
   app.crash("end");
@@ -857,5 +856,60 @@ test("session: wheel, Alt-↑/↓, Ctrl-B/F and PgUp/PgDn scroll the transcript;
   assert.match(screen.text(), /a plain drag selects text/);
   screen.type("/mouse", ENTER);
   assert.equal(screen.mouseOn, true);
+  app.crash("end");
+});
+
+test("keys: Esc and Ctrl-L go back to the list and keep the draft; Ctrl-C on an empty message asks, then quits", async () => {
+  const { screen, app, run } = boot(() => ({}), [view("b1", "alpha"), view("b2", "bravo")], [], null);
+  await tick();
+  screen.type(ENTER);
+  await tick();
+  screen.type("half a thought");
+  screen.type("\x1b");
+  await tick();
+  assert.match(screen.text(), /sessions/);
+  screen.type(ENTER);
+  await tick();
+  assert.equal(app.draft(), "half a thought");
+  screen.type("\x0c");
+  await tick();
+  assert.match(screen.text(), /sessions/);
+  screen.type(ENTER);
+  await tick();
+  screen.type("\x03");
+  assert.equal(app.draft(), "");
+  screen.type("\x03");
+  await tick();
+  assert.match(screen.text(), /Ctrl-C again quits skep/);
+  screen.type("\x03");
+  assert.equal(await run, 0);
+});
+
+test("keys: /question lets ↑/↓ pick an option and Enter answers it", async () => {
+  const { screen, calls, app } = boot(() => ({}), [view("b1")], [question("q1", "b1", ["red", "blue"], "Which colour?")]);
+  await tick();
+  screen.type("/question", ENTER);
+  await tick();
+  screen.type("\x1b[B", "\x1b[B");
+  await tick();
+  assert.match(screen.text(), /› #2 blue/);
+  screen.type(ENTER);
+  await tick(60);
+  assert.deepEqual(calls.filter((call) => call.verb === "question.answer").map((call) => call.params.answer), ["blue"]);
+  app.crash("end");
+});
+
+test("keys: g, G, Home and End jump to the first and last session in the list", async () => {
+  const { screen, app } = boot(() => ({}), [view("b1", "alpha"), view("b2", "bravo"), view("b3", "charlie")], [], null);
+  await tick();
+  screen.type("G");
+  await tick();
+  assert.match(screen.text(), /^> 3 .*charlie/m);
+  screen.type("g");
+  await tick();
+  assert.match(screen.text(), /^> 1 .*alpha/m);
+  screen.type("\x1b[F");
+  await tick();
+  assert.match(screen.text(), /^> 3 .*charlie/m);
   app.crash("end");
 });

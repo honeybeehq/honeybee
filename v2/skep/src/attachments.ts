@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -196,6 +196,21 @@ async function onPath(command: string): Promise<boolean> {
 
 export function discardStaged(image: ImageFile): void {
   if (basename(join(image.path, "..")).startsWith(`${CLIENT_NAME}-clipboard-`)) rmSync(join(image.path, ".."), { recursive: true, force: true });
+}
+
+export async function writeClipboard(text: string, platform = process.platform): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const tools: Array<[string, string[]]> = platform === "darwin" ? [["pbcopy", []]] : [["wl-copy", []], ["xclip", ["-selection", "clipboard"]], ["xsel", ["--clipboard", "--input"]]];
+  for (const [tool, args] of tools) {
+    if (platform !== "darwin" && !(await onPath(tool))) continue;
+    const ok = await new Promise<boolean>((resolve) => {
+      const child = spawn(tool, args, { stdio: ["pipe", "ignore", "ignore"] });
+      child.on("error", () => resolve(false));
+      child.on("exit", (code) => resolve(code === 0));
+      child.stdin.end(text);
+    });
+    if (ok) return { ok: true };
+  }
+  return { ok: false, reason: platform === "darwin" ? "pbcopy failed" : "no clipboard tool (install wl-clipboard or xclip)" };
 }
 
 export async function readClipboard(platform = process.platform): Promise<ClipboardRead> {

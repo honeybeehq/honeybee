@@ -4,7 +4,7 @@ import { RpcError, type ListResult, type NodeHarnessesResult, type SpawnResult, 
 import { actLabel, keyed, type Act, type ActOutcome, type KeyedAct } from "./acts.ts";
 import { Composer, URGENCY_COMMANDS, composerLines, type ComposerAction, type Urgency } from "./composer.ts";
 import { editInEditor } from "./editor.ts";
-import { attachmentFolder, discardStaged, pastedImages, readClipboard, storeImage, type ImageFile } from "./attachments.ts";
+import { attachmentFolder, discardStaged, pastedImages, readClipboard, storeImage, writeClipboard, type ImageFile } from "./attachments.ts";
 import { KeyParser, type KeyEvent } from "./keys.ts";
 import { HivedLink, stateLine, type LinkState } from "./link.ts";
 import { Sender, type KernelExecution } from "./sender.ts";
@@ -87,7 +87,7 @@ export class SessionState {
   pending: MailPendingMessage[] = [];
   pendingMore = false;
   answerBinding: OpenQuestion | "none" | null = null;
-  overlay: { question: OpenQuestion | null; lines: Line[]; scroll: number } | null = null;
+  overlay: { question: OpenQuestion | null; lines: Line[]; scroll: number; pick: number | null } | null = null;
   switcher: Switcher | null = null;
   confirm: { name: string; until: number } | null = null;
   leaveWarnedAt = -Infinity;
@@ -473,7 +473,6 @@ export class App {
     if (parked !== undefined) {
       this.parked.delete(beeId);
       restoreText(this.session.composer, parked);
-      this.session.status ??= "Your unsent draft for this session is back in the composer.";
     }
     void this.openFeed(this.session);
     void this.refreshPending(this.session);
@@ -531,19 +530,35 @@ export class App {
     }
   }
 
-  private leaveSession(session: SessionState): void {
+  private backToList(session: SessionState): void {
     const unsettled = session.acts.filter((record) => record.state === "sending" || record.state === "unconfirmed").length;
     const now = Date.now();
     if (unsettled > 0 && now - session.leaveWarnedAt > LEAVE_AGAIN_MS) {
       session.leaveWarnedAt = now;
-      session.status = `${unsettled} ${unsettled === 1 ? "act is" : "acts are"} not confirmed. ${session.fromList ? "They stay listed here when you come back." : "skep will print them when it quits."} Ctrl-C again to ${session.fromList ? "leave" : "quit"}.`;
+      session.status = `${unsettled} ${unsettled === 1 ? "act is" : "acts are"} not confirmed. They stay listed here when you come back. Esc or Ctrl-L again goes back.`;
       this.draw();
       return;
     }
+    if (!session.composer.empty) this.parked.set(session.beeId, session.composer.outgoing);
     session.feed?.close();
+    session.overlay = null;
+    session.switcher = null;
     this.session = null;
-    if (!session.fromList) return this.quit();
+    this.selectedId = session.beeId;
+    this.listEntries();
     this.draw();
+  }
+
+  private quitFromSession(session: SessionState): void {
+    const unsettled = this.allUnsettled().length;
+    const now = Date.now();
+    if (now - this.quitWarnedAt > LEAVE_AGAIN_MS) {
+      this.quitWarnedAt = now;
+      session.status = unsettled > 0 ? `${unsettled} ${unsettled === 1 ? "act is" : "acts are"} not confirmed; skep will print them. Ctrl-C again quits.` : "Ctrl-C again quits skep; your sessions keep running. Esc goes back to the list.";
+      this.draw();
+      return;
+    }
+    this.quit();
   }
 
   signalled(signal: string): void {
@@ -623,7 +638,7 @@ export class App {
     const strips: Line[] = [];
     if (session.note) strips.push(...lines(wrapText(session.note, width), "dim"));
     if (!session.overlay) strips.push(...questionStrip(question, width, Math.max(3, Math.floor(this.screen.rows / 4))));
-    if (session.overlay?.question && session.overlay.question.id !== question?.id) strips.push(line("  The question in this view is no longer open. Ctrl-C closes it.", "warn"));
+    if (session.overlay?.question && session.overlay.question.id !== question?.id) strips.push(line("  The question in this view is no longer open. Esc closes it.", "warn"));
     if (session.answerBinding && session.answerBinding !== "none" && session.composer.isCommand) strips.push(line(`  this answer is for: “${flat(session.answerBinding.text, width - 24)}”`, "cyan"));
     const asking = view?.view.working ? session.asking : null;
     strips.push(...queueStrip(session.pending, session.pendingMore, width));
@@ -634,7 +649,7 @@ export class App {
     const body: TranscriptWindow = session.overlay && !asked
       ? { lines: session.overlay.lines, scroll: session.overlay.scroll, more: "none", top: true }
       : session.overlay && asked
-      ? { lines: [line(asked.id === question?.id ? "The open question" : "This question is no longer open", asked.id === question?.id ? "title" : "warn"), ...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
+      ? { lines: [line(asked.id === question?.id ? "The open question" : "This question is no longer open", asked.id === question?.id ? "title" : "warn"), ...session.overlay.lines, line(asked.id === question?.id && asked.options?.length ? "↑/↓ choose an option · Enter answers · Esc closes" : "Esc closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
       : { lines: asking ? pendingLines(session.lines, asking, width) : session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };
     return sessionFrame({
       title,
@@ -643,7 +658,7 @@ export class App {
       strips,
       composer: composer.lines,
       composerCursor: composer.cursor,
-      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : "Enter send", `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Ctrl-X Ctrl-X interrupt", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "/help", "Ctrl-P switch", ...(session.composer.empty ? [] : ["Tab urgency"]), "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
+      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : "Enter send", session.overlay ? "Esc close" : session.composer.empty ? "Esc back" : "Ctrl-C clear", "Ctrl-X Ctrl-X interrupt", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "/help", "Ctrl-P switch", ...(session.composer.empty ? [] : ["Tab urgency"]), "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
     }, body, this.screen.rows, width);
   }
 
@@ -754,10 +769,15 @@ export class App {
     if (event.name === "down" || event.name === "wheel-down") this.moveSelection(1);
     if (event.name === "up" || event.name === "wheel-up") this.moveSelection(-1);
     if (event.name === "ctrl-n") this.nextNeedingYou();
-    if (event.name === "tab") {
-      this.listTab = LIST_TABS[(LIST_TABS.indexOf(this.listTab) + 1) % LIST_TABS.length]!;
+    if (event.name === "tab" || event.name === "shift-tab") {
+      this.listTab = LIST_TABS[(LIST_TABS.indexOf(this.listTab) + (event.name === "tab" ? 1 : LIST_TABS.length - 1)) % LIST_TABS.length]!;
       this.listEntries();
     }
+    const half = Math.max(3, Math.floor((this.screen.rows - 8) / 2));
+    if (event.name === "pageup" || event.name === "ctrl-b" || event.name === "ctrl-u") this.moveSelection(-half);
+    if (event.name === "pagedown" || event.name === "ctrl-f" || event.name === "ctrl-d") this.moveSelection(half);
+    if (event.name === "home") this.jumpTo(0);
+    if (event.name === "end") this.jumpTo(this.listEntries().length - 1);
   }
 
   private onListKey(event: KeyEvent): void {
@@ -789,9 +809,12 @@ export class App {
         }
         this.note = `There is no session ${event.text} in this list.`;
       }
+      if (event.text === "g") this.jumpTo(0);
+      if (event.text === "G") this.jumpTo(this.listEntries().length - 1);
     } else if (event.type === "key") {
       if (event.name === "ctrl-c") return this.quitFromList();
       if (event.name === "enter") return this.openChosen();
+      if (event.name === "f1") this.listHelp = true;
       this.onListMove(event);
     }
     this.draw();
@@ -811,8 +834,32 @@ export class App {
     if (session.switcher) return this.onSwitcherKey(session, session.switcher, event);
     if (event.type === "key") {
       const delta = scrollDelta(event.name, Math.max(1, this.screen.rows - 10));
-      if (session.overlay && event.name === "ctrl-c") {
+      if (session.overlay && (event.name === "ctrl-c" || event.name === "escape" || event.name === "f1")) {
         session.overlay = null;
+        return this.draw();
+      }
+      if (event.name === "escape" || event.name === "ctrl-l") return this.backToList(session);
+      if (event.name === "f1") {
+        const help = sessionHelp();
+        session.overlay = { question: null, lines: help, scroll: help.length + 1, pick: null };
+        return this.draw();
+      }
+      if (event.name === "ctrl-g") {
+        session.scroll = 0;
+        return this.draw();
+      }
+      const asked = session.overlay?.question;
+      const options = asked && asked.id === this.roster.question(session.beeId)?.id && session.composer.empty ? asked.options ?? [] : [];
+      if (session.overlay && options.length > 0 && (event.name === "up" || event.name === "down" || (event.name === "enter" && session.overlay.pick !== null))) {
+        const overlay = session.overlay;
+        if (event.name === "enter") {
+          const chosen = options[overlay.pick!]!;
+          session.overlay = null;
+          this.perform(session, keyed({ kind: "answer", beeId: session.beeId, questionId: asked!.id, answer: chosen }));
+          return this.draw();
+        }
+        overlay.pick = overlay.pick === null ? (event.name === "down" ? 0 : options.length - 1) : (overlay.pick + (event.name === "down" ? 1 : options.length - 1)) % options.length;
+        overlay.lines = lines(questionLines(asked!, this.screen.columns, overlay.pick));
         return this.draw();
       }
       if (delta !== null && session.overlay) {
@@ -940,8 +987,8 @@ export class App {
 
   private onComposerAction(session: SessionState, action: ComposerAction): void {
     switch (action.type) {
-      case "leave":
-        return this.leaveSession(session);
+      case "quit":
+        return this.quitFromSession(session);
       case "interrupt":
         this.perform(session, keyed({ kind: "interrupt", beeId: session.beeId }));
         break;
@@ -1039,7 +1086,7 @@ export class App {
           return true;
         }
         const body = lines(questionLines(question, this.screen.columns));
-        session.overlay = { question, lines: body, scroll: body.length + 2 };
+        session.overlay = { question, lines: body, scroll: body.length + 2, pick: null };
         return true;
       }
       case "answer": {
@@ -1073,6 +1120,27 @@ export class App {
       case "new":
         this.openForm(this.sourceOf(beeId), arg);
         return true;
+      case "back":
+      case "list":
+        session.composer.clear();
+        this.backToList(session);
+        return false;
+      case "sessions":
+        session.switcher = new Switcher(session.beeId, this.roster.entries());
+        return true;
+      case "copy": {
+        const reply = lastReply(session.rows);
+        if (!reply) {
+          session.status = "There is no reply in this transcript to copy yet.";
+          return true;
+        }
+        const count = reply.split("\n").length;
+        void writeClipboard(reply).then((copied) => {
+          session.status = copied.ok ? `Copied the last reply (${count} ${count === 1 ? "line" : "lines"}).` : `Could not copy: ${copied.reason}.`;
+          this.draw();
+        });
+        return true;
+      }
       case "mouse":
         this.mouseOn = !this.mouseOn;
         this.screen.mouse(this.mouseOn);
@@ -1080,7 +1148,7 @@ export class App {
         return true;
       case "help": {
         const help = sessionHelp();
-        session.overlay = { question: null, lines: help, scroll: help.length + 1 };
+        session.overlay = { question: null, lines: help, scroll: help.length + 1, pick: null };
         return true;
       }
       default:
@@ -1263,6 +1331,17 @@ function describeUnsettled(record: ActRecord): string {
   const act = record.item.act;
   if (record.state === "held") return `${actLabel(act)} to session ${act.beeId} is held by Apiary and will be sent when the computer it waits for answers (key ${record.item.key})${act.kind === "send" ? `. Its text:\n${act.body}` : ""}`;
   return `${actLabel(act)} to session ${act.beeId} was not confirmed (key ${record.item.key})${act.kind === "send" ? `. Its text:\n${act.body}` : ""}`;
+}
+
+export function lastReply(rows: readonly Row[]): string | null {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const events = rows[index]!.events;
+    for (let at = events.length - 1; at >= 0; at -= 1) {
+      const event = events[at]!;
+      if (event.kind === "message" && event.role === "assistant" && event.text.trim().length > 0) return event.text.trim();
+    }
+  }
+  return null;
 }
 
 export function restoreText(composer: Composer, body: string): void {

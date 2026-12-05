@@ -1,8 +1,8 @@
 export type KeyName =
   | "enter" | "newline" | "backspace" | "delete" | "tab" | "escape"
   | "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
-  | "alt-up" | "alt-down" | "wheel-up" | "wheel-down"
-  | "ctrl-a" | "ctrl-b" | "ctrl-c" | "ctrl-d" | "ctrl-e" | "ctrl-f" | "ctrl-k" | "ctrl-l" | "ctrl-n" | "ctrl-o" | "ctrl-p" | "ctrl-u" | "ctrl-v" | "ctrl-w" | "ctrl-x";
+  | "alt-up" | "alt-down" | "wheel-up" | "wheel-down" | "shift-tab" | "f1"
+  | "ctrl-a" | "ctrl-b" | "ctrl-c" | "ctrl-d" | "ctrl-e" | "ctrl-f" | "ctrl-g" | "ctrl-k" | "ctrl-l" | "ctrl-n" | "ctrl-o" | "ctrl-p" | "ctrl-u" | "ctrl-v" | "ctrl-w" | "ctrl-x";
 
 export type KeyEvent =
   | { type: "key"; name: KeyName }
@@ -19,12 +19,13 @@ const SEQUENCES: ReadonlyArray<[string, KeyName]> = [
   ["\x1b[H", "home"], ["\x1b[F", "end"], ["\x1bOH", "home"], ["\x1bOF", "end"],
   ["\x1b[1~", "home"], ["\x1b[4~", "end"], ["\x1b[3~", "delete"],
   ["\x1b[5~", "pageup"], ["\x1b[6~", "pagedown"],
+  ["\x1b[Z", "shift-tab"], ["\x1bOP", "f1"], ["\x1b[11~", "f1"],
   ["\x1b\r", "newline"], ["\x1b\n", "newline"],
 ];
 
 const CONTROL: Readonly<Record<string, KeyName>> = {
   "\r": "enter", "\n": "newline", "\t": "tab", "\x7f": "backspace", "\x08": "backspace",
-  "\x01": "ctrl-a", "\x02": "ctrl-b", "\x03": "ctrl-c", "\x04": "ctrl-d", "\x05": "ctrl-e", "\x06": "ctrl-f", "\x0b": "ctrl-k",
+  "\x01": "ctrl-a", "\x02": "ctrl-b", "\x03": "ctrl-c", "\x04": "ctrl-d", "\x05": "ctrl-e", "\x06": "ctrl-f", "\x07": "ctrl-g", "\x0b": "ctrl-k",
   "\x0c": "ctrl-l", "\x0e": "ctrl-n", "\x0f": "ctrl-o", "\x10": "ctrl-p", "\x15": "ctrl-u", "\x16": "ctrl-v", "\x17": "ctrl-w", "\x18": "ctrl-x",
 };
 

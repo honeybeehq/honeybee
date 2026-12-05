@@ -42,13 +42,15 @@ export interface ListModel {
 
 export const LIST_KEYS: KeyHelp = [
   ["↑/↓ or j/k", "choose a session"],
+  ["g/G, Home/End", "first or last session"],
+  ["PgUp/PgDn", "move half a page (also Ctrl-B/Ctrl-F, Ctrl-U/Ctrl-D)"],
   ["Enter", "open it"],
   ["1-9", "open the session with that number"],
   ["/", "filter by name, handle, agent, folder or question; Esc clears"],
-  ["Tab", "switch view: All, Needs you, Working"],
+  ["Tab, Shift-Tab", "switch view: All, Needs you, Working"],
   ["Ctrl-N", "choose the next session that needs you"],
   ["n", "new session, like the chosen one (or /new inside a session)"],
-  ["?", "these keys"],
+  ["?, F1", "these keys"],
   ["q, Ctrl-C", "quit"],
 ];
 

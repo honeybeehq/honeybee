@@ -17,27 +17,31 @@ export type KeyHelp = readonly (readonly [string, string])[];
 export const KEY_COLUMN = 17;
 
 export const SESSION_KEYS: KeyHelp = [
+  ["Esc, Ctrl-L", "back to the list; Esc first closes a view; your draft waits"],
   ["PgUp/PgDn", "scroll a page; PgUp loads earlier history"],
   ["Ctrl-B/Ctrl-F", "scroll half a page up or down"],
   ["Alt-↑/Alt-↓", "scroll three lines; so does the mouse wheel"],
-  ["End", "follow the newest output"],
-  ["Ctrl-P", "switch to another session"],
+  ["End, Ctrl-G", "follow the newest output"],
+  ["Ctrl-P", "switch to another session (or /sessions)"],
   ["Ctrl-N", "open the next session that needs you"],
   ["Ctrl-X Ctrl-X", "interrupt the turn (or /interrupt)"],
   ["Ctrl-X Ctrl-E", "write the message in $EDITOR"],
   ["Ctrl-O", "show everything in full, or previews again"],
   ["Tab", "cycle urgency: next, now, when idle"],
-  ["Ctrl-C", "clear the message, close a view, then go back or quit"],
+  ["Ctrl-C", "clear the message or close a view; on an empty one, twice quits"],
   ["Ctrl-V", "paste a clipboard image; image paths attach too"],
+  ["F1", "these keys and commands (or /help)"],
 ];
 
 export const SESSION_COMMANDS: KeyHelp = [
   ["/new [message]", "start a new session like this one"],
-  ["/question", "show the open question in full"],
+  ["/question", "show the open question; ↑/↓ and Enter pick an option"],
   ["/answer #<n>", "pick option n, or /answer <words>"],
   ["/cancel <n>", "cancel queued message n"],
   ["/resend <n>", "try send n again when it was not confirmed"],
   ["/take <n>", "put unconfirmed send n back in the composer"],
+  ["/copy", "copy the last reply to the clipboard"],
+  ["/back, /sessions", "back to the list, or switch sessions"],
   ["/stop, /archive", "stop or archive the session (type it twice)"],
   ["/revive", "start a stopped session again"],
   ["/mouse", "wheel off, so a plain drag selects text"],

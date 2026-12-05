@@ -55,11 +55,11 @@ test("a typed command keeps a paste as its argument", () => {
   assert.deepEqual(composer.key(key("enter"), 0), { type: "command", name: "now", arg: "pasted words" });
 });
 
-test("Ctrl-C clears a draft, then leaves", () => {
+test("Ctrl-C clears a draft, then asks to quit", () => {
   const composer = new Composer();
   assert.deepEqual(typed(composer, text("draft"), key("ctrl-c")).at(-1), { type: "changed" });
   assert.equal(composer.empty, true);
-  assert.deepEqual(composer.key(key("ctrl-c"), 0), { type: "leave" });
+  assert.deepEqual(composer.key(key("ctrl-c"), 0), { type: "quit" });
 });
 
 test("Ctrl-X Ctrl-X interrupts; Esc never does, and a Ctrl-X that waited too long starts over", () => {

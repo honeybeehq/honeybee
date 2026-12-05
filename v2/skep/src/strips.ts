@@ -35,11 +35,11 @@ export function permissionCard(asking: Asking, width: number): Line[] {
   ];
 }
 
-export function questionLines(question: OpenQuestion, width: number): string[] {
-  const room = Math.max(20, width - 2);
+export function questionLines(question: OpenQuestion, width: number, pick: number | null = null): string[] {
+  const room = Math.max(20, width - 4);
   return [
     ...wrapText(question.text, room),
-    ...(question.options?.length ? ["", ...question.options.flatMap((option, index) => wrapText(`#${index + 1} ${option}`, room))] : []),
+    ...(question.options?.length ? ["", ...question.options.flatMap((option, index) => wrapText(`#${index + 1} ${option}`, room).map((text, row) => `${row === 0 && index === pick ? "› " : "  "}${text}`))] : []),
   ];
 }
 
