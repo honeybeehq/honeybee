@@ -1,5 +1,5 @@
 import type { KeyEvent } from "./keys.ts";
-import { filterEntries, nameColumn, tableHeader, tableRow } from "./listView.ts";
+import { filterEntries, filterLine, tableColumns, tableHeader, tableRow } from "./listView.ts";
 import type { RosterEntry } from "./roster.ts";
 import { fitHint } from "./sessionView.ts";
 import { line, span, type Frame, type Line } from "./term.ts";
@@ -67,16 +67,16 @@ export class Switcher {
 
   frame(entries: readonly RosterEntry[], now: number, rows: number, columns: number, banners: readonly Line[] = []): Frame {
     const matches = this.matches(entries);
-    const out: Line[] = [[span("Switch session", "title"), span(`  ${matches.length} of ${entries.length}`, "dim")], ...banners];
+    const out: Line[] = [line("Switch session", "title"), ...banners];
     const cursor = { row: out.length, col: Math.min(columns - 1, 4 + cellWidth(shown(this.query))) };
-    out.push([span("  › ", "cyan"), this.query.length > 0 ? span(shown(this.query)) : span("type to filter by name, handle, agent or folder", "dim")], []);
-    const nameWidth = nameColumn(matches);
-    out.push(tableHeader(nameWidth));
+    out.push(filterLine(this.query, `${matches.length} of ${entries.length}`), []);
+    const table = tableColumns(matches);
+    out.push(tableHeader(table));
     if (matches.length === 0) out.push(line("  No session matches. Backspace widens it, Esc closes.", "dim"));
     const room = Math.max(1, rows - out.length - 2);
     const selected = Math.min(this.selected, Math.max(0, matches.length - 1));
     const top = Math.max(0, Math.min(selected - Math.floor(room / 2), matches.length - room));
-    matches.slice(top, top + room).forEach((entry, offset) => out.push(tableRow(entry, nameWidth, now, top + offset === selected, "  ", entry.beeId === this.current ? "this session" : "")));
+    matches.slice(top, top + room).forEach((entry, offset) => out.push(tableRow(entry, table, now, top + offset === selected, "  ", entry.beeId === this.current ? "this session" : "")));
     while (out.length < rows - 1) out.push([]);
     out.length = rows - 1;
     out.push(line(fitHint(["type to filter", "↑/↓ choose", "Enter open", "Esc close"], columns), "dim"));

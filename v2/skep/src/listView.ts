@@ -82,35 +82,66 @@ export function nextNeedingYou(entries: readonly RosterEntry[], from: number): n
 
 const shown = (text: string): string => clean(text).replace(/\s+/g, " ");
 
-export function nameColumn(entries: readonly RosterEntry[]): number {
-  return Math.max(8, Math.min(32, Math.max(0, ...entries.map((entry) => cellWidth(shown(entry.name))))));
+export interface Columns {
+  name: number;
+  handle: number;
+  agent: number;
 }
 
-export function tableHeader(nameWidth: number): Line {
-  return line(`    ${padCells("STATE", 10)} ${padCells("SESSION", nameWidth)} ${padCells("ID", 9)} ${padCells("AGENT", 7)} ${padCells("OUTPUT", 9)} WHY`, "dim");
+const AGE = "UPDATED";
+
+export function tableColumns(entries: readonly RosterEntry[]): Columns {
+  const widest = (texts: string[], least: number, most: number): number => Math.max(least, Math.min(most, Math.max(0, ...texts.map(cellWidth))));
+  const handles = entries.flatMap((entry) => (entry.handle ? [shown(entry.handle)] : []));
+  return {
+    name: widest(entries.map((entry) => shown(entry.name)), 7, 32),
+    handle: handles.length > 0 ? widest(handles, 6, 12) : 0,
+    agent: widest(entries.map((entry) => shown(entry.agent)), 5, 10),
+  };
 }
 
-export function tableRow(entry: RosterEntry, nameWidth: number, now: number, selected: boolean, number = "  ", note = ""): Line {
-  const age = entry.lastOutputAt === null ? "—" : formatRelativeTime(entry.lastOutputAt, now);
-  const why = [note, entry.question ? `“${shown(entry.question.text)}”` : entry.reason ?? ""].filter(Boolean).join(" · ");
-  const cells = ` ${padCells(shown(entry.name), nameWidth)} ${padCells(shown(entry.handle ?? entry.beeId.slice(0, 8)), 9)} ${padCells(shown(entry.agent), 7)} ${padCells(age, 9)} `;
-  if (selected) return line(`> ${number}${padCells(WORDS[entry.attention], 10)}${cells}${why}`, "inverse");
-  return [span("  "), span(number, "dim"), span(padCells(WORDS[entry.attention], 10), MARKS[entry.attention]), span(cells), span(why, "dim")];
+const ageCell = (text: string): string => " ".repeat(Math.max(0, AGE.length - cellWidth(text))) + text;
+
+export function tableHeader(columns: Columns): Line {
+  const handle = columns.handle > 0 ? `${padCells("HANDLE", columns.handle)}  ` : "";
+  return line(`    ${padCells("STATE", 9)}  ${padCells("SESSION", columns.name)}  ${handle}${padCells("AGENT", columns.agent)}  ${AGE}  WHY`, "dim");
+}
+
+export function tableRow(entry: RosterEntry, columns: Columns, now: number, selected: boolean, number = "  ", note = ""): Line {
+  const age = ageCell(entry.lastOutputAt === null ? "—" : formatRelativeTime(entry.lastOutputAt, now));
+  const asked = entry.question ? `“${shown(entry.question.text)}”` : "";
+  const why = [note, asked || (entry.reason ?? "")].filter(Boolean).join(" · ");
+  const handle = columns.handle > 0 ? [span(`${padCells(entry.handle ? shown(entry.handle) : "", columns.handle)}  `, selected ? undefined : "dim")] : [];
+  return [
+    selected ? span("> ", "you") : span("  "),
+    span(number, selected ? "bold" : "dim"),
+    span(padCells(WORDS[entry.attention], 9), MARKS[entry.attention] ?? (selected ? "bold" : undefined)),
+    span("  "),
+    span(padCells(shown(entry.name), columns.name), selected ? "bold" : undefined),
+    span("  "),
+    ...handle,
+    span(`${padCells(shown(entry.agent), columns.agent)}  ${age}  `, selected ? undefined : "dim"),
+    span(why, selected || asked ? undefined : "dim"),
+  ];
+}
+
+export function filterLine(query: string, count: string): Line {
+  return [span("  / ", "cyan"), query.length > 0 ? span(shown(query)) : span("type to filter by name, handle, agent, folder or question", "dim"), span(`   ${count}`, "dim")];
 }
 
 export function listFrame(model: ListModel, rows: number, columns: number): Frame {
   const out: Line[] = [];
   const waiting = model.total.filter(needsYou).length;
   const tabs = LIST_TABS.flatMap((tab, index) => [...(index > 0 ? [span(" · ", "dim")] : []), tab === model.tab ? span(TAB_NAMES[tab], "bold") : span(TAB_NAMES[tab], "dim")]);
-  out.push([span(CLIENT_NAME, "title"), span(`  ${model.total.length} sessions`), ...(waiting > 0 ? [span(", "), span(`${waiting} need you`, "yellow")] : []), span("    "), ...tabs]);
+  out.push([span(CLIENT_NAME, "title"), span(`  ${model.total.length} sessions`), ...(waiting > 0 ? [span(", "), span(`${waiting} need you`, "warn")] : []), span("    "), ...tabs]);
   for (const banner of model.banners) for (const text of wrapText(banner, columns)) out.push(line(text, "yellow"));
   let cursor: Frame["cursor"] = null;
   if (model.filter !== null) {
     cursor = { row: out.length, col: Math.min(columns - 1, 4 + cellWidth(shown(model.filter))) };
-    out.push([span("  / ", "cyan"), model.filter.length > 0 ? span(shown(model.filter)) : span("type to filter", "dim"), span(`   ${model.entries.length} of ${inTab(model.total, model.tab).length}`, "dim")]);
+    out.push(filterLine(model.filter, `${model.entries.length} of ${inTab(model.total, model.tab).length}`));
   } else out.push([]);
   const numbered = model.filter === null;
-  const nameWidth = nameColumn(model.entries);
+  const table = tableColumns(model.entries);
   if (model.help) {
     out.push(line("Keys in the list", "title"), ...keyLines(LIST_KEYS), []);
     if (out.length + SESSION_KEYS.length + 3 < rows) {
@@ -122,12 +153,12 @@ export function listFrame(model: ListModel, rows: number, columns: number): Fram
     out.push(line("any key closes this", "dim"));
     return { lines: out, cursor: null };
   }
-  out.push(tableHeader(nameWidth));
+  out.push(tableHeader(table));
   const room = Math.max(1, rows - out.length - 2);
   const top = Math.max(0, Math.min(model.selected - Math.floor(room / 2), model.entries.length - room));
   model.entries.slice(top, top + room).forEach((entry, offset) => {
     const index = top + offset;
-    out.push(tableRow(entry, nameWidth, model.now, index === model.selected, numbered && index < 9 ? `${index + 1} ` : "  "));
+    out.push(tableRow(entry, table, model.now, index === model.selected, numbered && index < 9 ? `${index + 1} ` : "  "));
   });
   if (model.entries.length === 0) out.push(line(model.filter ? "  No session matches. Esc clears the filter." : model.total.length === 0 ? "  No active sessions." : `  No sessions in ${TAB_NAMES[model.tab]}. Tab switches the view.`, "dim"));
   while (out.length < rows - 1) out.push([]);
