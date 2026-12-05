@@ -74,7 +74,7 @@ test("the agent speaks once per turn under its name; empty thinking leaves no ma
 
 test("tool names read as plain verbs, and long paths keep only their tail", () => {
   const call = (name: string, input: unknown = {}): string => plain(renderer().event({ kind: "tool_call", ts: null, callId: name, name, input }))[0]!;
-  assert.equal(call("mcp__apiary-kernel__projects_proofDecide", { decision: "accepted" }), "  ▸ decide proof decision: accepted");
+  assert.equal(call("mcp__apiary-kernel__projects_proofDecide", { decision: "accepted" }), "  ▸ decide proof accepted");
   assert.equal(call("mcp__apiary-kernel__projects_update"), "  ▸ update project");
   assert.equal(call("mcp__apiary-kernel__bees_send", { message: "hi" }), "  ▸ send to session message: hi");
   assert.equal(call("mcp__apiary-kernel__bees_list"), "  ▸ list sessions");

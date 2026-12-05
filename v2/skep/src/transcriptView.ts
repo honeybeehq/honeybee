@@ -5,7 +5,7 @@ import type { Row } from "./transcript.ts";
 import { quoteHeader, readCard, readableAttachments, readableLinks, shortTime, splitQuiet, type Card, type NameOf } from "./envelope.ts";
 import { commandOf, humanOutput, machineKey, prettyLines } from "./toolOutput.ts";
 
-export const PREVIEW_LINES = 4;
+export const PREVIEW_LINES = 3;
 export const ERROR_PREVIEW_LINES = 8;
 export const DIFF_PREVIEW_LINES = 8;
 
@@ -67,7 +67,7 @@ function firstLine(text: string, max: number): string {
   return more > 0 ? `${head} … +${more} line${more === 1 ? "" : "s"}` : head;
 }
 
-function inputSummary(input: unknown, max: number, nameOf: NameOf): string {
+function inputSummary(input: unknown, max: number, nameOf: NameOf, verb = ""): string {
   if (input === undefined || input === null) return "";
   if (typeof input === "string") return oneLine(tidy(input), max);
   if (typeof input !== "object") return oneLine(String(input), max);
@@ -76,9 +76,10 @@ function inputSummary(input: unknown, max: number, nameOf: NameOf): string {
     const value = record[key];
     if (typeof value === "string" && value.length > 0) return oneLine(tidy(value), max);
   }
+  const said = verb.toLowerCase().split(/\s+/).filter((word) => word.length >= 4).map((word) => word.slice(0, 4));
   const pairs = Object.entries(record).flatMap(([key, value]) => {
     if (value === null || value === undefined || value === false || value === "" || typeof value === "object") return [];
-    if (!machineKey(key, value)) return [`${key}: ${tidy(String(value))}`];
+    if (!machineKey(key, value)) return [said.includes(key.toLowerCase().slice(0, 4)) ? tidy(String(value)) : `${key}: ${tidy(String(value))}`];
     const known = typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(value) ? nameOf(value) : null;
     return known ? [`${key.replace(/Id$/, "")}: ${known}`] : [];
   });
@@ -419,12 +420,16 @@ export class TranscriptRenderer {
           this.remember(command);
           const tool = label && !SHELL_TOOLS.has(label.toLowerCase()) ? `${label} ` : "";
           if (this.options.expanded) out.push(...this.full(`  $ ${tool}`, command));
-          else out.push(line(`  $ ${tool}${firstLine(tidy(command), width - 4 - cellWidth(tool))}`, "dim"));
+          else {
+            const [, program = "", rest = ""] = /^(\S*)([\s\S]*)$/.exec(firstLine(tidy(command), width - 4 - cellWidth(tool)))!;
+            out.push([span("  $ ", "dim"), span(`${tool}${program}`), span(rest, "dim")]);
+          }
           const options = Object.fromEntries(Object.entries(event.input as Record<string, unknown>).filter(([key]) => !["command", "CommandLine", "cmd"].includes(key)));
           if (this.options.expanded && Object.keys(options).length > 0) out.push(...this.block(prettyLines(options).join("\n"), "      ", Infinity, "dim", "head", undefined, true));
         } else {
           const tool = label ? phrase(label) : name(event.name, "tool", width - 4);
-          out.push(line(`  ▸ ${tool} ${inputSummary(event.input, width - cellWidth(tool) - 6, this.nameOf)}`.trimEnd(), "dim"));
+          const args = inputSummary(event.input, width - cellWidth(tool) - 6, this.nameOf, tool);
+          out.push([span("  ▸ ", "dim"), span(tool), ...(args ? [span(` ${args}`, "dim")] : [])]);
           if (this.options.expanded && event.input !== null && event.input !== undefined) out.push(...this.block(typeof event.input === "object" ? prettyLines(event.input).join("\n") : String(event.input), "      ", Infinity, "dim", "head", undefined, true));
         }
         this.lastCall = this.options.expanded ? null : out[out.length - 1] ?? null;
@@ -449,7 +454,7 @@ export class TranscriptRenderer {
         } else {
           const summary = human.summary !== undefined && human.summary.length > 0 && !this.options.expanded ? tidy(human.summary) : "";
           const said = [tool, ...(human.notes ?? []), summary || (count > 0 ? `${count} line${count === 1 ? "" : "s"}` : "")].filter(Boolean).join(" · ") || (exit === 0 ? "exit 0" : "done");
-          out.push([span("    ✓ ", "dim"), span(oneLine(said, width - 6 - cellWidth(images)), summary ? undefined : "dim"), ...(images ? [span(images, "dim")] : [])]);
+          out.push([span("    ✓ ", "dim"), span(oneLine(said, width - 6 - cellWidth(images)), "dim"), ...(images ? [span(images, "dim")] : [])]);
           if (!summary) out.push(...this.block(output, OUTPUT, PREVIEW_LINES), ...details);
         }
         this.step();
