@@ -6,7 +6,7 @@ import { clean, wrapText, type Asking } from "./transcriptView.ts";
 
 export const QUEUE_SHOWN = 3;
 
-const URGENCY_WORDS: Readonly<Record<string, string>> = { now: "interrupting", next: "queued · next", idle: "waiting for idle" };
+const URGENCY_WORDS: Readonly<Record<string, string>> = { now: "interrupting", next: "", idle: "when idle" };
 
 export function flat(text: string, max: number): string {
   return clipCells(clean(text).replace(/\s+/g, " ").trim(), Math.max(8, max));
@@ -16,9 +16,9 @@ export function queueStrip(messages: readonly MailPendingMessage[], hasMore: boo
   if (messages.length === 0) return [];
   const out: Line[] = [];
   for (const message of messages.slice(0, QUEUE_SHOWN)) {
-    const state = `${URGENCY_WORDS[message.urgency] ?? "queued"}${message.deliveryHold ? " · held" : ""}`;
+    const state = [URGENCY_WORDS[message.urgency] ?? "queued", message.deliveryHold ? "held" : ""].filter(Boolean).map((word) => ` · ${word}`).join("");
     const cancel = ` · /cancel ${message.id}`;
-    out.push(line(`◦ ${state}  “${flat(message.body, Math.max(20, width - state.length - cancel.length - 8))}”${cancel}`, "dim"));
+    out.push(line(`  ◦ “${flat(message.body, Math.max(20, width - state.length - cancel.length - 10))}”${state}${cancel}`, "dim"));
   }
   const more = messages.length - QUEUE_SHOWN;
   if (more > 0 || hasMore) out.push(line(`  … ${more > 0 ? `${more}${hasMore ? "+" : ""}` : "more"} queued`, "dim"));

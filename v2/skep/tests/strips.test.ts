@@ -41,5 +41,5 @@ test("the queue shows at most three messages", () => {
   const lines = queueStrip([pending(1), pending(2), pending(3), pending(4)], false, 80);
   assert.equal(lines.length, 4);
   assert.match(lineText(lines[3]!), /1 queued/);
-  assert.match(lineText(lines[0]!), /^◦ waiting for idle  “note 1” · \/cancel 1$/);
+  assert.match(lineText(lines[0]!), /^  ◦ “note 1” · when idle · \/cancel 1$/);
 });

@@ -153,7 +153,7 @@ function escapeHtml(text: string): string {
 }
 
 function html(frame: Frame, columns: number, rows: number, theme: Theme): string {
-  const colour = theme !== "nocolor";
+  const colour = theme === "nocolor" ? "mono" as const : true;
   const palette = PALETTE[theme === "light" ? "light" : "dark"];
   const ansi = composeFrame(frame, rows, columns, colour);
   const body = ansi.replace(/^\x1b\[\?25l\x1b\[H/, "").replace(/\x1b\[\d+;\d+H\x1b\[\?25h$/, "");
@@ -182,11 +182,12 @@ function html(frame: Frame, columns: number, rows: number, theme: Theme): string
         }
         const here = cursor && cursor.row === rowIndex && cursor.col === col;
         if (here) [fg, bg] = [palette.bg, palette.caret];
-        html += `<span style="color:${fg};background:${bg};${css.join(";")}">${escapeHtml(char)}</span>`;
-        col += /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]|\p{Extended_Pictographic}/u.test(char) ? 2 : 1;
+        const cells = /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]|\p{Extended_Pictographic}/u.test(char) ? 2 : 1;
+        html += `<span style="display:inline-block;width:${cells}ch;overflow:hidden;vertical-align:top;color:${fg};background:${bg};${css.join(";")}">${escapeHtml(char)}</span>`;
+        col += cells;
       }
     }
-    if (cursor && cursor.row === rowIndex && cursor.col >= col) html += `${" ".repeat(cursor.col - col)}<span style="background:${palette.caret}"> </span>`;
+    if (cursor && cursor.row === rowIndex && cursor.col >= col) html += `${" ".repeat(cursor.col - col)}<span style="display:inline-block;width:1ch;background:${palette.caret}"> </span>`;
     return html;
   });
   return `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:${palette.bg}}pre{margin:0;padding:14px 16px;font:14px/1.3 "DejaVu Sans Mono","Noto Sans Mono",monospace;color:${palette.fg};white-space:pre}</style><pre>${lines.join("\n")}</pre>`;

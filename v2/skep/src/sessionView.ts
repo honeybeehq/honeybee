@@ -78,7 +78,8 @@ export interface SessionChrome {
   strips: Line[];
   composer: Line[];
   composerCursor: { row: number; col: number } | null;
-  hint: string;
+  hint: string | null;
+  popup?: Line[];
 }
 
 export interface TranscriptWindow {
@@ -91,41 +92,43 @@ export interface TranscriptWindow {
 export const MIN_BODY_ROWS = 3;
 
 export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows: number, columns = 80): Frame {
-  const top: Line[] = [[span(chrome.title, "title"), span("  "), chrome.state], ...chrome.banners.flatMap((banner) => wrapText(banner, columns).map((text) => line(text, "yellow"))), []];
-  const fixed = top.length + 1 + chrome.composer.length + 1;
+  const titleLine: Line = chrome.state.text ? [span(chrome.title, "title"), span("  "), chrome.state] : [span(chrome.title, "title")];
+  const top: Line[] = [titleLine, ...chrome.banners.flatMap((banner) => wrapText(banner, columns).map((text) => line(text, "yellow"))), []];
+  const ruled = chrome.hint !== null;
+  const fixed = top.length + (ruled ? 2 : 0) + chrome.composer.length;
   const stripRoom = Math.max(1, rows - fixed - MIN_BODY_ROWS);
   const strips = chrome.strips.length > stripRoom ? [line("  … more above · /help", "dim"), ...chrome.strips.slice(-(stripRoom - 1))] : chrome.strips;
-  const bottom: Line[] = [...strips, [ownSpan("─".repeat(Math.max(4, columns)), "dim")], ...chrome.composer, line(chrome.hint, "dim")];
+  const popup = chrome.popup ?? [];
+  const bottom: Line[] = [...strips, ...(ruled ? [[ownSpan("─".repeat(Math.max(4, columns)), "dim")]] : []), ...popup, ...chrome.composer, ...(ruled ? [line(chrome.hint!, "dim")] : [])];
   const room = Math.max(1, rows - top.length - bottom.length);
   const end = Math.max(Math.min(body.lines.length, room), body.lines.length - body.scroll);
   const start = Math.max(0, end - room);
   const visible: Line[] = body.lines.slice(start, end);
   const out: Line[] = [...top];
   const marker = body.more === "older" ? "  ↑ PgUp for earlier history" : body.more === "start" ? "  — start of this session —" : "";
+  const finish = (): Frame => {
+    const composerRow = out.length + strips.length + (ruled ? 1 : 0) + popup.length;
+    out.push(...bottom);
+    return { lines: out, cursor: chrome.composerCursor ? { row: composerRow + chrome.composerCursor.row, col: chrome.composerCursor.col } : null };
+  };
   if (body.top) {
     if (end < body.lines.length && visible.length > 1) visible[visible.length - 1] = line(`  ↓ ${body.lines.length - end + 1} more lines · PgDn`, "dim");
     out.push(...visible);
     for (let pad = visible.length; pad < room; pad += 1) out.push([]);
-    const composerRow = out.length + strips.length + 1;
-    out.push(...bottom);
-    return { lines: out, cursor: chrome.composerCursor ? { row: composerRow + chrome.composerCursor.row, col: chrome.composerCursor.col } : null };
+    return finish();
   }
   if (start === 0 && visible.length < room) {
     if (marker) out.push(line(marker, "dim"));
     out.push(...visible);
     for (let pad = visible.length + (marker ? 1 : 0); pad < room; pad += 1) out.push([]);
-    const composerRow = out.length + strips.length + 1;
-    out.push(...bottom);
-    return { lines: out, cursor: chrome.composerCursor ? { row: composerRow + chrome.composerCursor.row, col: chrome.composerCursor.col } : null };
+    return finish();
   }
   if (start === 0 && visible.length > 0 && marker) {
     visible[0] = line(marker, "dim");
   }
   out.push(...visible);
   if (body.scroll > 0) out[out.length - 1] = line(`  ↓ ${body.scroll} lines below · End to follow`, "cyan");
-  const composerRow = out.length + strips.length + 1;
-  out.push(...bottom);
-  return { lines: out, cursor: chrome.composerCursor ? { row: composerRow + chrome.composerCursor.row, col: chrome.composerCursor.col } : null };
+  return finish();
 }
 
 export function stateWord(view: { working: boolean; waitingForYou: boolean; blocked: boolean; flags: readonly string[] }, asked: boolean, permission = false): Span {

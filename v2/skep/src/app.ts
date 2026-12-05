@@ -3,7 +3,7 @@ import type { MailPendingMessage, MailPendingResult, QuestionRow } from "../../c
 import { RpcError, type ListResult, type NodeHarnessesResult, type SpawnResult, type ViewResult } from "../../daemon/src/protocol.ts";
 import { actLabel, keyed, type Act, type ActOutcome, type KeyedAct } from "./acts.ts";
 import { Composer, URGENCY_COMMANDS, type ComposerAction, type Urgency } from "./composer.ts";
-import { composerLines } from "./composerView.ts";
+import { composerCard } from "./composerView.ts";
 import { PathIndex } from "./paths.ts";
 import { editInEditor } from "./editor.ts";
 import { attachmentFolder, discardStaged, pastedImages, readClipboard, storeImage, writeClipboard, type ImageFile } from "./attachments.ts";
@@ -615,9 +615,19 @@ export class App {
     return listFrame({ entries, total: this.roster.entries(), tab: this.listTab, filter: this.listFilter, selected: this.selectionLost ? -1 : this.selectedIndex, banners: this.banners(), now: Date.now(), note, help: this.listHelp }, this.screen.rows, this.screen.columns);
   }
 
-  private actLines(session: SessionState): Line[] {
+  private ackRecord(session: SessionState): ActRecord | null {
+    const now = Date.now();
+    const last = session.acts.at(-1);
+    if (!last || last.item.act.kind !== "send") return null;
+    if (last.state === "sending") return last;
+    return last.state === "done" && now - (last.settledAt ?? now) < SETTLED_SHOWN_MS ? last : null;
+  }
+
+  private actLines(session: SessionState, skip: ActRecord | null = null): Line[] {
     const now = Date.now();
     const shown = session.acts.filter((record, index) => {
+      if (record === skip) return false;
+      if (skip && record.state === "done" && record.item.act.kind === "send") return false;
       if (record.state === "sending" || record.state === "unconfirmed" || record.state === "held") return true;
       if (index < session.acts.length - ACT_LINES) return false;
       const age = now - (record.settledAt ?? now);
@@ -652,9 +662,19 @@ export class App {
     if (session.answerBinding && session.answerBinding !== "none" && session.composer.isCommand) strips.push(line(`  this answer is for: “${flat(session.answerBinding.text, width - 24)}”`, "cyan"));
     const asking = view?.view.working ? session.asking : null;
     strips.push(...queueStrip(session.pending, session.pendingMore, width));
-    strips.push(...this.actLines(session));
+    const ack = this.ackRecord(session);
+    strips.push(...this.actLines(session, ack));
     if (session.status) strips.push(...lines(wrapText(session.status, width)));
-    const composer = composerLines(session.composer, width, `message ${flat(bee?.name ?? "this session", 30)} · Tab urgency · Alt-Enter new line`);
+    const composer = composerCard(session.composer, width, {
+      name: flat(bee?.name ?? "this session", 30),
+      state: view ? stateWord(view.view, question !== null, asking !== null) : null,
+      working: view?.view.working ?? false,
+      asked: question !== null,
+      queued: session.pending.length,
+      ack: ack ? span(ack.text, ack.state === "done" ? undefined : "dim") : null,
+      leave: session.overlay ? "close" : "back",
+      screenRows: this.screen.rows,
+    });
     const asked = session.overlay?.question;
     const body: TranscriptWindow = session.overlay && !asked
       ? { lines: session.overlay.lines, scroll: session.overlay.scroll, more: "none", top: true }
@@ -663,12 +683,13 @@ export class App {
       : { lines: asking ? pendingLines(session.lines, asking, width) : session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };
     return sessionFrame({
       title,
-      state: view ? stateWord(view.view, question !== null, asking !== null) : { text: "" },
+      state: { text: "" },
       banners: this.banners(),
       strips,
       composer: composer.lines,
       composerCursor: composer.cursor,
-      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : "Enter send", session.overlay ? "Esc close" : session.composer.empty ? "Esc back" : "Ctrl-C clear", "Ctrl-X Ctrl-X interrupt", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "/help", "Ctrl-P switch", ...(session.composer.empty ? [] : ["Tab urgency"]), "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
+      hint: null,
+      popup: session.overlay ? [] : composer.popup,
     }, body, this.screen.rows, width);
   }
 

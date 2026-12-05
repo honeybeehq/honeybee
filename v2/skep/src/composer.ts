@@ -130,6 +130,10 @@ export class Composer {
     return match ? COMMANDS.find((command) => command.name === match[1]!.toLowerCase()) ?? null : null;
   }
 
+  get historySize(): number {
+    return this.history.length;
+  }
+
   get canUndo(): boolean {
     return this.undoStack.length > 0;
   }

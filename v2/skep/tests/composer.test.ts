@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Composer, CHORD_MS } from "../src/composer.ts";
-import { composerLines } from "../src/composerView.ts";
+import { composerCard, type CardInfo } from "../src/composerView.ts";
+
+const INFO: CardInfo = { name: "alpha", state: null, working: false, asked: false, queued: 0, ack: null, leave: "back", screenRows: 30 };
+const rendered = (composer: Composer, width: number) => composerCard(composer, width, INFO);
+const rowText = (value: { text: string }[]) => value.map((part) => part.text).join("");
 import type { KeyEvent, KeyName } from "../src/keys.ts";
 
 const key = (name: KeyName): KeyEvent => ({ type: "key", name });
@@ -91,9 +95,9 @@ test("cursor moves between lines and the view keeps the cursor line", () => {
   assert.equal(composer.cursor, 2);
   typed(composer, key("down"));
   assert.equal(composer.cursor, 9);
-  const view = composerLines(composer, 40, "hint");
-  assert.deepEqual(view.lines.map((value) => value.map((part) => part.text).join("")), ["› abcdef", "  xy"]);
-  assert.deepEqual(view.cursor, { row: 1, col: 4 });
+  const view = rendered(composer, 12);
+  assert.deepEqual(view.lines.slice(1, -1).map(rowText), ["│ abcdef   │", "│ xy       │"]);
+  assert.deepEqual(view.cursor, { row: 2, col: 4 });
 });
 
 test("a long draft wraps at words, never splits a chip, and keeps the cursor where it is", () => {
@@ -101,12 +105,13 @@ test("a long draft wraps at words, never splits a chip, and keeps the cursor whe
   typed(composer, text("the footer wraps at narrow widths "));
   composer.attach({ path: "/tmp/shot.png", name: "shot.png" });
   typed(composer, text("fix it"));
-  const view = composerLines(composer, 24, "hint");
-  const rows = view.lines.map((value) => value.map((part) => part.text).join(""));
-  assert.deepEqual(rows, ["› the footer wraps at ", "  narrow widths ", "  [image 1: shot.png] ", "  fix it"]);
-  assert.deepEqual(view.cursor, { row: 3, col: 8 });
+  const view = rendered(composer, 26);
+  const rows = view.lines.slice(1, -1).map(rowText);
+  assert.deepEqual(rows, ["│ the footer wraps at    │", "│ narrow widths          │", "│ [image 1: shot.png]    │", "│ fix it                 │"]);
+  assert.deepEqual(view.cursor, { row: 4, col: 8 });
+  assert.ok(rows.every((row) => row.length === 26));
   typed(composer, key("home"));
-  assert.deepEqual(composerLines(composer, 24, "hint").cursor, { row: 0, col: 2 });
+  assert.deepEqual(rendered(composer, 26).cursor, { row: 1, col: 2 });
 });
 
 test("an attached image is one chip: Backspace and arrows treat it whole, send carries its path", () => {
