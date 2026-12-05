@@ -58,6 +58,20 @@ test("an unanswered permission stays pending until anything else happens, and it
   assert.equal(view.asking, null);
 });
 
+test("the agent speaks once per turn under its name; empty thinking leaves no marker; a pending call is remembered", () => {
+  const view = new TranscriptRenderer({ width: 80, expanded: false, agent: "claude" });
+  const lines = plain([
+    ...view.event({ kind: "message", ts: null, role: "user", text: "go" }),
+    ...view.event({ kind: "thinking", ts: null, redacted: true }),
+    ...view.event({ kind: "tool_call", ts: null, callId: "c", name: "rm -rf build" }),
+    ...view.event({ kind: "message", ts: null, role: "system", text: "Permission requested: rm -rf build [allow (allow_once)]" }),
+  ]);
+  assert.deepEqual(lines, ["› you", "  go", "", "‹ claude", "  ▸ rm -rf build", "  ? asks permission · allow"]);
+  assert.equal(lineText(view.asking!.call!), "  ▸ rm -rf build");
+  view.event({ kind: "message", ts: null, role: "system", text: "Permission allowed: rm -rf build" });
+  assert.deepEqual(plain(view.event({ kind: "message", ts: null, role: "assistant", text: "done" })), ["", "  done"]);
+});
+
 test("tool output never shows JSON envelopes or escaped newlines", () => {
   const agy = JSON.stringify({ output: "Created At: x\nCompleted At: y\nCommand exited with code 2.\n\nCommand output:\nboom\r\n", exit_code: 2 });
   assert.equal(humanOutput(agy).text, "boom\n");
@@ -70,7 +84,7 @@ test("tool output never shows JSON envelopes or escaped newlines", () => {
   const view = renderer();
   view.event({ kind: "tool_call", ts: null, callId: "c", name: "make", input: { CommandLine: "make" } });
   const lines = plain(view.event({ kind: "tool_result", ts: null, callId: "c", name: "make", isError: false, output: agy }));
-  assert.deepEqual(lines, ["    ✗ exit 2 · 1 line", "      boom"]);
+  assert.deepEqual(lines, ["    ✗ exit 2 · 1 line", "    │ boom"]);
 });
 
 test("unwrapping keeps every stream, flag and leftover field reachable", () => {

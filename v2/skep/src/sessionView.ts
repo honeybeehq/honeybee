@@ -107,7 +107,7 @@ export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows
     visible[0] = line(marker, "dim");
   }
   out.push(...visible);
-  if (body.scroll > 0) out[out.length - 1] = line(` ${body.scroll} lines below · End to follow `, "inverse");
+  if (body.scroll > 0) out[out.length - 1] = line(`  ↓ ${body.scroll} lines below · End to follow`, "cyan");
   const composerRow = out.length + strips.length + 1;
   out.push(...bottom);
   return { lines: out, cursor: chrome.composerCursor ? { row: composerRow + chrome.composerCursor.row, col: chrome.composerCursor.col } : null };

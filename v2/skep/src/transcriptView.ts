@@ -118,6 +118,7 @@ export interface Asking {
   choices: string;
   known: boolean;
   lines: Line[];
+  call: Line | null;
 }
 
 export interface RenderOptions {
@@ -125,7 +126,10 @@ export interface RenderOptions {
   expanded: boolean;
   nameOf?: NameOf;
   now?: number;
+  agent?: string;
 }
+
+const OUTPUT = "    │ ";
 
 export class TranscriptRenderer {
   private readonly calls = new Set<string>();
@@ -137,6 +141,8 @@ export class TranscriptRenderer {
   private readonly options: RenderOptions;
   private readonly nameOf: NameOf;
   asking: Asking | null = null;
+  private lastCall: Line | null = null;
+  private spoke = false;
 
   constructor(options: RenderOptions) {
     this.options = options;
@@ -164,7 +170,16 @@ export class TranscriptRenderer {
   }
 
   private stepGap(out: Line[]): void {
+    if (this.speaker(out)) return;
     if (this.last === "assistant") out.push([]);
+  }
+
+  private speaker(out: Line[]): boolean {
+    if (this.spoke || this.options.agent === undefined) return false;
+    this.spoke = true;
+    if (this.last !== "none") out.push([]);
+    out.push(line(`‹ ${this.options.agent}`, "title"));
+    return true;
   }
 
   private step(): void {
@@ -182,14 +197,15 @@ export class TranscriptRenderer {
     const room = Math.max(10, width - gutter.length);
     const all = wrap ? bodyLines(output).flatMap((text) => wrapText(text, room)) : bodyLines(output);
     if (all.length === 0) return [];
-    const styled = (text: string): Line => line(`${gutter}${text}`, styleOf ? styleOf(text) : style);
+    const framed = (text: string, look: Style): Line => (gutter.trim() ? [ownSpan(gutter, "dim"), span(text, look)] : line(`${gutter}${text}`, look));
+    const styled = (text: string): Line => framed(text, styleOf ? styleOf(text) : style);
     if (this.options.expanded) {
       const out: Line[] = [];
       for (const text of all) for (const part of wrap ? [text] : wrapText(text, room)) out.push(styled(part));
       return out;
     }
     const hidden = all.length - limit;
-    const more = (where: string): Line => line(`${gutter}… ${hidden} ${where} line${hidden === 1 ? "" : "s"}`, "dim");
+    const more = (where: string): Line => framed(`… ${hidden} ${where} line${hidden === 1 ? "" : "s"}`, "dim");
     if (end === "tail") {
       const shown = all.slice(-limit).map((text) => styled(clipCells(text, room)));
       return hidden > 0 ? [more("earlier"), ...shown] : shown;
@@ -264,10 +280,12 @@ export class TranscriptRenderer {
     }
     const midTurn = this.turnRule(out);
     if (card.kind === "hive") {
+      this.spoke = false;
       out.push(...this.hiveCard(card, midTurn));
       this.last = "user";
       return out;
     }
+    this.spoke = false;
     if (card.text.length > 0 || card.folds.length === 0) {
       out.push(midTurn ? [span("› you", "you"), span(" · while working", "dim")] : line("› you", "you"));
       out.push(...this.textBody(card.text, MESSAGE_PREVIEW_LINES));
@@ -295,7 +313,7 @@ export class TranscriptRenderer {
     return parts.map((part, index) => line(`${index === 0 ? prefix : indent}${part}`, style));
   }
 
-  private permission(text: string): Line[] | null {
+  private permission(text: string, call: Line | null): Line[] | null {
     const asked = /^Permission requested: ([\s\S]*?)(?: \[([^[\]]*)\])?$/.exec(text);
     if (asked) {
       const title = asked[1]!;
@@ -304,7 +322,7 @@ export class TranscriptRenderer {
       const room = this.options.width - 24 - cellWidth(choices);
       const out: Line[] = [line(`  ? asks permission${known ? "" : `: ${firstLine(title, room)}`}${choices ? ` · ${choices}` : ""}`, "dim")];
       if (!known && this.options.expanded) out.push(...this.block(title, "      ", Infinity, "dim", "head", undefined, true));
-      this.asking = { title, choices, known, lines: out };
+      this.asking = { title, choices, known, lines: out, call: known ? call : null };
       return out;
     }
     const answered = /^Permission (allowed|denied|cancelled|answered [^:\n]+): [\s\S]*$/.exec(text);
@@ -316,7 +334,11 @@ export class TranscriptRenderer {
   event(event: TranscriptProjectedEvent): Line[] {
     const width = this.options.width;
     const out: Line[] = [];
-    if (event.kind !== "token_usage" && event.kind !== "turn_start") this.asking = null;
+    const call = this.lastCall;
+    if (event.kind !== "token_usage" && event.kind !== "turn_start") {
+      this.asking = null;
+      this.lastCall = null;
+    }
     switch (event.kind) {
       case "turn_start":
         if (!(this.inTurn && this.stepsInTurn)) this.stepsInTurn = false;
@@ -328,19 +350,20 @@ export class TranscriptRenderer {
         if (event.role === "assistant") {
           const { text: said, quiet } = splitQuiet(text);
           if (said.trim().length > 0) {
-            this.gap(out);
+            if (!this.speaker(out)) this.gap(out);
             const failed = /^API Error:/.test(said.trim());
-            const saidLines = wrapText(clean(this.links(said)).replace(/\n+$/, ""), width).map((part) => line(part, failed ? "red" : undefined));
+            const indent = this.options.agent === undefined ? "" : "  ";
+            const saidLines = wrapText(clean(this.links(said)).replace(/\n+$/, ""), width - indent.length).map((part) => line(part ? `${indent}${part}` : "", failed ? "red" : undefined));
             const hidden = saidLines.length - ASSISTANT_PREVIEW_LINES;
             if (this.options.expanded || hidden <= 0) out.push(...saidLines);
-            else out.push(...saidLines.slice(0, ASSISTANT_PREVIEW_LINES), line(`… ${hidden} more line${hidden === 1 ? "" : "s"}`, "dim"));
+            else out.push(...saidLines.slice(0, ASSISTANT_PREVIEW_LINES), line(`${indent}… ${hidden} more line${hidden === 1 ? "" : "s"}`, "dim"));
             this.last = "assistant";
           }
           if (quiet) out.push(line("  · quiet", "dim"));
           if (this.inTurn) this.stepsInTurn = true;
           return out;
         }
-        const permission = this.permission(text.trim());
+        const permission = this.permission(text.trim(), call);
         if (permission) {
           out.push(...permission);
           this.step();
@@ -359,6 +382,7 @@ export class TranscriptRenderer {
         return out;
       }
       case "thinking":
+        if ((event.redacted || !event.text) && !this.options.expanded) return out;
         this.stepGap(out);
         if (this.options.expanded && !event.redacted && event.text) out.push(...this.full("  ∴ ", event.text));
         else out.push(line(event.redacted || !event.text ? "  ∴ thinking…" : `  ∴ ${oneLine(event.text, width - 4)}`, "dim"));
@@ -382,6 +406,7 @@ export class TranscriptRenderer {
           out.push(line(`  ▸ ${tool} ${inputSummary(event.input, width - cellWidth(tool) - 6, this.nameOf)}`.trimEnd(), "dim"));
           if (this.options.expanded && event.input !== null && event.input !== undefined) out.push(...this.block(typeof event.input === "object" ? prettyLines(event.input).join("\n") : String(event.input), "      ", Infinity, "dim", "head", undefined, true));
         }
+        this.lastCall = this.options.expanded ? null : out[out.length - 1] ?? null;
         this.step();
         return out;
       }
@@ -399,12 +424,12 @@ export class TranscriptRenderer {
         const details = this.options.expanded && human.details ? [line("      ┄ reported with the output", "dim"), ...this.block(human.details, "        ", Infinity, "dim", "head", undefined, true)] : [];
         if (failed) {
           const status = exit !== null && exit !== 0 ? `exit ${exit}` : "failed";
-          out.push(line(`    ✗ ${[tool ? `${tool} ${status}` : status, lines].filter(Boolean).join(" · ")}`, "red"), ...this.block(output, "      ", ERROR_PREVIEW_LINES, "red", "tail"), ...details);
+          out.push(line(`    ✗ ${[tool ? `${tool} ${status}` : status, lines].filter(Boolean).join(" · ")}`, "red"), ...this.block(output, OUTPUT, ERROR_PREVIEW_LINES, "red", "tail"), ...details);
         } else {
           const summary = human.summary !== undefined && human.summary.length > 0 && !this.options.expanded ? tidy(human.summary) : "";
           const said = [tool, ...(human.notes ?? []), summary || (count > 0 ? `${count} line${count === 1 ? "" : "s"}` : "")].filter(Boolean).join(" · ") || (exit === 0 ? "exit 0" : "done");
           out.push(line(`    ✓ ${oneLine(said, width - 6 - cellWidth(images))}${images}`, "dim"));
-          if (!summary) out.push(...this.block(output, "      ", PREVIEW_LINES), ...details);
+          if (!summary) out.push(...this.block(output, OUTPUT, PREVIEW_LINES), ...details);
         }
         this.step();
         return out;
@@ -423,7 +448,7 @@ export class TranscriptRenderer {
         const took = typeof event.durationMs === "number" ? ` · ${(event.durationMs / 1000).toFixed(1)} s` : "";
         const output = humanOutput([event.stdout, event.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n")).text;
         out.push(failed ? line(`    ✗ exit ${event.exitCode}${took}`, "red") : line(`    ✓ done${took}`, "dim"));
-        out.push(...this.block(output, "      ", failed ? ERROR_PREVIEW_LINES : PREVIEW_LINES, failed ? "red" : "dim", failed ? "tail" : "head"));
+        out.push(...this.block(output, OUTPUT, failed ? ERROR_PREVIEW_LINES : PREVIEW_LINES, failed ? "red" : "dim", failed ? "tail" : "head"));
         this.step();
         return out;
       }
@@ -436,7 +461,7 @@ export class TranscriptRenderer {
           if (typeof file.addedLines === "number") head.push(span(` +${file.addedLines}`, "green"));
           if (typeof file.removedLines === "number") head.push(span(` -${file.removedLines}`, "red"));
           out.push(head);
-          if (typeof file.diff === "string") out.push(...this.block(file.diff, "      ", DIFF_PREVIEW_LINES, "dim", "head", diffStyle));
+          if (typeof file.diff === "string") out.push(...this.block(file.diff, OUTPUT, DIFF_PREVIEW_LINES, "dim", "head", diffStyle));
         }
         this.step();
         return out;

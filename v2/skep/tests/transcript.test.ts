@@ -105,18 +105,18 @@ test("tool output shows a preview with a way to see all; failures show their end
   renderer.event({ kind: "tool_call", ts: "t", callId: "c1", name: "Read", input: { file_path: "/a.ts" } });
   const ok = plain(renderer.event({ kind: "tool_result", ts: "t", callId: "c1", isError: false, output }));
   assert.equal(ok[0], "    ✓ 30 lines");
-  assert.equal(ok[1], "      line 1");
-  assert.equal(ok.at(-1), "      … 26 more lines");
+  assert.equal(ok[1], "    │ line 1");
+  assert.equal(ok.at(-1), "    │ … 26 more lines");
   const failed = plain(renderer.event({ kind: "tool_result", ts: "t", callId: "c2", isError: true, output }));
   assert.match(failed[1]!, /22 earlier lines/);
-  assert.equal(failed.at(-1), "      line 30");
+  assert.equal(failed.at(-1), "    │ line 30");
   const all = plain(new TranscriptRenderer({ width: 80, expanded: true }).event({ kind: "tool_result", ts: "t", callId: "c1", isError: false, output }));
   assert.equal(all.length, 31);
 });
 
 test("a command seen only when it completes still shows what ran", () => {
   const lines = plain(new TranscriptRenderer({ width: 80, expanded: false }).event({ kind: "shell", ts: "t", callId: "e1", status: "completed", command: "npm test", exitCode: 1, stdout: "boom" }));
-  assert.deepEqual(lines, ["  $ npm test", "    ✗ exit 1", "      boom"]);
+  assert.deepEqual(lines, ["  $ npm test", "    ✗ exit 1", "    │ boom"]);
   const renderer = new TranscriptRenderer({ width: 80, expanded: false });
   renderer.event({ kind: "shell", ts: "t", callId: "e2", status: "started", command: "ls" });
   assert.deepEqual(plain(renderer.event({ kind: "shell", ts: "t", callId: "e2", status: "completed", exitCode: 0 })), ["    ✓ done"]);

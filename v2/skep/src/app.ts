@@ -100,6 +100,7 @@ export class SessionState {
   expanded = false;
   private renderer = new TranscriptRenderer({ width: 80, expanded: false });
   private readonly nameOf: NameOf;
+  private agent: string | undefined;
 
   get asking(): Asking | null {
     const asking = this.renderer.asking;
@@ -113,9 +114,10 @@ export class SessionState {
     this.nameOf = nameOf;
   }
 
-  layout(width: number): void {
-    if (width === this.width) return;
+  layout(width: number, agent?: string): void {
+    if (width === this.width && agent === this.agent) return;
     this.width = width;
+    this.agent = agent;
     this.rebuild();
   }
 
@@ -126,7 +128,7 @@ export class SessionState {
   }
 
   private rebuild(): void {
-    this.renderer = new TranscriptRenderer({ width: this.width, expanded: this.expanded, nameOf: this.nameOf });
+    this.renderer = new TranscriptRenderer({ width: this.width, expanded: this.expanded, nameOf: this.nameOf, ...(this.agent ? { agent: this.agent } : {}) });
     this.lines = this.renderer.rows(this.rows);
   }
 
@@ -161,6 +163,13 @@ export class SessionState {
     for (const value of added) this.lines.push(value);
     if (this.scroll > 0) this.scroll += added.length;
   }
+}
+
+function pendingLines(lines: readonly Line[], asking: Asking, width: number): Line[] {
+  const at = lines.length - asking.lines.length;
+  const call = asking.call && lines[at - 1] === asking.call ? asking.call : null;
+  const loud = call ? [call.map((part) => ({ ...part, style: part.style === "dim" ? undefined : part.style }))] : [];
+  return [...lines.slice(0, at - loud.length), ...loud, ...permissionCard(asking, width)];
 }
 
 export interface AppDeps {
@@ -605,8 +614,8 @@ export class App {
   }
 
   private sessionFrameNow(session: SessionState): ReturnType<typeof sessionFrame> {
-    session.layout(this.screen.columns);
     const view = this.roster.view(session.beeId);
+    session.layout(this.screen.columns, view?.bee ? flat(view.bee.agent, 16) : undefined);
     const question = this.roster.question(session.beeId);
     const bee = view?.bee;
     const width = this.screen.columns;
@@ -626,7 +635,7 @@ export class App {
       ? { lines: [...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none", top: true }
       : session.overlay && asked
       ? { lines: [line(asked.id === question?.id ? "The open question" : "This question is no longer open", asked.id === question?.id ? "title" : "warn"), ...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
-      : { lines: asking ? [...session.lines.slice(0, -asking.lines.length), ...permissionCard(asking, width)] : session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };
+      : { lines: asking ? pendingLines(session.lines, asking, width) : session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };
     return sessionFrame({
       title,
       state: view ? stateWord(view.view, question !== null, asking !== null) : { text: "" },
