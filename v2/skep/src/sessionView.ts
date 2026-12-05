@@ -53,7 +53,7 @@ export function keyLines(keys: KeyHelp): Line[] {
 }
 
 export function sessionHelp(): Line[] {
-  return [line("Keys", "title"), ...keyLines(SESSION_KEYS), [], line("Commands", "title"), ...keyLines(SESSION_COMMANDS)];
+  return [[], line("Keys", "title"), ...keyLines(SESSION_KEYS), [], line("Commands", "title"), ...keyLines(SESSION_COMMANDS)];
 }
 
 export interface SessionChrome {

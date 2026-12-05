@@ -654,7 +654,7 @@ test("new session: n in the list opens the form on the chosen session's harness,
   screen.type("j", "n");
   await tick();
   assert.match(screen.text(), /New session/);
-  assert.match(screen.text(), /\[codex\]/);
+  assert.ok(screen.last.lines.some((value) => value.some((part) => part.text === "codex" && part.style === "bold")), "the chosen session's agent is chosen");
   assert.match(screen.text(), /gpt-5/);
   assert.doesNotMatch(screen.text(), /muse/, "a harness this computer cannot run is not offered");
   screen.type("look around");

@@ -300,15 +300,15 @@ export function formFrame(form: NewSessionForm, banners: readonly string[], rows
   const out: Line[] = [line("New session", "title")];
   for (const banner of banners) for (const text of wrapText(banner, columns)) out.push(line(text, "yellow"));
   out.push([]);
-  const labelWidth = 15;
+  const labelWidth = 16;
   let cursor: { row: number; col: number } | null = null;
   const room = Math.max(8, columns - labelWidth - 3);
   for (const field of FIELDS) {
     const focused = form.focus === field;
     const label = span(`${focused ? "›" : " "} ${LABELS[field].padEnd(labelWidth - 2)}`, focused ? "cyan" : "dim");
     if (field === "harness") {
-      const list = form.harnesses.map((harness) => harness === form.agent ? span(`[${harness}]`, focused ? "inverse" : "bold") : span(` ${harness} `, "dim"));
-      out.push([label, span(" "), ...list.flatMap((part, index) => index === 0 ? [part] : [span(" "), part])]);
+      const list = form.harnesses.map((harness) => span(harness, harness === form.agent ? (focused ? "you" : "bold") : "dim"));
+      out.push([label, span(" "), ...list.flatMap((part, index) => index === 0 ? [part] : [span(" · ", "dim"), part])]);
       continue;
     }
     const value = form.text[field];

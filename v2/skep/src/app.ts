@@ -632,7 +632,7 @@ export class App {
     const composer = composerLines(session.composer, width, `message ${flat(bee?.name ?? "this session", 30)} · Tab urgency · Alt-Enter new line`);
     const asked = session.overlay?.question;
     const body: TranscriptWindow = session.overlay && !asked
-      ? { lines: [...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none", top: true }
+      ? { lines: session.overlay.lines, scroll: session.overlay.scroll, more: "none", top: true }
       : session.overlay && asked
       ? { lines: [line(asked.id === question?.id ? "The open question" : "This question is no longer open", asked.id === question?.id ? "title" : "warn"), ...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
       : { lines: asking ? pendingLines(session.lines, asking, width) : session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };

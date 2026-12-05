@@ -76,7 +76,7 @@ export class Switcher {
     const room = Math.max(1, rows - out.length - 2);
     const selected = Math.min(this.selected, Math.max(0, matches.length - 1));
     const top = Math.max(0, Math.min(selected - Math.floor(room / 2), matches.length - room));
-    matches.slice(top, top + room).forEach((entry, offset) => out.push(tableRow(entry, table, now, top + offset === selected, "  ", entry.beeId === this.current ? "this session" : "")));
+    matches.slice(top, top + room).forEach((entry, offset) => out.push(tableRow(entry, table, now, top + offset === selected, "", entry.beeId === this.current ? "this session" : "")));
     while (out.length < rows - 1) out.push([]);
     out.length = rows - 1;
     out.push(line(fitHint(["type to filter", "↑/↓ choose", "Enter open", "Esc close"], columns), "dim"));
