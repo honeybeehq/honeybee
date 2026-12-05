@@ -77,7 +77,7 @@ interface State {
 }
 
 const STATES: State[] = [
-  { name: "01-empty", waiting: true, steps: () => undefined },
+  { name: "01-empty", steps: () => undefined },
   { name: "02-short", waiting: true, steps: (screen) => screen.type("Ship it, but keep the old path behind a flag") },
   { name: "03-six-lines", waiting: true, steps: (screen) => typeLines(screen, SIX) },
   { name: "04-overflow", waiting: true, steps: (screen) => typeLines(screen, LONG) },

@@ -84,7 +84,7 @@ function hints(composer: Composer, info: CardInfo, rows: number, completion: Com
     return words("/ commands", "@ files", ...(composer.historySize > 0 ? ["↑ earlier"] : []), "Tab urgency", `Esc ${info.leave}`);
   }
   const paste = composer.chips().some((label) => composer.chip(label)?.kind === "paste");
-  const send = composer.urgency === "now" ? "Enter interrupts and sends" : composer.urgency === "idle" ? "Enter queues it" : "Enter send";
+  const send = composer.urgency === "now" ? "Enter interrupts and sends" : composer.urgency === "idle" ? "Enter queues it for idle" : info.working ? "Enter queues it" : "Enter send";
   if (paste) return words(send, "Ctrl-X Ctrl-O opens the paste", "⌫ removes a chip");
   if (rows > 1) return words(send, "Alt-Enter new line", "Ctrl-X Ctrl-E editor", "Ctrl-Z undo");
   if (composer.historySize >= 3) return words(send, "Tab urgency");
@@ -139,7 +139,7 @@ export function composerCard(composer: Composer, width: number, info: CardInfo):
   const topRight = first > 0 ? [span(`↑ ${first} more`, "dim")] : [];
   const top = border(topLeft, topRight, width, ["╭", "╮"], style);
   const completion = composer.completion();
-  const ackShort = info.ack && !composer.empty && !recall ? span(clipCells(info.ack.text, Math.max(12, Math.min(40, Math.floor(width / 3)))), "dim") : null;
+  const ackShort = info.ack && !composer.empty ? span(clipCells(info.ack.text, Math.max(12, Math.min(48, Math.floor(width * 0.42)))), "dim") : null;
   const bottomRight = below > 0 ? [span(`↓ ${below} more`, "dim")] : [ackShort ?? span("/help", "dim")];
   const bottomLeftRoom = Math.max(0, width - 6 - lineWidth(bottomRight) - 3);
   const bottom = border(fitSpans(hints(composer, info, rows.length, completion), bottomLeftRoom), bottomRight, width, ["╰", "╯"], style);

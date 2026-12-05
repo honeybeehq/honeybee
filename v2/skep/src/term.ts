@@ -51,7 +51,7 @@ const SGR: Readonly<Record<Style, string>> = {
 };
 
 const MONO: Readonly<Record<Style, string>> = {
-  dim: "2", bold: "1", red: "1", green: "", yellow: "", cyan: "", inverse: "7", title: "1", warn: "1", you: "1", chip: "1",
+  dim: "2", bold: "1", red: "1", green: "", yellow: "1", cyan: "", inverse: "7", title: "1", warn: "1", you: "1", chip: "1",
 };
 
 export function colourMode(env: NodeJS.ProcessEnv = process.env, tty = Boolean(process.stdout.isTTY)): Colour {

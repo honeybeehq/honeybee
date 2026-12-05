@@ -132,10 +132,10 @@ export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows
 }
 
 export function stateWord(view: { working: boolean; waitingForYou: boolean; blocked: boolean; flags: readonly string[] }, asked: boolean, permission = false): Span {
-  if (asked) return span("asked you a question", "yellow");
-  if (permission && view.working) return span("waiting for permission", "yellow");
-  if (view.flags.length > 0 && view.blocked) return span(view.flags.join(", ").replaceAll("_", " "), "yellow");
-  if (view.working) return span("working", "cyan");
-  if (view.waitingForYou) return span("your turn", "cyan");
-  return span("quiet", "dim");
+  if (asked) return span("? asked you a question", "warn");
+  if (permission && view.working) return span("? waiting for permission", "warn");
+  if (view.flags.length > 0 && view.blocked) return span(`! ${view.flags.join(", ").replaceAll("_", " ")}`, "warn");
+  if (view.working) return span("◌ working", "cyan");
+  if (view.waitingForYou) return span("● your turn", "you");
+  return span("○ quiet", "dim");
 }
