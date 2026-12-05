@@ -9,6 +9,8 @@ export interface ToolOutput {
 
 const UUID_LIKE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const IDENTITY = ["title", "name", "label", "handle"];
+
+export type Resolve = (ref: string) => string | null;
 const FIRST_KEYS = ["title", "handle", "label", "name", "status", "state", "lifecycle", "runtime", "working", "outcome", "verdict", "decision", "message", "error", "reason", "summary", "claim", "path", "version", "count", "total"];
 
 function machineValue(value: string): boolean {
@@ -42,7 +44,7 @@ function pairs(record: Record<string, unknown>, parent: string): Pair[] {
   return out;
 }
 
-export function summaryOf(value: unknown): string {
+export function summaryOf(value: unknown, resolve: Resolve = () => null): string {
   if (Array.isArray(value)) return `${value.length} item${value.length === 1 ? "" : "s"}`;
   if (value === null || typeof value !== "object") return scalar(value);
   const all = pairs(value as Record<string, unknown>, "");
@@ -54,9 +56,10 @@ export function summaryOf(value: unknown): string {
   const seen = new Set<string>();
   const unique = (pair: Pair): boolean => (counts.get(pair.key) ?? 0) === 1;
   const identity = IDENTITY.map((key) => chosen.find((pair) => pair.key === key && unique(pair))).find((pair) => pair !== undefined);
-  const out: string[] = identity ? [identity.value] : [];
+  const named = identity?.key === "handle" ? resolve(identity.value) : identity?.value ?? null;
+  const out: string[] = named ? [named] : [];
   for (const pair of chosen) {
-    if (identity && IDENTITY.includes(pair.key) && unique(pair)) continue;
+    if (IDENTITY.includes(pair.key) && unique(pair)) continue;
     if (seen.has(pair.value) && unique(pair)) continue;
     seen.add(pair.value);
     out.push(`${(counts.get(pair.key) ?? 0) > 1 ? pair.path : pair.key}: ${pair.value}`);
@@ -224,7 +227,7 @@ function jsonLines(text: string): unknown[] | null {
 
 const STATUS_KEYS = new Set(["exit_code", "exitCode", "isError", "is_error", "truncated", "interrupted"]);
 
-export function humanOutput(raw: string): ToolOutput {
+export function humanOutput(raw: string, resolve: Resolve = () => null): ToolOutput {
   let text = raw;
   let exitCode: number | null = null;
   const notes: string[] = [];
@@ -259,7 +262,7 @@ export function humanOutput(raw: string): ToolOutput {
         continue;
       }
     }
-    if (value !== null && typeof value === "object") return finish({ text: prettyLines(value).join("\n"), exitCode, summary: summaryOf(value) });
+    if (value !== null && typeof value === "object") return finish({ text: prettyLines(value).join("\n"), exitCode, summary: summaryOf(value, resolve) });
     break;
   }
   const run = AGY_RUN.exec(text.replace(/\r\n?/g, "\n"));
@@ -278,5 +281,5 @@ export function humanOutput(raw: string): ToolOutput {
     return finish({ text, exitCode, ...(files.size > 0 ? { summary: [...files].map((file) => file.replace(/%2F/gi, "/")).join(" · ") } : {}) });
   }
   const objects = jsonLines(text);
-  return finish({ text: readableText(text), exitCode, ...(objects ? { summary: objects.map(summaryOf).join(" · ") } : {}) });
+  return finish({ text: readableText(text), exitCode, ...(objects ? { summary: objects.map((value) => summaryOf(value, resolve)).join(" · ") } : {}) });
 }

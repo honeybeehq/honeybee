@@ -315,7 +315,7 @@ export function formFrame(form: NewSessionForm, banners: readonly string[], rows
     const value = form.text[field];
     const placeholder = field === "prompt" ? "optional · Alt-Enter new line" : field === "model" ? "the agent's default" : field === "name" ? defaultName(form.text.prompt, resolve(expandHome(form.text.cwd.trim() || "."))) : "";
     if (value.length === 0) {
-      out.push([label, span(" "), span(placeholder, "dim")]);
+      out.push([label, span(" "), span(focused && placeholder ? ` ${placeholder}` : placeholder, "dim")]);
       if (focused) cursor = { row: out.length - 1, col: labelWidth + 1 };
       continue;
     }

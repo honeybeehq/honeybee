@@ -91,7 +91,11 @@ export interface Columns {
 const AGE = "UPDATED";
 const ECHOES: Readonly<Partial<Record<Attention, string>>> = { waiting: "waiting for you", blocked: "blocked" };
 
-const handleTag = (entry: RosterEntry): string => (entry.handle ? ` ${shown(entry.handle)}` : "");
+function handleTag(entry: RosterEntry): string {
+  const handle = entry.handle ? shown(entry.handle) : "";
+  if (!handle || shown(entry.name).toLowerCase().split(/[^a-z0-9]+/).includes(handle.toLowerCase())) return "";
+  return ` (${handle})`;
+}
 
 export function tableColumns(entries: readonly RosterEntry[], numbered = false): Columns {
   const widest = (texts: string[], least: number, most: number): number => Math.max(least, Math.min(most, Math.max(0, ...texts.map(cellWidth))));
@@ -120,7 +124,7 @@ export function tableRow(entry: RosterEntry, columns: Columns, now: number, sele
     ...(columns.numbered ? [span(padCells(number, 2), selected ? "bold" : "dim")] : []),
     span(padCells(WORDS[entry.attention], 9), MARKS[entry.attention] ?? (selected ? "bold" : undefined)),
     span("  "),
-    span(name, selected ? "bold" : undefined),
+    span(name, selected ? "inverse" : undefined),
     span(padCells(tag, columns.name - cellWidth(name)), selected ? undefined : "dim"),
     span(`  ${padCells(shown(entry.agent), columns.agent)}  ${age}  `, selected ? undefined : "dim"),
     span(why),
@@ -128,7 +132,7 @@ export function tableRow(entry: RosterEntry, columns: Columns, now: number, sele
 }
 
 export function filterLine(query: string, count: string): Line {
-  return [span("  / ", "cyan"), query.length > 0 ? span(shown(query)) : span("type to filter by name, handle, agent, folder or question", "dim"), span(`   ${count}`, "dim")];
+  return [span("  / ", "cyan"), query.length > 0 ? span(shown(query)) : span(" type to filter by name, handle, agent, folder or question", "dim"), span(`   ${count}`, "dim")];
 }
 
 export function listFrame(model: ListModel, rows: number, columns: number): Frame {

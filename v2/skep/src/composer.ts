@@ -254,7 +254,7 @@ export function composerLines(composer: Composer, width: number, placeholder: st
   });
   const first = Math.max(0, Math.min(cursor.row - COMPOSER_MAX_ROWS + 1, rows.length - COMPOSER_MAX_ROWS));
   const out: Line[] = rows.slice(first, first + COMPOSER_MAX_ROWS).map((text, index) => [span(index === 0 && first === 0 ? prefix : " ".repeat(prefix.length), style), ...chipSpans(text, chips)]);
-  if (composer.empty) out[0] = [span(prefix, style), span(placeholder, "dim")];
+  if (composer.empty) out[0] = [span(prefix, style), span(` ${placeholder}`, "dim")];
   return { lines: out, cursor: { row: cursor.row - first, col: prefix.length + cursor.col } };
 }
 

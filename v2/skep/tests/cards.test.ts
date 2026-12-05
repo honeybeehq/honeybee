@@ -83,6 +83,12 @@ test("tool names read as plain verbs, and long paths keep only their tail", () =
   assert.equal(call("Bash", { command: "cd /srv/data/cells/one/checkout && ls" }), "  $ cd /…/one/checkout && ls");
 });
 
+test("a bare handle in a result reads as the session's name, or not at all", () => {
+  const sent = JSON.stringify({ handle: "CL.1", urgency: "next", unarchived: false });
+  assert.equal(humanOutput(sent, (ref) => (ref === "CL.1" ? "Skep" : null)).summary, "Skep · urgency: next");
+  assert.equal(humanOutput(sent).summary, "urgency: next");
+});
+
 test("tool output never shows JSON envelopes or escaped newlines", () => {
   const agy = JSON.stringify({ output: "Created At: x\nCompleted At: y\nCommand exited with code 2.\n\nCommand output:\nboom\r\n", exit_code: 2 });
   assert.equal(humanOutput(agy).text, "boom\n");

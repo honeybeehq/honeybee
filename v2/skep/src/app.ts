@@ -187,8 +187,8 @@ const ACT_STYLE: Readonly<Record<ActState, Style | undefined>> = { sending: "dim
 export class App {
   private readonly roster = new Roster();
 
-  private beeName(beeId: string): string | null {
-    const bee = this.roster.view(beeId)?.bee;
+  private beeName(ref: string): string | null {
+    const bee = this.roster.view(ref)?.bee ?? this.roster.entries().find((entry) => entry.handle === ref)?.view.bee;
     const name = typeof bee?.name === "string" && bee.name.length > 0 ? bee.name : null;
     const handle = typeof bee?.handle === "string" && bee.handle.length > 0 ? bee.handle : null;
     return name !== null && !/-[0-9a-f]{12,}$/.test(name) ? name : handle ?? name;

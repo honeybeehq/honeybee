@@ -433,7 +433,7 @@ export class TranscriptRenderer {
       }
       case "tool_result": {
         const tool = this.calls.has(event.callId) ? "" : phrase(shortLabel(event.name, null));
-        const human = humanOutput(typeof event.output === "string" ? event.output : "");
+        const human = humanOutput(typeof event.output === "string" ? event.output : "", this.nameOf);
         const output = human.text;
         const count = bodyLines(output).length;
         const images = Array.isArray(event.images) && event.images.length > 0
