@@ -16,9 +16,9 @@ import { fitHint, sessionFrame, sessionHelp, stateWord, type TranscriptWindow } 
 import { OWN_MARK, line, lines, ownSpan, span, type Line, type Screen, type Style } from "./term.ts";
 import { writeErr } from "./text.ts";
 import { TranscriptFeed, type Row } from "./transcript.ts";
-import { TranscriptRenderer, wrapText } from "./transcriptView.ts";
+import { TranscriptRenderer, wrapText, type Asking } from "./transcriptView.ts";
 import type { NameOf } from "./envelope.ts";
-import { answerFor, cancelTarget, flat, queueStrip, questionLines, questionStrip } from "./strips.ts";
+import { answerFor, cancelTarget, flat, queueStrip, permissionCard, questionLines, questionStrip } from "./strips.ts";
 
 const VIEW_COALESCE_MS = 50;
 export const REEXEC_EXIT = 75;
@@ -100,6 +100,11 @@ export class SessionState {
   expanded = false;
   private renderer = new TranscriptRenderer({ width: 80, expanded: false });
   private readonly nameOf: NameOf;
+
+  get asking(): Asking | null {
+    const asking = this.renderer.asking;
+    return asking && this.lines[this.lines.length - asking.lines.length] === asking.lines[0] ? asking : null;
+  }
 
   constructor(beeId: string, fromList: boolean, acts: ActRecord[], nameOf: NameOf = () => null) {
     this.beeId = beeId;
@@ -611,6 +616,7 @@ export class App {
     if (!session.overlay) strips.push(...questionStrip(question, width, Math.max(3, Math.floor(this.screen.rows / 4))));
     if (session.overlay?.question && session.overlay.question.id !== question?.id) strips.push(line("  The question in this view is no longer open. Ctrl-C closes it.", "warn"));
     if (session.answerBinding && session.answerBinding !== "none" && session.composer.isCommand) strips.push(line(`  this answer is for: “${flat(session.answerBinding.text, width - 24)}”`, "cyan"));
+    const asking = view?.view.working ? session.asking : null;
     strips.push(...queueStrip(session.pending, session.pendingMore, width));
     strips.push(...this.actLines(session));
     if (session.status) strips.push(...lines(wrapText(session.status, width)));
@@ -621,10 +627,10 @@ export class App {
       ? { lines: [...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none", top: true }
       : session.overlay && asked
       ? { lines: [line(asked.id === question?.id ? "The open question" : "This question is no longer open", asked.id === question?.id ? "title" : "warn"), ...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
-      : { lines: session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };
+      : { lines: asking ? [...session.lines.slice(0, -asking.lines.length), ...permissionCard(asking, width)] : session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };
     return sessionFrame({
       title,
-      state: view ? stateWord(view.view, question !== null) : { text: "" },
+      state: view ? stateWord(view.view, question !== null, asking !== null) : { text: "" },
       banners: this.banners(),
       strips,
       composer: composer.lines,

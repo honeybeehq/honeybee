@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { lineText, type Line } from "../src/term.ts";
+import { permissionCard } from "../src/strips.ts";
 import { humanOutput } from "../src/toolOutput.ts";
 import { TranscriptRenderer } from "../src/transcriptView.ts";
 
@@ -39,6 +40,22 @@ test("a permission request is one line and its answer never repeats the command"
   assert.deepEqual(plain(view.event({ kind: "message", ts: null, role: "system", text: `Permission allowed: ${command}` })), ["    ✓ allowed"]);
   assert.deepEqual(plain(view.event({ kind: "message", ts: null, role: "system", text: "Permission denied: rm -rf build\nmore" })), ["    ✗ denied"]);
   assert.match(plain(view.event({ kind: "message", ts: null, role: "system", text: "Permission requested: a\nb [allow (allow_once)]" }))[0]!, /asks permission: a … \+1 line · allow$/);
+});
+
+test("an unanswered permission stays pending until anything else happens, and its card says how to stop it", () => {
+  const view = renderer();
+  view.event({ kind: "tool_call", ts: null, callId: "c", name: "rm -rf build" });
+  view.event({ kind: "message", ts: null, role: "system", text: "Permission requested: rm -rf build [allow (allow_once), deny (reject_once)]" });
+  assert.equal(view.asking?.known, true);
+  assert.deepEqual(plain(permissionCard(view.asking!, 80)), ["  ? asks permission · allow / deny", "    waiting for an answer · Ctrl-X Ctrl-X interrupts the turn"]);
+  view.event({ kind: "token_usage", ts: null, usage: {} } as never);
+  assert.notEqual(view.asking, null);
+  view.event({ kind: "message", ts: null, role: "system", text: "Permission allowed: rm -rf build" });
+  assert.equal(view.asking, null);
+  view.event({ kind: "message", ts: null, role: "system", text: "Permission requested: deploy\nprod [allow (allow_once)]" });
+  assert.deepEqual(plain(permissionCard(view.asking!, 80)).slice(1, 3), ["    deploy", "    prod"]);
+  view.event({ kind: "turn_end", ts: null });
+  assert.equal(view.asking, null);
 });
 
 test("tool output never shows JSON envelopes or escaped newlines", () => {

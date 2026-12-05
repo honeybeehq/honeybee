@@ -97,8 +97,8 @@ function bodyLines(text: string): string[] {
   return all.length === 1 && all[0] === "" ? [] : all;
 }
 
-function name(value: unknown, fallback: string): string {
-  return typeof value === "string" && value.trim().length > 0 ? oneLine(value, 60) : fallback;
+function name(value: unknown, fallback: string, max = 60): string {
+  return typeof value === "string" && value.trim().length > 0 ? oneLine(value, max) : fallback;
 }
 
 function shortLabel(value: unknown, command: string | null): string {
@@ -112,6 +112,13 @@ const SHELL_TOOLS = new Set(["bash", "shell", "run_command", "run_terminal_comma
 export const MESSAGE_PREVIEW_LINES = 12;
 export const NOTICE_PREVIEW_LINES = 4;
 export const ASSISTANT_PREVIEW_LINES = 14;
+
+export interface Asking {
+  title: string;
+  choices: string;
+  known: boolean;
+  lines: Line[];
+}
 
 export interface RenderOptions {
   width: number;
@@ -129,6 +136,7 @@ export class TranscriptRenderer {
   private stepsInTurn = false;
   private readonly options: RenderOptions;
   private readonly nameOf: NameOf;
+  asking: Asking | null = null;
 
   constructor(options: RenderOptions) {
     this.options = options;
@@ -294,8 +302,9 @@ export class TranscriptRenderer {
       const choices = (asked[2] ?? "").split(", ").map((choice) => choice.replace(/ \([^)]*\)$/, "")).filter(Boolean).join(" / ");
       const known = this.recentTitles.includes(title.trim());
       const room = this.options.width - 24 - cellWidth(choices);
-      const out: Line[] = [[span("  ? asks permission", "yellow"), span(`${known ? "" : `: ${firstLine(title, room)}`}${choices ? ` · ${choices}` : ""}`, "dim")]];
+      const out: Line[] = [line(`  ? asks permission${known ? "" : `: ${firstLine(title, room)}`}${choices ? ` · ${choices}` : ""}`, "dim")];
       if (!known && this.options.expanded) out.push(...this.block(title, "      ", Infinity, "dim", "head", undefined, true));
+      this.asking = { title, choices, known, lines: out };
       return out;
     }
     const answered = /^Permission (allowed|denied|cancelled|answered [^:\n]+): [\s\S]*$/.exec(text);
@@ -307,6 +316,7 @@ export class TranscriptRenderer {
   event(event: TranscriptProjectedEvent): Line[] {
     const width = this.options.width;
     const out: Line[] = [];
+    if (event.kind !== "token_usage" && event.kind !== "turn_start") this.asking = null;
     switch (event.kind) {
       case "turn_start":
         if (!(this.inTurn && this.stepsInTurn)) this.stepsInTurn = false;
@@ -368,7 +378,7 @@ export class TranscriptRenderer {
           const options = Object.fromEntries(Object.entries(event.input as Record<string, unknown>).filter(([key]) => !["command", "CommandLine", "cmd"].includes(key)));
           if (this.options.expanded && Object.keys(options).length > 0) out.push(...this.block(prettyLines(options).join("\n"), "      ", Infinity, "dim", "head", undefined, true));
         } else {
-          const tool = label || name(event.name, "tool");
+          const tool = label || name(event.name, "tool", width - 4);
           out.push(line(`  ▸ ${tool} ${inputSummary(event.input, width - cellWidth(tool) - 6, this.nameOf)}`.trimEnd(), "dim"));
           if (this.options.expanded && event.input !== null && event.input !== undefined) out.push(...this.block(typeof event.input === "object" ? prettyLines(event.input).join("\n") : String(event.input), "      ", Infinity, "dim", "head", undefined, true));
         }

@@ -1,8 +1,8 @@
 import type { MailPendingMessage } from "../../core/src/types.ts";
 import type { OpenQuestion } from "./roster.ts";
-import { line, type Line } from "./term.ts";
+import { line, span, type Line } from "./term.ts";
 import { clipCells } from "./text.ts";
-import { clean, wrapText } from "./transcriptView.ts";
+import { clean, wrapText, type Asking } from "./transcriptView.ts";
 
 export const QUEUE_SHOWN = 3;
 
@@ -23,6 +23,16 @@ export function queueStrip(messages: readonly MailPendingMessage[], hasMore: boo
   const more = messages.length - QUEUE_SHOWN;
   if (more > 0 || hasMore) out.push(line(`  … ${more > 0 ? `${more}${hasMore ? "+" : ""}` : "more"} queued`, "dim"));
   return out;
+}
+
+export function permissionCard(asking: Asking, width: number): Line[] {
+  const room = Math.max(20, width - 4);
+  const title = asking.known ? [] : clean(asking.title).split("\n").flatMap((part) => wrapText(part, room)).map((text) => line(`    ${text}`));
+  return [
+    [span("  ? asks permission", "warn"), ...(asking.choices ? [span(` · ${asking.choices}`)] : [])],
+    ...title,
+    line("    waiting for an answer · Ctrl-X Ctrl-X interrupts the turn", "dim"),
+  ];
 }
 
 export function questionLines(question: OpenQuestion, width: number): string[] {

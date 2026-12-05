@@ -97,8 +97,13 @@ export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows
   }
   if (start === 0 && visible.length < room) {
     if (marker) out.push(line(marker, "dim"));
+    out.push(...visible);
     for (let pad = visible.length + (marker ? 1 : 0); pad < room; pad += 1) out.push([]);
-  } else if (start === 0 && visible.length > 0 && marker) {
+    const composerRow = out.length + strips.length + 1;
+    out.push(...bottom);
+    return { lines: out, cursor: chrome.composerCursor ? { row: composerRow + chrome.composerCursor.row, col: chrome.composerCursor.col } : null };
+  }
+  if (start === 0 && visible.length > 0 && marker) {
     visible[0] = line(marker, "dim");
   }
   out.push(...visible);
@@ -108,8 +113,9 @@ export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows
   return { lines: out, cursor: chrome.composerCursor ? { row: composerRow + chrome.composerCursor.row, col: chrome.composerCursor.col } : null };
 }
 
-export function stateWord(view: { working: boolean; waitingForYou: boolean; blocked: boolean; flags: readonly string[] }, asked: boolean): Span {
+export function stateWord(view: { working: boolean; waitingForYou: boolean; blocked: boolean; flags: readonly string[] }, asked: boolean, permission = false): Span {
   if (asked) return span("asked you a question", "yellow");
+  if (permission && view.working) return span("waiting for permission", "yellow");
   if (view.flags.length > 0 && view.blocked) return span(view.flags.join(", ").replaceAll("_", " "), "yellow");
   if (view.working) return span("working", "cyan");
   if (view.waitingForYou) return span("your turn", "cyan");
