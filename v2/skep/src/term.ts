@@ -69,6 +69,10 @@ export function lineWidth(value: Line): number {
 }
 
 export function renderLine(value: Line, width: number, colour: boolean): string {
+  return drawLine(value, width, colour).out;
+}
+
+function drawLine(value: Line, width: number, colour: boolean): { out: string; used: number } {
   let out = "";
   let used = 0;
   for (const [index, part] of value.entries()) {
@@ -79,13 +83,14 @@ export function renderLine(value: Line, width: number, colour: boolean): string 
     used += cellWidth(text);
     out += colour && part.style ? `${CSI}${SGR[part.style]}m${text}${CSI}0m` : text;
   }
-  return out;
+  return { out, used };
 }
 
 export function composeFrame(frame: Frame, rows: number, columns: number, colour = isPretty()): string {
   let out = `${CSI}?25l${CSI}H`;
   for (let row = 0; row < rows; row += 1) {
-    out += `${renderLine(frame.lines[row] ?? [], columns, colour)}${CSI}0m${CSI}K`;
+    const drawn = drawLine(frame.lines[row] ?? [], columns, colour);
+    out += `${drawn.out}${CSI}0m${drawn.used < columns ? `${CSI}K` : ""}`;
     if (row < rows - 1) out += "\r\n";
   }
   if (frame.cursor) out += `${CSI}${frame.cursor.row + 1};${Math.max(1, Math.min(columns, frame.cursor.col + 1))}H${CSI}?25h`;

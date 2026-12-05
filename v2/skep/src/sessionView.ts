@@ -1,11 +1,12 @@
 import { line, ownSpan, span, type Frame, type Line, type Span } from "./term.ts";
 import { wrapText } from "./transcriptView.ts";
+import { cellWidth } from "./text.ts";
 
 export function fitHint(parts: readonly string[], width: number): string {
   let out = "";
   for (const part of parts) {
     const next = out === "" ? part : `${out} · ${part}`;
-    if (next.length > width) break;
+    if (cellWidth(next) > width) break;
     out = next;
   }
   return out;

@@ -242,14 +242,14 @@ export function composerLines(composer: Composer, width: number, placeholder: st
   const cursorCol = cellWidth(sanitizeText(before[before.length - 1] ?? ""));
   const first = Math.max(0, Math.min(cursorLine - COMPOSER_MAX_ROWS + 1, logical.length - COMPOSER_MAX_ROWS));
   const shown = logical.slice(first, first + COMPOSER_MAX_ROWS);
-  const shift = Math.max(0, cursorCol - room + 1);
+  const scrolled = cursorCol >= room ? dropCells(logical[cursorLine] ?? "", cursorCol - room + 2) : null;
   const out: Line[] = shown.map((text, index) => {
     const lead = index === 0 && first === 0 ? prefix : " ".repeat(prefix.length);
-    const body = first + index === cursorLine ? dropCells(text, shift) : text;
-    return [span(lead, style), ...chipSpans(body, chips)];
+    if (first + index === cursorLine && scrolled) return [span(lead, style), span("…", "dim"), ...chipSpans(scrolled.text, chips)];
+    return [span(lead, style), ...chipSpans(text, chips)];
   });
   if (composer.empty) out[0] = [span(prefix, style), span(placeholder, "dim")];
-  return { lines: out, cursor: { row: cursorLine - first, col: prefix.length + cursorCol - shift } };
+  return { lines: out, cursor: { row: cursorLine - first, col: prefix.length + cursorCol - (scrolled ? scrolled.dropped - 1 : 0) } };
 }
 
 function chipSpans(text: string, chips: string[]): Line {
@@ -266,7 +266,7 @@ function chipSpans(text: string, chips: string[]): Line {
   return out;
 }
 
-function dropCells(text: string, cells: number): string {
+function dropCells(text: string, cells: number): { text: string; dropped: number } {
   let dropped = 0;
   const parts = graphemeList(text);
   let index = 0;
@@ -274,5 +274,5 @@ function dropCells(text: string, cells: number): string {
     dropped += cellWidth(parts[index]!);
     index += 1;
   }
-  return parts.slice(index).join("");
+  return { text: parts.slice(index).join(""), dropped };
 }
