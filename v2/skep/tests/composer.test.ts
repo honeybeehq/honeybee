@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { Composer, CHORD_MS } from "../src/composer.ts";
 import { composerCard, type CardInfo } from "../src/composerView.ts";
 
-const INFO: CardInfo = { name: "alpha", state: null, working: false, asked: false, queued: 0, ack: null, leave: "back", screenRows: 30 };
+const INFO: CardInfo = { name: "alpha", state: null, working: false, asked: false, queued: 0, ack: null, leave: "back", screenRows: 30, wide: true };
 const rendered = (composer: Composer, width: number) => composerCard(composer, width, INFO);
 const rowText = (value: { text: string }[]) => value.map((part) => part.text).join("");
 import type { KeyEvent, KeyName } from "../src/keys.ts";

@@ -11,6 +11,7 @@ export interface CardInfo {
   ack: Span | null;
   leave: string;
   screenRows: number;
+  wide: boolean;
 }
 
 export interface Card {
@@ -85,7 +86,7 @@ function hints(composer: Composer, info: CardInfo, rows: number, completion: Com
   }
   const paste = composer.chips().some((label) => composer.chip(label)?.kind === "paste");
   const send = composer.urgency === "now" ? "Enter interrupts and sends" : composer.urgency === "idle" ? "Enter queues it for idle" : info.working ? "Enter queues it" : "Enter send";
-  if (paste) return words(send, "Ctrl-X Ctrl-O opens it", "Backspace removes it");
+  if (paste) return info.wide ? words(send, "Ctrl-X Ctrl-O opens the paste", "Backspace removes a chip") : words(send, "Ctrl-X Ctrl-O opens a paste");
   if (rows > 1) return words(send, "Alt-Enter new line", "Ctrl-X Ctrl-E editor", "Ctrl-Z undo");
   if (composer.historySize >= 3) return words(send, "Tab urgency");
   return words(send, "Alt-Enter new line", "Tab urgency", "Ctrl-C clear");
@@ -130,8 +131,7 @@ export function composerCard(composer: Composer, width: number, info: CardInfo):
   const recall = composer.recalling;
   const urgency = composer.urgency === "now" ? span("now · interrupts", "warn") : composer.urgency === "idle" ? span("when idle", "yellow") : null;
   const topLeft = join([
-    span(info.name),
-    info.state,
+    info.state ?? span(info.name),
     composer.isCommand ? span("command", "cyan") : urgency,
     info.queued > 0 ? span(`${info.queued} queued`, "dim") : null,
     recall ? span(`earlier send ${recall.index} of ${recall.total}`, "dim") : null,
@@ -139,7 +139,7 @@ export function composerCard(composer: Composer, width: number, info: CardInfo):
   const topRight = first > 0 ? [span(`↑ ${first} more`, "dim")] : [];
   const top = border(topLeft, topRight, width, ["╭", "╮"], style);
   const completion = composer.completion();
-  const ackShort = info.ack && !composer.empty ? span(clipQuoted(info.ack.text, Math.max(16, Math.min(48, Math.floor(width * 0.42)))), "dim") : null;
+  const ackShort = info.ack && !composer.empty && !(recall && width < 100) ? span(clipQuoted(info.ack.text, Math.max(16, Math.min(48, Math.floor(width * 0.42)))), "dim") : null;
   const bottomRight = below > 0 ? [span(`↓ ${below} more`, "dim")] : [ackShort ?? span("/help", "dim")];
   const bottomLeftRoom = Math.max(0, width - 6 - lineWidth(bottomRight) - 3);
   const bottom = border(fitSpans(hints(composer, info, rows.length, completion), bottomLeftRoom), bottomRight, width, ["╰", "╯"], style);
@@ -185,7 +185,7 @@ export function completionCard(completion: Completion, width: number, caretCol: 
     const matched = item.label.toLowerCase().startsWith(completion.kind === "command" ? `/${completion.query.toLowerCase()}` : item.label.slice(0, typed).toLowerCase()) ? Math.min(typed, item.label.length) : 0;
     const label = padCells(item.label, labelWidth);
     out.push(selected
-      ? [indent, ownSpan("│", "dim"), span(` › ${label}${args}${summary} `, "inverse"), ownSpan("│", "dim")]
+      ? [indent, ownSpan("│", "dim"), span(` › ${label}`, "pick"), span(args, "pick"), span(`${summary} `, "pick"), ownSpan("│", "dim")]
       : [
         indent,
         ownSpan("│ ", "dim"),
@@ -197,7 +197,6 @@ export function completionCard(completion: Completion, width: number, caretCol: 
         ownSpan(" │", "dim"),
       ]);
   });
-  out.push([indent, ...border([], [], boxWidth, ["╰", "╯"], "dim")]);
   return out;
 }
 

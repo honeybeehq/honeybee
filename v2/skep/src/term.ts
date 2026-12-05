@@ -1,7 +1,7 @@
 import { isPretty } from "../../cli/src/style.ts";
 import { cellWidth, clipCells, sanitizeText } from "./text.ts";
 
-export type Style = "dim" | "bold" | "red" | "green" | "yellow" | "cyan" | "inverse" | "title" | "warn" | "you" | "chip";
+export type Style = "dim" | "bold" | "red" | "green" | "yellow" | "cyan" | "inverse" | "title" | "warn" | "you" | "chip" | "pick";
 
 export interface Span {
   text: string;
@@ -47,11 +47,11 @@ const CSI = "\x1b[";
 export type Colour = boolean | "mono";
 
 const SGR: Readonly<Record<Style, string>> = {
-  dim: "2", bold: "1", red: "31", green: "32", yellow: "33", cyan: "36", inverse: "7", title: "1", warn: "1;33", you: "1;36", chip: "36",
+  dim: "2", bold: "1", red: "31", green: "32", yellow: "33", cyan: "36", inverse: "7", title: "1", warn: "1;33", you: "1;36", chip: "36", pick: "1;36",
 };
 
 const MONO: Readonly<Record<Style, string>> = {
-  dim: "2", bold: "1", red: "1", green: "", yellow: "1", cyan: "", inverse: "7", title: "1", warn: "1", you: "1", chip: "1",
+  dim: "2", bold: "1", red: "1", green: "", yellow: "1", cyan: "", inverse: "7", title: "1", warn: "1", you: "1", chip: "1", pick: "7",
 };
 
 export function colourMode(env: NodeJS.ProcessEnv = process.env, tty = Boolean(process.stdout.isTTY)): Colour {

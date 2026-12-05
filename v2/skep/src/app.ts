@@ -674,6 +674,7 @@ export class App {
       ack: ack ? span(ack.text, ack.state === "done" ? undefined : "dim") : null,
       leave: session.overlay ? "close" : "back",
       screenRows: this.screen.rows,
+      wide: width >= 100,
     });
     const asked = session.overlay?.question;
     const body: TranscriptWindow = session.overlay && !asked
