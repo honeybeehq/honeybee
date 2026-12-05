@@ -5,7 +5,7 @@ import { writeErr, writeOut } from "./text.ts";
 import { KernelLink, kernelHome } from "./kernel.ts";
 import { HivedLink } from "./link.ts";
 import { LIST_KEYS } from "./listView.ts";
-import { SESSION_COMMANDS, SESSION_KEYS, keyText } from "./sessionView.ts";
+import { COMPOSER_KEYS, SESSION_COMMANDS, SESSION_KEYS, keyText } from "./sessionView.ts";
 import { changes, openQuestions } from "./roster.ts";
 import { CLIENT_NAME } from "./name.ts";
 import { versionLine } from "./version.ts";
@@ -50,6 +50,9 @@ const USAGE = [
   "",
   "In a session:",
   ...keyText(SESSION_KEYS),
+  "",
+  "Writing a message:",
+  ...keyText(COMPOSER_KEYS),
   "",
   "Session commands (/help lists them too):",
   ...keyText(SESSION_COMMANDS),

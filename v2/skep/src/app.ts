@@ -2,7 +2,9 @@ import { resolveBeeIn } from "../../cli/src/main.ts";
 import type { MailPendingMessage, MailPendingResult, QuestionRow } from "../../core/src/types.ts";
 import { RpcError, type ListResult, type NodeHarnessesResult, type SpawnResult, type ViewResult } from "../../daemon/src/protocol.ts";
 import { actLabel, keyed, type Act, type ActOutcome, type KeyedAct } from "./acts.ts";
-import { Composer, URGENCY_COMMANDS, composerLines, type ComposerAction, type Urgency } from "./composer.ts";
+import { Composer, URGENCY_COMMANDS, type ComposerAction, type Urgency } from "./composer.ts";
+import { composerLines } from "./composerView.ts";
+import { PathIndex } from "./paths.ts";
 import { editInEditor } from "./editor.ts";
 import { attachmentFolder, discardStaged, pastedImages, readClipboard, storeImage, writeClipboard, type ImageFile } from "./attachments.ts";
 import { KeyParser, type KeyEvent } from "./keys.ts";
@@ -44,6 +46,7 @@ export const TRIM_BATCH = 500;
 export const SPAWN_TIMEOUT_MS = 30_000;
 export const WHEEL_LINES = 3;
 const CHORD_STATUS = "Ctrl-X … Ctrl-X interrupts the turn · Ctrl-E opens the editor";
+const CHORD_PASTE_STATUS = `${CHORD_STATUS} · Ctrl-O opens the paste`;
 const MOUSE_ON_STATUS = "The mouse wheel scrolls. To select text, hold Shift (Ghostty), Option (iTerm2) or Fn (Terminal.app) while you drag, or type /mouse to turn the wheel off.";
 const MOUSE_OFF_STATUS = "The mouse wheel is off, so a plain drag selects text. Alt-↑/↓ and PgUp/PgDn still scroll; /mouse turns the wheel back on.";
 
@@ -82,7 +85,7 @@ export class SessionState {
   opened = false;
   logPath: string | null = null;
   feed: TranscriptFeed | null = null;
-  readonly composer = new Composer();
+  readonly composer: Composer;
   status: string | null = null;
   pending: MailPendingMessage[] = [];
   pendingMore = false;
@@ -107,8 +110,9 @@ export class SessionState {
     return asking && this.lines[this.lines.length - asking.lines.length] === asking.lines[0] ? asking : null;
   }
 
-  constructor(beeId: string, fromList: boolean, acts: ActRecord[], nameOf: NameOf = () => null) {
+  constructor(beeId: string, fromList: boolean, acts: ActRecord[], nameOf: NameOf = () => null, composer = new Composer()) {
     this.beeId = beeId;
+    this.composer = composer;
     this.fromList = fromList;
     this.acts = acts;
     this.nameOf = nameOf;
@@ -196,7 +200,14 @@ export class App {
   private readonly keys = new KeyParser();
   private readonly acts = new Map<string, ActRecord[]>();
   private readonly returned = new Map<string, string[]>();
-  private readonly parked = new Map<string, string>();
+  private readonly composers = new Map<string, Composer>();
+  private readonly pathIndex = new PathIndex();
+
+  private get parked(): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const [beeId, composer] of this.composers) if (beeId !== this.session?.beeId && !composer.empty) out.set(beeId, composer.outgoing);
+    return out;
+  }
   private listTab: ListTab = "all";
   private listFilter: string | null = null;
   private mouseOn = true;
@@ -460,19 +471,19 @@ export class App {
 
   private openSession(beeId: string, fromList: boolean): void {
     const previous = this.session;
-    if (previous && previous.beeId !== beeId && !previous.composer.empty) this.parked.set(previous.beeId, previous.composer.outgoing);
     previous?.feed?.close();
-    this.session = new SessionState(beeId, fromList, this.sessionActs(beeId), (id) => this.beeName(id));
+    let composer = this.composers.get(beeId);
+    if (!composer) {
+      composer = new Composer();
+      this.composers.set(beeId, composer);
+    }
+    composer.paths = (partial) => this.pathIndex.list(this.roster.view(beeId)?.bee?.cwd ?? (this.session?.beeId === beeId ? this.session.cwd : null), partial);
+    this.session = new SessionState(beeId, fromList, this.sessionActs(beeId), (id) => this.beeName(id), composer);
     const returned = this.returned.get(beeId);
     if (returned?.length) {
       this.returned.delete(beeId);
-      this.session.composer.set(returned.join("\n\n"));
+      restoreText(composer, returned.join("\n\n"));
       this.session.status = "Text that was refused or not sent while you were away is back in the composer.";
-    }
-    const parked = this.parked.get(beeId);
-    if (parked !== undefined) {
-      this.parked.delete(beeId);
-      restoreText(this.session.composer, parked);
     }
     void this.openFeed(this.session);
     void this.refreshPending(this.session);
@@ -539,7 +550,6 @@ export class App {
       this.draw();
       return;
     }
-    if (!session.composer.empty) this.parked.set(session.beeId, session.composer.outgoing);
     session.feed?.close();
     session.overlay = null;
     session.switcher = null;
@@ -838,7 +848,7 @@ export class App {
         session.overlay = null;
         return this.draw();
       }
-      if (event.name === "escape" || event.name === "ctrl-l") return this.backToList(session);
+      if ((event.name === "escape" && !session.composer.completion()) || event.name === "ctrl-l") return this.backToList(session);
       if (event.name === "f1") {
         const help = sessionHelp();
         session.overlay = { question: null, lines: help, scroll: help.length + 1, pick: null };
@@ -881,7 +891,7 @@ export class App {
         session.status = "No other session needs you right now.";
         return this.draw();
       }
-      if (event.name === "ctrl-o") {
+      if (event.name === "ctrl-o" && !session.composer.chordArmed(Date.now())) {
         session.toggleExpanded();
         session.status = session.expanded ? "Showing everything in full · Ctrl-O shows previews again" : null;
         return this.draw();
@@ -895,7 +905,7 @@ export class App {
         return;
       }
     }
-    if (session.status === CHORD_STATUS) session.status = null;
+    if (session.status === CHORD_STATUS || session.status === CHORD_PASTE_STATUS) session.status = null;
     if ((event.type === "paste" || (event.type === "text" && event.text.length > 1)) && this.attachPasted(session, event.text)) return this.draw();
     this.onComposerAction(session, session.composer.key(event, Date.now()));
     this.bindAnswer(session);
@@ -993,7 +1003,7 @@ export class App {
         this.perform(session, keyed({ kind: "interrupt", beeId: session.beeId }));
         break;
       case "editor":
-        void this.edit(session, session.composer.text, session.composer.isCommand, "The editor did not finish; your text is unchanged.");
+        void this.edit(session, session.composer.editable, session.composer.isCommand, "The editor did not finish; your text is unchanged.");
         break;
       case "send":
         session.scroll = 0;
@@ -1004,7 +1014,7 @@ export class App {
         if (this.command(session, action.name, action.arg)) session.composer.clear();
         break;
       case "chord":
-        session.status = CHORD_STATUS;
+        session.status = session.composer.chips().some((label) => session.composer.chip(label)?.kind === "paste") ? CHORD_PASTE_STATUS : CHORD_STATUS;
         break;
       case "changed":
       case "ignored":

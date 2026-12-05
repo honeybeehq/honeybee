@@ -2,7 +2,8 @@ export type KeyName =
   | "enter" | "newline" | "backspace" | "delete" | "tab" | "escape"
   | "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown"
   | "alt-up" | "alt-down" | "wheel-up" | "wheel-down" | "shift-tab" | "f1"
-  | "ctrl-a" | "ctrl-b" | "ctrl-c" | "ctrl-d" | "ctrl-e" | "ctrl-f" | "ctrl-g" | "ctrl-k" | "ctrl-l" | "ctrl-n" | "ctrl-o" | "ctrl-p" | "ctrl-u" | "ctrl-v" | "ctrl-w" | "ctrl-x";
+  | "word-left" | "word-right" | "word-backspace" | "word-delete"
+  | "ctrl-a" | "ctrl-b" | "ctrl-c" | "ctrl-d" | "ctrl-e" | "ctrl-f" | "ctrl-g" | "ctrl-k" | "ctrl-l" | "ctrl-n" | "ctrl-o" | "ctrl-p" | "ctrl-u" | "ctrl-v" | "ctrl-w" | "ctrl-x" | "ctrl-y" | "ctrl-z";
 
 export type KeyEvent =
   | { type: "key"; name: KeyName }
@@ -20,13 +21,19 @@ const SEQUENCES: ReadonlyArray<[string, KeyName]> = [
   ["\x1b[1~", "home"], ["\x1b[4~", "end"], ["\x1b[3~", "delete"],
   ["\x1b[5~", "pageup"], ["\x1b[6~", "pagedown"],
   ["\x1b[Z", "shift-tab"], ["\x1bOP", "f1"], ["\x1b[11~", "f1"],
+  ["\x1b[7~", "home"], ["\x1b[8~", "end"], ["\x1b[1;5H", "home"], ["\x1b[1;5F", "end"],
+  ["\x1b[1;3D", "word-left"], ["\x1b[1;3C", "word-right"], ["\x1b[1;5D", "word-left"], ["\x1b[1;5C", "word-right"],
+  ["\x1b[1;9D", "word-left"], ["\x1b[1;9C", "word-right"], ["\x1b\x1b[D", "word-left"], ["\x1b\x1b[C", "word-right"],
+  ["\x1bb", "word-left"], ["\x1bf", "word-right"], ["\x1b\x7f", "word-backspace"], ["\x1b\x08", "word-backspace"], ["\x1bd", "word-delete"],
+  ["\x1b[3;3~", "word-delete"], ["\x1b[3;5~", "word-delete"],
+  ["\x1b[13;2u", "newline"], ["\x1b[13;3u", "newline"], ["\x1b[27;2;13~", "newline"], ["\x1b[27;3;13~", "newline"],
   ["\x1b\r", "newline"], ["\x1b\n", "newline"],
 ];
 
 const CONTROL: Readonly<Record<string, KeyName>> = {
   "\r": "enter", "\n": "newline", "\t": "tab", "\x7f": "backspace", "\x08": "backspace",
   "\x01": "ctrl-a", "\x02": "ctrl-b", "\x03": "ctrl-c", "\x04": "ctrl-d", "\x05": "ctrl-e", "\x06": "ctrl-f", "\x07": "ctrl-g", "\x0b": "ctrl-k",
-  "\x0c": "ctrl-l", "\x0e": "ctrl-n", "\x0f": "ctrl-o", "\x10": "ctrl-p", "\x15": "ctrl-u", "\x16": "ctrl-v", "\x17": "ctrl-w", "\x18": "ctrl-x",
+  "\x0c": "ctrl-l", "\x0e": "ctrl-n", "\x0f": "ctrl-o", "\x10": "ctrl-p", "\x15": "ctrl-u", "\x16": "ctrl-v", "\x17": "ctrl-w", "\x18": "ctrl-x", "\x19": "ctrl-y", "\x1a": "ctrl-z", "\x1f": "ctrl-z",
 };
 
 const SGR_MOUSE = /^\x1b\[<(\d+);\d+;\d+[Mm]/;

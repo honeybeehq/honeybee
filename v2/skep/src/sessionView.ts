@@ -33,6 +33,17 @@ export const SESSION_KEYS: KeyHelp = [
   ["F1", "these keys and commands (or /help)"],
 ];
 
+export const COMPOSER_KEYS: KeyHelp = [
+  ["Enter", "send; Shift-Enter or Alt-Enter adds a line"],
+  ["↑/↓", "move between lines; on an empty message, earlier sends"],
+  ["Alt-←/Alt-→", "move a word; Ctrl-A/Ctrl-E or Home/End: line start, end"],
+  ["Ctrl-W, Alt-⌫", "delete the word before; Alt-D the word after"],
+  ["Ctrl-U/Ctrl-K", "delete to the line start or end; Ctrl-Y puts it back"],
+  ["Ctrl-Z", "undo the last edit, even a clear"],
+  ["/ or @", "complete a command or a path; Tab or Enter picks, Esc hides"],
+  ["Ctrl-X Ctrl-O", "open a collapsed paste into the message"],
+];
+
 export const SESSION_COMMANDS: KeyHelp = [
   ["/new [message]", "start a new session like this one"],
   ["/question", "show the open question; ↑/↓ and Enter pick an option"],
@@ -57,7 +68,7 @@ export function keyLines(keys: KeyHelp): Line[] {
 }
 
 export function sessionHelp(): Line[] {
-  return [line("Keys", "title"), ...keyLines(SESSION_KEYS), [], line("Commands", "title"), ...keyLines(SESSION_COMMANDS)];
+  return [line("Keys", "title"), ...keyLines(SESSION_KEYS), [], line("Writing", "title"), ...keyLines(COMPOSER_KEYS), [], line("Commands", "title"), ...keyLines(SESSION_COMMANDS)];
 }
 
 export interface SessionChrome {

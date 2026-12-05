@@ -29,7 +29,7 @@ test("a bracketed paste stays one event, even split across chunks, and is never 
 
 test("unknown escape sequences are dropped, not typed", () => {
   const keys = new KeyParser();
-  assert.deepEqual(keys.push("\x1b[1;5Cx"), [{ type: "text", text: "x" }]);
+  assert.deepEqual(keys.push("\x1b[1;7Qx"), [{ type: "text", text: "x" }]);
 });
 
 test("without bracketed paste only a read that is one Enter submits; anything longer with CR, LF or Tab is a paste", () => {

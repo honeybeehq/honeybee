@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Composer, CHORD_MS, composerLines } from "../src/composer.ts";
+import { Composer, CHORD_MS } from "../src/composer.ts";
+import { composerLines } from "../src/composerView.ts";
 import type { KeyEvent, KeyName } from "../src/keys.ts";
 
 const key = (name: KeyName): KeyEvent => ({ type: "key", name });
@@ -136,4 +137,98 @@ test("a typed lookalike of a chip is plain text", () => {
   const composer = new Composer();
   typed(composer, text("[image 1: x.png]"), key("backspace"));
   assert.equal(composer.text, "[image 1: x.png");
+});
+
+test("word motion and deletion step over words and whole chips; Ctrl-Y puts the last cut back", () => {
+  const composer = new Composer();
+  typed(composer, text("fix the parser.ts now"));
+  typed(composer, key("word-left"));
+  assert.equal(composer.cursor, 18);
+  typed(composer, key("word-left"), key("word-left"));
+  assert.equal(composer.cursor, 8);
+  typed(composer, key("word-right"));
+  assert.equal(composer.cursor, 14);
+  typed(composer, key("end"), key("word-backspace"));
+  assert.equal(composer.text, "fix the parser.ts ");
+  typed(composer, key("ctrl-y"));
+  assert.equal(composer.text, "fix the parser.ts now");
+  composer.attach({ path: "/tmp/a.png", name: "a.png" });
+  typed(composer, key("ctrl-w"));
+  assert.equal(composer.text, "fix the parser.ts now ");
+  typed(composer, key("home"), key("word-delete"));
+  assert.equal(composer.text, " the parser.ts now ");
+});
+
+test("Ctrl-Z undoes a word of typing at a time, and brings back a cleared draft", () => {
+  const composer = new Composer();
+  typed(composer, text("a"), text("b"), text(" "), text("c"), text("d"));
+  typed(composer, key("ctrl-z"));
+  assert.equal(composer.text, "ab ");
+  typed(composer, key("ctrl-c"));
+  assert.equal(composer.text, "");
+  typed(composer, key("ctrl-z"));
+  assert.equal(composer.text, "ab ");
+});
+
+test("↑ on an empty message walks back through sends, ↓ returns to the draft", () => {
+  const composer = new Composer();
+  typed(composer, text("first"), key("enter"), text("second"), key("enter"));
+  typed(composer, key("up"));
+  assert.equal(composer.text, "second");
+  typed(composer, key("up"));
+  assert.equal(composer.text, "first");
+  assert.deepEqual(composer.recalling, { index: 2, total: 2 });
+  typed(composer, key("down"), key("down"));
+  assert.equal(composer.text, "");
+  typed(composer, text("draft"), key("up"));
+  assert.equal(composer.text, "draft");
+  assert.equal(composer.cursor, 0);
+});
+
+test("↑/↓ move by wrapped rows and keep the column", () => {
+  const composer = new Composer();
+  composer.room = 10;
+  typed(composer, text("aaaa bbbb cccc dddd"));
+  assert.deepEqual(composer.layout().rows.map((row) => row.text), ["aaaa bbbb ", "cccc dddd"]);
+  typed(composer, key("up"));
+  assert.equal(composer.cursor, 9);
+  typed(composer, key("down"));
+  assert.equal(composer.cursor, 19);
+});
+
+test("a large paste is one chip that sends in full and opens with Ctrl-X Ctrl-O", () => {
+  const composer = new Composer();
+  const body = Array.from({ length: 20 }, (_, n) => `line ${n}`).join("\n");
+  composer.key({ type: "paste", text: body }, 0);
+  assert.equal(composer.text, "[pasted 20 lines] ");
+  assert.equal(composer.editable, `${body} `);
+  composer.key(key("ctrl-x"), 10);
+  assert.equal(composer.key(key("ctrl-o"), 20).type, "changed");
+  assert.equal(composer.text, `${body} `);
+  typed(composer, key("ctrl-z"));
+  assert.deepEqual(typed(composer, key("enter")).at(-1), { type: "send", text: `${body} `, urgency: "next" });
+});
+
+test("slash completion filters, Tab completes, Enter runs a command that takes nothing", () => {
+  const composer = new Composer();
+  typed(composer, text("/an"));
+  assert.deepEqual(composer.completion()?.items.map((item) => item.label), ["/answer", "/cancel"]);
+  typed(composer, key("tab"));
+  assert.equal(composer.text, "/answer ");
+  assert.equal(composer.command?.args, "#<n> | <words>");
+  composer.clear();
+  typed(composer, text("/he"));
+  assert.deepEqual(composer.key(key("enter"), 0), { type: "command", name: "help", arg: "" });
+  composer.clear();
+  typed(composer, text("/st"), key("escape"));
+  assert.equal(composer.completion(), null);
+});
+
+test("@ completes paths from the session folder", () => {
+  const composer = new Composer();
+  composer.paths = (partial) => (partial.startsWith("src/") ? [{ name: "composer.ts", dir: false }] : [{ name: "src", dir: true }]);
+  typed(composer, text("see @s"), key("tab"));
+  assert.equal(composer.text, "see @src/");
+  typed(composer, key("enter"));
+  assert.equal(composer.text, "see @src/composer.ts ");
 });
