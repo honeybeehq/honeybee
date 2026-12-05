@@ -1,6 +1,6 @@
 import { line, ownSpan, span, type Frame, type Line, type Span } from "./term.ts";
+import { cellWidth, padCells } from "./text.ts";
 import { wrapText } from "./transcriptView.ts";
-import { cellWidth } from "./text.ts";
 
 export function fitHint(parts: readonly string[], width: number): string {
   let out = "";
@@ -12,20 +12,49 @@ export function fitHint(parts: readonly string[], width: number): string {
   return out;
 }
 
-export const SESSION_KEYS: readonly string[] = [
-  "PgUp/PgDn      scroll a page; PgUp loads earlier history",
-  "Ctrl-B/Ctrl-F  scroll half a page up or down",
-  "Alt-↑/Alt-↓    scroll three lines; so does the mouse wheel",
-  "End            follow the newest output",
-  "Ctrl-P         switch to another session",
-  "Ctrl-N         open the next session that needs you",
-  "Ctrl-X Ctrl-X  interrupt the turn (or /interrupt)",
-  "Ctrl-X Ctrl-E  write the message in $EDITOR",
-  "Ctrl-O         show everything in full, or previews again",
-  "Tab            cycle urgency: next, now, when idle",
-  "Ctrl-C         clear the message, or go back",
-  "/mouse         wheel off, so a plain drag selects text",
+export type KeyHelp = readonly (readonly [string, string])[];
+
+export const KEY_COLUMN = 17;
+
+export const SESSION_KEYS: KeyHelp = [
+  ["PgUp/PgDn", "scroll a page; PgUp loads earlier history"],
+  ["Ctrl-B/Ctrl-F", "scroll half a page up or down"],
+  ["Alt-↑/Alt-↓", "scroll three lines; so does the mouse wheel"],
+  ["End", "follow the newest output"],
+  ["Ctrl-P", "switch to another session"],
+  ["Ctrl-N", "open the next session that needs you"],
+  ["Ctrl-X Ctrl-X", "interrupt the turn (or /interrupt)"],
+  ["Ctrl-X Ctrl-E", "write the message in $EDITOR"],
+  ["Ctrl-O", "show everything in full, or previews again"],
+  ["Tab", "cycle urgency: next, now, when idle"],
+  ["Ctrl-C", "clear the message, or go back"],
+  ["Ctrl-V", "paste a clipboard image; image paths attach too"],
 ];
+
+export const SESSION_COMMANDS: KeyHelp = [
+  ["/new [message]", "start a new session like this one"],
+  ["/question", "show the open question in full"],
+  ["/answer #n", "pick option n, or /answer <words>"],
+  ["/cancel #", "cancel a queued message"],
+  ["/resend n", "send an unconfirmed act again"],
+  ["/take n", "put an unconfirmed act's text back in the composer"],
+  ["/stop, /archive", "stop or archive the session (type it twice)"],
+  ["/revive", "start a stopped session again"],
+  ["/mouse", "wheel off, so a plain drag selects text"],
+  ["//text", "send a message that starts with a slash"],
+];
+
+export function keyText(keys: KeyHelp): string[] {
+  return keys.map(([key, text]) => `  ${padCells(key, KEY_COLUMN)}${text}`);
+}
+
+export function keyLines(keys: KeyHelp): Line[] {
+  return keys.map(([key, text]) => [span(`  ${padCells(key, KEY_COLUMN)}`), span(text, "dim")]);
+}
+
+export function sessionHelp(): Line[] {
+  return [line("Keys", "title"), ...keyLines(SESSION_KEYS), [], line("Commands", "title"), ...keyLines(SESSION_COMMANDS)];
+}
 
 export interface SessionChrome {
   title: string;
@@ -59,6 +88,7 @@ export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows
   const out: Line[] = [...top];
   const marker = body.more === "older" ? "  ↑ PgUp for earlier history" : body.more === "start" ? "  — start of this session —" : "";
   if (body.top) {
+    if (end < body.lines.length && visible.length > 1) visible[visible.length - 1] = line(`  ↓ ${body.lines.length - end + 1} more lines · PgDn`, "dim");
     out.push(...visible);
     for (let pad = visible.length; pad < room; pad += 1) out.push([]);
     const composerRow = out.length + strips.length + 1;

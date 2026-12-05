@@ -63,7 +63,7 @@ export function formDefaults(input: { harnesses: readonly string[]; source: Sess
 
 export type FieldName = "prompt" | "harness" | "model" | "cwd" | "name";
 export const FIELDS: readonly FieldName[] = ["prompt", "harness", "model", "cwd", "name"];
-const LABELS: Readonly<Record<FieldName, string>> = { prompt: "First message", harness: "Harness", model: "Model", cwd: "Directory", name: "Name" };
+const LABELS: Readonly<Record<FieldName, string>> = { prompt: "First message", harness: "Agent", model: "Model", cwd: "Directory", name: "Name" };
 
 export type FormAction = { type: "submit" } | { type: "cancel" } | { type: "changed" } | { type: "ignored" };
 
@@ -312,7 +312,7 @@ export function formFrame(form: NewSessionForm, banners: readonly string[], rows
       continue;
     }
     const value = form.text[field];
-    const placeholder = field === "prompt" ? "optional · Alt-Enter new line" : field === "model" ? "harness default" : field === "name" ? defaultName(form.text.prompt, resolve(expandHome(form.text.cwd.trim() || "."))) : "";
+    const placeholder = field === "prompt" ? "optional · Alt-Enter new line" : field === "model" ? "the agent's default" : field === "name" ? defaultName(form.text.prompt, resolve(expandHome(form.text.cwd.trim() || "."))) : "";
     if (value.length === 0) {
       out.push([label, span(" "), span(placeholder, "dim")]);
       if (focused) cursor = { row: out.length - 1, col: labelWidth + 1 };
@@ -334,6 +334,6 @@ export function formFrame(form: NewSessionForm, banners: readonly string[], rows
   if (form.status) for (const text of wrapText(form.status, columns)) out.push(line(text, form.busy ? "dim" : "yellow"));
   while (out.length < rows - 1) out.push([]);
   out.length = rows - 1;
-  out.push(line(form.busy ? "Starting the session…" : "Enter start · Tab/↑/↓ field · ←/→ harness · Alt-Enter new line · Esc cancel", "dim"));
+  out.push(line(form.busy ? "Starting the session…" : "Enter start · Tab/↑/↓ field · ←/→ agent · Alt-Enter new line · Esc cancel", "dim"));
   return { lines: out, cursor: form.busy ? null : cursor };
 }

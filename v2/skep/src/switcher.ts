@@ -1,15 +1,12 @@
-import { formatRelativeTime } from "../../cli/src/style.ts";
 import type { KeyEvent } from "./keys.ts";
-import { filterEntries } from "./listView.ts";
+import { filterEntries, nameColumn, tableHeader, tableRow } from "./listView.ts";
 import type { RosterEntry } from "./roster.ts";
-import { line, span, type Line, type Style } from "./term.ts";
-import { cellWidth, padCells } from "./text.ts";
+import { fitHint } from "./sessionView.ts";
+import { line, span, type Frame, type Line } from "./term.ts";
+import { cellWidth } from "./text.ts";
 import { clean } from "./transcriptView.ts";
 
 export type SwitcherAction = { type: "close" } | { type: "open"; beeId: string } | { type: "changed" };
-
-const MARKS: Readonly<Record<RosterEntry["attention"], Style | undefined>> = { question: "warn", blocked: "red", waiting: "cyan", working: undefined, quiet: "dim" };
-const WORDS: Readonly<Record<RosterEntry["attention"], string>> = { question: "question", blocked: "blocked", waiting: "your turn", working: "working", quiet: "quiet" };
 
 const shown = (text: string): string => clean(text).replace(/\s+/g, " ");
 
@@ -68,20 +65,21 @@ export class Switcher {
     }
   }
 
-  lines(entries: readonly RosterEntry[], now: number): { lines: Line[]; selectedLine: number } {
+  frame(entries: readonly RosterEntry[], now: number, rows: number, columns: number, banners: readonly Line[] = []): Frame {
     const matches = this.matches(entries);
-    const out: Line[] = [line("Switch session", "title"), [span("  › ", "cyan"), this.query.length > 0 ? span(shown(this.query)) : span("type to filter by name, handle, agent or folder", "dim")], []];
-    if (matches.length === 0) out.push(line("  No session matches.", "dim"));
-    const nameWidth = Math.max(8, Math.min(32, Math.max(0, ...matches.map((entry) => cellWidth(shown(entry.name))))));
-    const selectedLine = out.length + Math.min(this.selected, Math.max(0, matches.length - 1));
-    matches.forEach((entry, index) => {
-      const age = entry.lastOutputAt === null ? "—" : formatRelativeTime(entry.lastOutputAt, now);
-      const here = entry.beeId === this.current ? "here" : "";
-      const why = entry.question ? `“${shown(entry.question.text)}”` : entry.reason ?? "";
-      const cells = ` ${padCells(shown(entry.name), nameWidth)} ${padCells(here, 4)} ${padCells(shown(entry.handle ?? entry.beeId.slice(0, 8)), 9)} ${padCells(shown(entry.agent), 7)} ${padCells(age, 9)} `;
-      if (index === this.selected) out.push(line(`> ${padCells(WORDS[entry.attention], 10)}${cells}${why}`, "inverse"));
-      else out.push([span("  "), span(padCells(WORDS[entry.attention], 10), MARKS[entry.attention]), span(cells), span(why, "dim")]);
-    });
-    return { lines: out, selectedLine };
+    const out: Line[] = [[span("Switch session", "title"), span(`  ${matches.length} of ${entries.length}`, "dim")], ...banners];
+    const cursor = { row: out.length, col: Math.min(columns - 1, 4 + cellWidth(shown(this.query))) };
+    out.push([span("  › ", "cyan"), this.query.length > 0 ? span(shown(this.query)) : span("type to filter by name, handle, agent or folder", "dim")], []);
+    const nameWidth = nameColumn(matches);
+    out.push(tableHeader(nameWidth));
+    if (matches.length === 0) out.push(line("  No session matches. Backspace widens it, Esc closes.", "dim"));
+    const room = Math.max(1, rows - out.length - 2);
+    const selected = Math.min(this.selected, Math.max(0, matches.length - 1));
+    const top = Math.max(0, Math.min(selected - Math.floor(room / 2), matches.length - room));
+    matches.slice(top, top + room).forEach((entry, offset) => out.push(tableRow(entry, nameWidth, now, top + offset === selected, "  ", entry.beeId === this.current ? "this session" : "")));
+    while (out.length < rows - 1) out.push([]);
+    out.length = rows - 1;
+    out.push(line(fitHint(["type to filter", "↑/↓ choose", "Enter open", "Esc close"], columns), "dim"));
+    return { lines: out, cursor };
   }
 }

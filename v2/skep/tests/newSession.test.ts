@@ -159,7 +159,7 @@ test("the form frame shows every field, the chosen harness and the keys, and put
   form.press({ type: "text", text: "hi" });
   const frame = formFrame(form, [], 20, 100);
   const text = frame.lines.map(lineText).join("\n");
-  for (const want of ["New session", "First message", "Harness", "[codex]", "Model", "gpt-5", "Directory", "/repo/a", "Name", "Enter start", "Esc cancel"]) assert.ok(text.includes(want), want);
+  for (const want of ["New session", "First message", "Agent", "[codex]", "Model", "gpt-5", "Directory", "/repo/a", "Name", "Enter start", "Esc cancel"]) assert.ok(text.includes(want), want);
   assert.equal(frame.lines.length, 20);
   assert.deepEqual(frame.cursor, { row: 2, col: 18 });
 });

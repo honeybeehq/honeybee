@@ -722,7 +722,7 @@ test("list keys: ? shows the keys including n, any key closes it; j/k/q still do
   await tick();
   screen.type("?");
   await tick();
-  assert.match(screen.text(), /n {11}new session/);
+  assert.match(screen.text(), /n {16}new session/);
   screen.type("j");
   await tick();
   assert.match(screen.text(), /^> .*one/m, "the key that closed the help did nothing else");

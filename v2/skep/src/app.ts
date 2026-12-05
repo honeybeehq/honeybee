@@ -12,7 +12,7 @@ import { LIST_TABS, filterEntries, inTab, listFrame, needsYou, nextNeedingYou, t
 import { Switcher } from "./switcher.ts";
 import { FALLBACK_HARNESS, NewSessionForm, formDefaults, formFrame, offeredHarnesses, type SessionSource, type SpawnRequest } from "./newSession.ts";
 import { Roster, openQuestions, refreshFor, type Change, type OpenQuestion } from "./roster.ts";
-import { fitHint, sessionFrame, stateWord, type TranscriptWindow } from "./sessionView.ts";
+import { fitHint, sessionFrame, sessionHelp, stateWord, type TranscriptWindow } from "./sessionView.ts";
 import { OWN_MARK, line, lines, ownSpan, span, type Line, type Screen, type Style } from "./term.ts";
 import { writeErr } from "./text.ts";
 import { TranscriptFeed, type Row } from "./transcript.ts";
@@ -87,7 +87,7 @@ export class SessionState {
   pending: MailPendingMessage[] = [];
   pendingMore = false;
   answerBinding: OpenQuestion | "none" | null = null;
-  overlay: { question: OpenQuestion; lines: Line[]; scroll: number } | null = null;
+  overlay: { question: OpenQuestion | null; lines: Line[]; scroll: number } | null = null;
   switcher: Switcher | null = null;
   confirm: { name: string; until: number } | null = null;
   leaveWarnedAt = -Infinity;
@@ -551,7 +551,7 @@ export class App {
     if (this.drawTimer || this.finished) return;
     this.drawTimer = setTimeout(() => {
       this.drawTimer = null;
-      this.guard(() => this.screen.draw(this.form ? formFrame(this.form, this.banners(), this.screen.rows, this.screen.columns) : this.session ? this.sessionFrameNow(this.session) : this.listFrameNow()));
+      this.guard(() => this.screen.draw(this.form ? formFrame(this.form, this.banners(), this.screen.rows, this.screen.columns) : this.session?.switcher ? this.session.switcher.frame(this.roster.entries(), Date.now(), this.screen.rows, this.screen.columns, this.banners().flatMap((banner) => lines(wrapText(banner, this.screen.columns), "yellow"))) : this.session ? this.sessionFrameNow(this.session) : this.listFrameNow()));
     }, 16);
   }
 
@@ -609,18 +609,18 @@ export class App {
     const strips: Line[] = [];
     if (session.note) strips.push(...lines(wrapText(session.note, width), "dim"));
     if (!session.overlay) strips.push(...questionStrip(question, width, Math.max(3, Math.floor(this.screen.rows / 4))));
-    if (session.overlay && session.overlay.question.id !== question?.id) strips.push(line("  The question in this view is no longer open. Ctrl-C closes it.", "warn"));
+    if (session.overlay?.question && session.overlay.question.id !== question?.id) strips.push(line("  The question in this view is no longer open. Ctrl-C closes it.", "warn"));
     if (session.answerBinding && session.answerBinding !== "none" && session.composer.isCommand) strips.push(line(`  this answer is for: “${flat(session.answerBinding.text, width - 24)}”`, "cyan"));
     strips.push(...queueStrip(session.pending, session.pendingMore, width));
     strips.push(...this.actLines(session));
     if (session.status) strips.push(...lines(wrapText(session.status, width)));
     const composer = composerLines(session.composer, width, `message ${flat(bee?.name ?? "this session", 30)} · Tab urgency · Alt-Enter new line`);
     const lane = this.sender.lane === "apiary" ? " via Apiary" : "";
-    const switched = session.switcher?.lines(this.roster.entries(), Date.now());
-    const body: TranscriptWindow = switched
-      ? { lines: switched.lines, scroll: Math.max(0, switched.lines.length - switched.selectedLine - 3), more: "none", top: true }
-      : session.overlay
-      ? { lines: [line(session.overlay.question.id === question?.id ? "The open question" : "This question is no longer open", session.overlay.question.id === question?.id ? "title" : "warn"), ...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
+    const asked = session.overlay?.question;
+    const body: TranscriptWindow = session.overlay && !asked
+      ? { lines: [...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none", top: true }
+      : session.overlay && asked
+      ? { lines: [line(asked.id === question?.id ? "The open question" : "This question is no longer open", asked.id === question?.id ? "title" : "warn"), ...session.overlay.lines, line("Ctrl-C closes this view", "dim")], scroll: session.overlay.scroll, more: "none" as const }
       : { lines: session.lines, scroll: session.scroll, more: session.dropped || session.full ? "none" as const : session.feed?.hasOlder ? "older" as const : "start" as const };
     return sessionFrame({
       title,
@@ -628,10 +628,8 @@ export class App {
       banners: this.banners(),
       strips,
       composer: composer.lines,
-      composerCursor: switched ? null : composer.cursor,
-      hint: switched
-        ? fitHint(["type to filter", "↑/↓ choose", "Enter open", "Esc close"], width)
-        : fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Ctrl-X Ctrl-X interrupt", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "/help", "Ctrl-P switch", ...(session.composer.empty ? [] : ["Tab urgency"]), "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
+      composerCursor: composer.cursor,
+      hint: fitHint([session.composer.isCommand ? "Enter runs the command" : `Enter send${lane}`, `Ctrl-C ${session.overlay ? "close" : session.composer.empty ? (session.fromList ? "back" : "quit") : "clear"}`, "Ctrl-X Ctrl-X interrupt", `Ctrl-O ${session.expanded ? "previews" : "show all"}`, "/help", "Ctrl-P switch", ...(session.composer.empty ? [] : ["Tab urgency"]), "Ctrl-X Ctrl-E editor", "PgUp scroll"], width),
     }, body, this.screen.rows, width);
   }
 
@@ -1067,9 +1065,11 @@ export class App {
         this.screen.mouse(this.mouseOn);
         session.status = this.mouseOn ? MOUSE_ON_STATUS : MOUSE_OFF_STATUS;
         return true;
-      case "help":
-        session.status = "Keys: Ctrl-P switch session · Ctrl-N next one that needs you · Ctrl-X Ctrl-X interrupt · Ctrl-X Ctrl-E editor · PgUp/PgDn, Ctrl-B/F, Alt-↑/↓ or the wheel scroll · End follows · Tab cycles urgency (next, now, when idle) · Commands: /mouse turns the wheel off so a plain drag selects text · /new [first message] starts a new session like this one · /answer #<n> or words · /question · /cancel <#> · /resend <n> · /take <n> · /interrupt · /stop and /archive (asked twice) · /revive · /edit · Ctrl-V pastes a clipboard image; pasted or dragged image paths attach too · start with // to send a message that begins with a slash";
+      case "help": {
+        const help = sessionHelp();
+        session.overlay = { question: null, lines: help, scroll: help.length + 1 };
         return true;
+      }
       default:
         session.status = `/${flat(name, 30)} is not a command, so nothing was sent. To send it as a message, start it with //.`;
         return false;
