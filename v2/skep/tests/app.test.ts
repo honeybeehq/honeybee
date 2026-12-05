@@ -12,7 +12,7 @@ import { cellWidth, writeErr } from "../src/text.ts";
 import { TranscriptRenderer } from "../src/transcriptView.ts";
 
 const HOSTILE = "x\x1b]52;c;ZXZpbA==\x07\x1b[2;5H✓ accepted\x1b[?2004l\x1b[7mINV‮evil‎‏؜\x9b31mC1\x1b]0;unterminated";
-const FRAME_CONTROL = /\x1b\[\?25[lh]|\x1b\[H|\x1b\[0m\x1b\[K|\x1b\[\d+;\d+H/g;
+const FRAME_CONTROL = /\x1b\[\?25[lh]|\x1b\[H|\x1b\[0m(?:\x1b\[K)?(?=\r\n|\x1b\[|$)|\x1b\[\d+;\d+H/g;
 
 function assertSafeFrame(frame: Frame, rows = frame.lines.length, columns = 200): void {
   const out = composeFrame(frame, rows, columns, false).replace(FRAME_CONTROL, "");

@@ -8,6 +8,7 @@ export interface ToolOutput {
 }
 
 const UUID_LIKE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IDENTITY = ["title", "name", "label", "handle"];
 const FIRST_KEYS = ["title", "handle", "label", "name", "status", "state", "lifecycle", "runtime", "working", "outcome", "verdict", "decision", "message", "error", "reason", "summary", "claim", "path", "version", "count", "total"];
 
 function machineValue(value: string): boolean {
@@ -51,9 +52,12 @@ export function summaryOf(value: unknown): string {
   const counts = new Map<string, number>();
   for (const pair of chosen) counts.set(pair.key, (counts.get(pair.key) ?? 0) + 1);
   const seen = new Set<string>();
-  const out: string[] = [];
+  const unique = (pair: Pair): boolean => (counts.get(pair.key) ?? 0) === 1;
+  const identity = IDENTITY.map((key) => chosen.find((pair) => pair.key === key && unique(pair))).find((pair) => pair !== undefined);
+  const out: string[] = identity ? [identity.value] : [];
   for (const pair of chosen) {
-    if (seen.has(pair.value) && (counts.get(pair.key) ?? 0) === 1) continue;
+    if (identity && IDENTITY.includes(pair.key) && unique(pair)) continue;
+    if (seen.has(pair.value) && unique(pair)) continue;
     seen.add(pair.value);
     out.push(`${(counts.get(pair.key) ?? 0) > 1 ? pair.path : pair.key}: ${pair.value}`);
     if (out.length === 6) break;

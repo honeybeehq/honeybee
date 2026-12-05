@@ -72,13 +72,24 @@ test("the agent speaks once per turn under its name; empty thinking leaves no ma
   assert.deepEqual(plain(view.event({ kind: "message", ts: null, role: "assistant", text: "done" })), ["", "  done"]);
 });
 
+test("tool names read as plain verbs, and long paths keep only their tail", () => {
+  const call = (name: string, input: unknown = {}): string => plain(renderer().event({ kind: "tool_call", ts: null, callId: name, name, input }))[0]!;
+  assert.equal(call("mcp__apiary-kernel__projects_proofDecide", { decision: "accepted" }), "  ▸ decide proof decision: accepted");
+  assert.equal(call("mcp__apiary-kernel__projects_update"), "  ▸ update project");
+  assert.equal(call("mcp__apiary-kernel__bees_send", { message: "hi" }), "  ▸ send to session message: hi");
+  assert.equal(call("mcp__apiary-kernel__bees_list"), "  ▸ list sessions");
+  assert.equal(call("replace_file_content"), "  ▸ replace file content");
+  assert.equal(call("Read", { file_path: "/srv/a/b/c/src/app.ts" }), "  ▸ Read /…/src/app.ts");
+  assert.equal(call("Bash", { command: "cd /srv/data/cells/one/checkout && ls" }), "  $ cd /…/one/checkout && ls");
+});
+
 test("tool output never shows JSON envelopes or escaped newlines", () => {
   const agy = JSON.stringify({ output: "Created At: x\nCompleted At: y\nCommand exited with code 2.\n\nCommand output:\nboom\r\n", exit_code: 2 });
   assert.equal(humanOutput(agy).text, "boom\n");
   assert.equal(humanOutput(agy).exitCode, 2);
   const grep = humanOutput(JSON.stringify({ type: "GrepSearch", stdout: [...Buffer.from("a:1\n")], stderr: [], exit_code: 0, truncated: true }));
   assert.deepEqual([grep.text, grep.exitCode, grep.notes], ["a:1\n", 0, ["truncated"]]);
-  assert.equal(humanOutput(JSON.stringify([{ type: "text", text: '{"beeId":"24dccfe1-5cf9-401f-8eff-9d1ed2bd7716","name":"n","runtime":"booting"}' }])).summary, "name: n · runtime: booting");
+  assert.equal(humanOutput(JSON.stringify([{ type: "text", text: '{"beeId":"24dccfe1-5cf9-401f-8eff-9d1ed2bd7716","name":"n","runtime":"booting"}' }])).summary, "n · runtime: booting");
   assert.match(humanOutput(JSON.stringify({ type: "Error", message: "Permission denied", code: "EACCES" })).text, /message: Permission denied/);
   assert.equal(humanOutput(JSON.stringify({ output: "partial", isError: true })).failed, true);
   const view = renderer();
@@ -95,10 +106,10 @@ test("unwrapping keeps every stream, flag and leftover field reachable", () => {
   const flagged = humanOutput(JSON.stringify({ output: "partial", isError: true, truncated: true }));
   assert.deepEqual([flagged.failed, flagged.notes], [true, ["truncated"]]);
   const nested = humanOutput(JSON.stringify({ type: "Outer", output: JSON.stringify({ type: "Inner", output: JSON.stringify({ name: "worker", status: "running" }), keep: "INNER" }), keep: "OUTER", command: "echo" }));
-  assert.equal(nested.summary, "name: worker · status: running");
+  assert.equal(nested.summary, "worker · status: running");
   assert.match(nested.details!, /OUTER[\s\S]*INNER/);
   assert.equal(humanOutput(JSON.stringify({ source: { name: "a", status: "failed" }, destination: { name: "b", status: "ready" } })).summary, "source.name: a · destination.name: b · source.status: failed · destination.status: ready");
-  assert.equal(humanOutput(JSON.stringify({ bee: { name: "apiary-4e292129b76267e1a46c", title: "Play", handle: "CL.1" }, view: { lifecycle: "active" } })).summary, "title: Play · handle: CL.1 · lifecycle: active");
+  assert.equal(humanOutput(JSON.stringify({ bee: { name: "apiary-4e292129b76267e1a46c", title: "Play", handle: "CL.1" }, view: { lifecycle: "active" } })).summary, "Play · lifecycle: active");
   const nestedFail = humanOutput(JSON.stringify({ type: "Bash", output: JSON.stringify({ exit_code: 0, output: "inner completed" }), exit_code: 2 }));
   assert.equal(nestedFail.exitCode, 2);
   assert.match(nestedFail.details!, /exit_code: 0/);

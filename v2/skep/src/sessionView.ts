@@ -80,7 +80,7 @@ export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows
   const fixed = top.length + 1 + chrome.composer.length + 1;
   const stripRoom = Math.max(1, rows - fixed - MIN_BODY_ROWS);
   const strips = chrome.strips.length > stripRoom ? [line("  … more above · /help", "dim"), ...chrome.strips.slice(-(stripRoom - 1))] : chrome.strips;
-  const bottom: Line[] = [...strips, [ownSpan("───", "dim")], ...chrome.composer, line(chrome.hint, "dim")];
+  const bottom: Line[] = [...strips, [ownSpan("─".repeat(Math.max(4, columns)), "dim")], ...chrome.composer, line(chrome.hint, "dim")];
   const room = Math.max(1, rows - top.length - bottom.length);
   const end = Math.max(Math.min(body.lines.length, room), body.lines.length - body.scroll);
   const start = Math.max(0, end - room);

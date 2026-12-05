@@ -89,7 +89,28 @@ function inputSummary(input: unknown, max: number, nameOf: NameOf): string {
 function tidy(text: string): string {
   const home = process.env.HOME;
   const homed = home && home.length > 1 ? text.split(`${home}/`).join("~/") : text;
-  return homed.replace(/-[0-9a-f]{12,}(?:-[0-9a-f]{12,})*(?![0-9a-zA-Z])/g, "-…");
+  return homed.replace(/-[0-9a-f]{12,}(?:-[0-9a-f]{12,})*(?![0-9a-zA-Z])/g, "-…").replace(/(~|(?<![\w.~])(?=\/))((?:\/[^\s/;:'"&|<>()$=]+){5,})/g, (_, root: string, rest: string) => {
+    const tail = rest.split("/").slice(-2).map((part) => (part.length > 24 ? `${part.slice(0, 23)}…` : part));
+    return `${root}/…/${tail.join("/")}`;
+  });
+}
+
+const VERBS = new Set(["add", "answer", "archive", "ask", "attach", "cancel", "close", "comment", "copy", "create", "decide", "delete", "edit", "export", "fetch", "find", "get", "grep", "import", "list", "mark", "move", "open", "post", "read", "remove", "replace", "run", "schedule", "search", "send", "set", "spawn", "start", "stop", "submit", "update", "view", "wait", "write"]);
+const NOUNS: Readonly<Record<string, string>> = { bee: "session", bees: "sessions" };
+
+function phrase(name: string): string {
+  if (!/^[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+$/.test(name)) return name;
+  const words = (text: string): string[] => text.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[\s_]+/).filter(Boolean);
+  const [head, ...rest] = name.split("_");
+  const action = rest.length === 1 ? words(rest[0]!) : [];
+  if (action.length > 1 || (action.length === 1 && VERBS.has(action[0]!))) {
+    const verb = VERBS.has(action.at(-1)!) && !VERBS.has(action[0]!) ? action.at(-1)! : action[0]!;
+    const object = action.filter((word, index) => !(word === verb && (index === 0 || index === action.length - 1)));
+    const many = head!.toLowerCase();
+    const noun = verb === "list" ? NOUNS[many] ?? many : NOUNS[many.replace(/s$/, "")] ?? many.replace(/s$/, "");
+    return [verb === "send" ? "send to" : verb, ...(object.length > 0 ? object : [noun])].join(" ");
+  }
+  return words(name).join(" ");
 }
 
 function bodyLines(text: string): string[] {
@@ -402,7 +423,7 @@ export class TranscriptRenderer {
           const options = Object.fromEntries(Object.entries(event.input as Record<string, unknown>).filter(([key]) => !["command", "CommandLine", "cmd"].includes(key)));
           if (this.options.expanded && Object.keys(options).length > 0) out.push(...this.block(prettyLines(options).join("\n"), "      ", Infinity, "dim", "head", undefined, true));
         } else {
-          const tool = label || name(event.name, "tool", width - 4);
+          const tool = label ? phrase(label) : name(event.name, "tool", width - 4);
           out.push(line(`  ▸ ${tool} ${inputSummary(event.input, width - cellWidth(tool) - 6, this.nameOf)}`.trimEnd(), "dim"));
           if (this.options.expanded && event.input !== null && event.input !== undefined) out.push(...this.block(typeof event.input === "object" ? prettyLines(event.input).join("\n") : String(event.input), "      ", Infinity, "dim", "head", undefined, true));
         }
@@ -411,7 +432,7 @@ export class TranscriptRenderer {
         return out;
       }
       case "tool_result": {
-        const tool = this.calls.has(event.callId) ? "" : shortLabel(event.name, null);
+        const tool = this.calls.has(event.callId) ? "" : phrase(shortLabel(event.name, null));
         const human = humanOutput(typeof event.output === "string" ? event.output : "");
         const output = human.text;
         const count = bodyLines(output).length;
