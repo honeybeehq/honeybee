@@ -72,7 +72,7 @@ export class Switcher {
     out.push(filterLine(this.query, `${matches.length} of ${entries.length}`), []);
     const table = tableColumns(matches);
     out.push(tableHeader(table));
-    if (matches.length === 0) out.push(line("  No session matches. Backspace widens it, Esc closes.", "dim"));
+    if (matches.length === 0) out.push(line("  No session matches. Backspace widens it, Esc closes."));
     const room = Math.max(1, rows - out.length - 2);
     const selected = Math.min(this.selected, Math.max(0, matches.length - 1));
     const top = Math.max(0, Math.min(selected - Math.floor(room / 2), matches.length - room));

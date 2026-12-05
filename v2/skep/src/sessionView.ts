@@ -34,10 +34,10 @@ export const SESSION_KEYS: KeyHelp = [
 export const SESSION_COMMANDS: KeyHelp = [
   ["/new [message]", "start a new session like this one"],
   ["/question", "show the open question in full"],
-  ["/answer #n", "pick option n, or /answer <words>"],
-  ["/cancel #", "cancel a queued message"],
-  ["/resend n", "try send n again when it was not confirmed"],
-  ["/take n", "put unconfirmed send n back in the composer"],
+  ["/answer #<n>", "pick option n, or /answer <words>"],
+  ["/cancel <n>", "cancel queued message n"],
+  ["/resend <n>", "try send n again when it was not confirmed"],
+  ["/take <n>", "put unconfirmed send n back in the composer"],
   ["/stop, /archive", "stop or archive the session (type it twice)"],
   ["/revive", "start a stopped session again"],
   ["/mouse", "wheel off, so a plain drag selects text"],
@@ -49,11 +49,11 @@ export function keyText(keys: KeyHelp): string[] {
 }
 
 export function keyLines(keys: KeyHelp): Line[] {
-  return keys.map(([key, text]) => [span(`  ${padCells(key, KEY_COLUMN)}`), span(text, "dim")]);
+  return keys.map(([key, text]) => line(`  ${padCells(key, KEY_COLUMN)}${text}`));
 }
 
 export function sessionHelp(): Line[] {
-  return [[], line("Keys", "title"), ...keyLines(SESSION_KEYS), [], line("Commands", "title"), ...keyLines(SESSION_COMMANDS)];
+  return [line("Keys", "title"), ...keyLines(SESSION_KEYS), [], line("Commands", "title"), ...keyLines(SESSION_COMMANDS)];
 }
 
 export interface SessionChrome {
@@ -76,7 +76,7 @@ export interface TranscriptWindow {
 export const MIN_BODY_ROWS = 3;
 
 export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows: number, columns = 80): Frame {
-  const top: Line[] = [[span(chrome.title, "title"), span("  "), chrome.state], ...chrome.banners.flatMap((banner) => wrapText(banner, columns).map((text) => line(text, "yellow")))];
+  const top: Line[] = [[span(chrome.title, "title"), span("  "), chrome.state], ...chrome.banners.flatMap((banner) => wrapText(banner, columns).map((text) => line(text, "yellow"))), []];
   const fixed = top.length + 1 + chrome.composer.length + 1;
   const stripRoom = Math.max(1, rows - fixed - MIN_BODY_ROWS);
   const strips = chrome.strips.length > stripRoom ? [line("  … more above · /help", "dim"), ...chrome.strips.slice(-(stripRoom - 1))] : chrome.strips;

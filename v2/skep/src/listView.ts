@@ -123,7 +123,7 @@ export function tableRow(entry: RosterEntry, columns: Columns, now: number, sele
     span(name, selected ? "bold" : undefined),
     span(padCells(tag, columns.name - cellWidth(name)), selected ? undefined : "dim"),
     span(`  ${padCells(shown(entry.agent), columns.agent)}  ${age}  `, selected ? undefined : "dim"),
-    span(why, selected || asked ? undefined : "dim"),
+    span(why),
   ];
 }
 
@@ -162,11 +162,11 @@ export function listFrame(model: ListModel, rows: number, columns: number): Fram
     const index = top + offset;
     out.push(tableRow(entry, table, model.now, index === model.selected, index < 9 ? `${index + 1}` : ""));
   });
-  if (model.entries.length === 0) out.push(line(model.filter ? "  No session matches. Esc clears the filter." : model.total.length === 0 ? "  No active sessions." : `  No sessions in ${TAB_NAMES[model.tab]}. Tab switches the view.`, "dim"));
+  if (model.entries.length === 0) out.push(line(model.filter ? "  No session matches. Esc clears the filter." : model.total.length === 0 ? "  No active sessions." : `  No sessions in ${TAB_NAMES[model.tab]}. Tab switches the view.`));
   while (out.length < rows - 1) out.push([]);
   out.length = rows - 1;
   const hint = model.filter !== null
-    ? ["type to filter", "↑/↓ choose", "Enter open", "Esc clears"]
+    ? ["type to filter", "↑/↓ choose", "Enter open", "Esc clear"]
     : ["↑/↓ choose", "Enter open", "/ filter", "Tab view", "Ctrl-N needs you", "n new", "? keys", "q quit", "1-9 open"];
   out.push(line(model.note ?? fitHint(hint, columns), "dim"));
   return { lines: out, cursor };

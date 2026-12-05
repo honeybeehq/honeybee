@@ -8,6 +8,7 @@ import { CLIENT_NAME } from "./name.ts";
 import { line, span, type Frame, type Line } from "./term.ts";
 import { cellWidth, sanitizeText } from "./text.ts";
 import { wrapText } from "./transcriptView.ts";
+import { fitHint } from "./sessionView.ts";
 
 /** What a new session starts from: the session it was asked for next to, else the last one skep started. */
 export interface SessionSource {
@@ -305,7 +306,7 @@ export function formFrame(form: NewSessionForm, banners: readonly string[], rows
   const room = Math.max(8, columns - labelWidth - 3);
   for (const field of FIELDS) {
     const focused = form.focus === field;
-    const label = span(`${focused ? "›" : " "} ${LABELS[field].padEnd(labelWidth - 2)}`, focused ? "cyan" : "dim");
+    const label = span(`${focused ? "›" : " "} ${LABELS[field].padEnd(labelWidth - 2)}`, focused ? "cyan" : undefined);
     if (field === "harness") {
       const list = form.harnesses.map((harness) => span(harness, harness === form.agent ? (focused ? "you" : "bold") : "dim"));
       out.push([label, span(" "), ...list.flatMap((part, index) => index === 0 ? [part] : [span(" · ", "dim"), part])]);
@@ -334,6 +335,6 @@ export function formFrame(form: NewSessionForm, banners: readonly string[], rows
   if (form.status) for (const text of wrapText(form.status, columns)) out.push(line(text, form.busy ? "dim" : "yellow"));
   while (out.length < rows - 1) out.push([]);
   out.length = rows - 1;
-  out.push(line(form.busy ? "Starting the session…" : "Enter start · Tab/↑/↓ field · ←/→ agent · Alt-Enter new line · Esc cancel", "dim"));
+  out.push(line(form.busy ? "Starting the session…" : fitHint(["Enter start", "Tab/↑/↓ field", "←/→ agent", "Alt-Enter new line", "Esc cancel"], columns), "dim"));
   return { lines: out, cursor: form.busy ? null : cursor };
 }

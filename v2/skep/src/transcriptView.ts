@@ -449,7 +449,7 @@ export class TranscriptRenderer {
         } else {
           const summary = human.summary !== undefined && human.summary.length > 0 && !this.options.expanded ? tidy(human.summary) : "";
           const said = [tool, ...(human.notes ?? []), summary || (count > 0 ? `${count} line${count === 1 ? "" : "s"}` : "")].filter(Boolean).join(" · ") || (exit === 0 ? "exit 0" : "done");
-          out.push(line(`    ✓ ${oneLine(said, width - 6 - cellWidth(images))}${images}`, "dim"));
+          out.push([span("    ✓ ", "dim"), span(oneLine(said, width - 6 - cellWidth(images)), summary ? undefined : "dim"), ...(images ? [span(images, "dim")] : [])]);
           if (!summary) out.push(...this.block(output, OUTPUT, PREVIEW_LINES), ...details);
         }
         this.step();
