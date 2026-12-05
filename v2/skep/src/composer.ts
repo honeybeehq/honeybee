@@ -287,7 +287,7 @@ export class Composer {
       const query = before.slice(1).toLowerCase();
       if (this.dismissed === before) return null;
       const items = COMMANDS.filter((command) => command.name.startsWith(query))
-        .concat(COMMANDS.filter((command) => !command.name.startsWith(query) && query.length > 0 && command.name.includes(query)))
+        .concat(COMMANDS.filter((command) => !command.name.startsWith(query) && query.length > 1 && command.name.includes(query)))
         .map((command) => ({ label: `/${command.name}`, insert: `/${command.name}${command.args ? " " : ""}`, detail: command.args ? `${command.args} · ${command.summary}` : command.summary, done: command.args === "" }));
       if (items.length === 0) return null;
       return { kind: "command", query, items, selected: Math.min(this.pick, items.length - 1) };

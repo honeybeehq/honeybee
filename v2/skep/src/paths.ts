@@ -26,7 +26,7 @@ export class PathIndex {
     }
     const shown = hit.entries.filter((entry) => (base.startsWith(".") || !entry.name.startsWith(".")) && (base.length > 0 || !SKIP.has(entry.name)));
     const starts = shown.filter((entry) => entry.name.toLowerCase().startsWith(base));
-    const inside = base.length > 0 ? shown.filter((entry) => !entry.name.toLowerCase().startsWith(base) && entry.name.toLowerCase().includes(base)) : [];
+    const inside = base.length > 1 ? shown.filter((entry) => !entry.name.toLowerCase().startsWith(base) && entry.name.toLowerCase().includes(base)) : [];
     return [...starts, ...inside];
   }
 }
