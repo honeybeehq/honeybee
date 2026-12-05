@@ -85,7 +85,7 @@ function hints(composer: Composer, info: CardInfo, rows: number, completion: Com
   }
   const paste = composer.chips().some((label) => composer.chip(label)?.kind === "paste");
   const send = composer.urgency === "now" ? "Enter interrupts and sends" : composer.urgency === "idle" ? "Enter queues it for idle" : info.working ? "Enter queues it" : "Enter send";
-  if (paste) return words(send, "Ctrl-X Ctrl-O opens the paste", "Backspace removes a chip");
+  if (paste) return words(send, "Ctrl-X Ctrl-O opens it", "Backspace removes it");
   if (rows > 1) return words(send, "Alt-Enter new line", "Ctrl-X Ctrl-E editor", "Ctrl-Z undo");
   if (composer.historySize >= 3) return words(send, "Tab urgency");
   return words(send, "Alt-Enter new line", "Tab urgency", "Ctrl-C clear");
@@ -120,7 +120,7 @@ export function composerCard(composer: Composer, width: number, info: CardInfo):
     const pad = Math.max(0, room - cellWidth(row.text));
     return [side, span(" "), ...text, span(" ".repeat(pad + 1)), side];
   });
-  if (composer.empty) body[0] = [side, span(" "), span(padCells(placeholder(composer, info), room), "dim"), span(" "), side];
+  if (composer.empty) body[0] = [side, span("  "), span(padCells(placeholder(composer, info), room - 1), "dim"), span(" "), side];
   const spec = composer.command;
   if (spec && spec.args && /^\/\S+\s$/.test(composer.text) && composer.cursor === composer.text.length && caret.row - first < body.length) {
     const used = cellWidth(rows[caret.row]!.text);
@@ -181,15 +181,21 @@ export function completionCard(completion: Completion, width: number, caretCol: 
     const args = argsWidth > 0 && rest > argsWidth + 2 ? `  ${padCells(item.args, argsWidth)}` : "";
     rest -= cellWidth(args);
     const summary = item.summary && rest > 5 ? `  ${padCells(clipCells(item.summary, rest - 2), rest - 2)}` : " ".repeat(rest);
-    out.push([
-      indent,
-      ownSpan("│ ", "dim"),
-      span(selected ? "› " : "  ", selected ? "you" : undefined),
-      span(padCells(item.label, labelWidth), selected ? "bold" : undefined),
-      span(args, selected ? undefined : "dim"),
-      span(summary, "dim"),
-      ownSpan(" │", "dim"),
-    ]);
+    const typed = completion.kind === "command" ? completion.query.length + 1 : item.label.lastIndexOf("/") + 1;
+    const matched = item.label.toLowerCase().startsWith(completion.kind === "command" ? `/${completion.query.toLowerCase()}` : item.label.slice(0, typed).toLowerCase()) ? Math.min(typed, item.label.length) : 0;
+    const label = padCells(item.label, labelWidth);
+    out.push(selected
+      ? [indent, ownSpan("│", "dim"), span(` › ${label}${args}${summary} `, "inverse"), ownSpan("│", "dim")]
+      : [
+        indent,
+        ownSpan("│ ", "dim"),
+        span("  "),
+        span(label.slice(0, matched), "bold"),
+        span(label.slice(matched)),
+        span(args, "dim"),
+        span(summary, "dim"),
+        ownSpan(" │", "dim"),
+      ]);
   });
   out.push([indent, ...border([], [], boxWidth, ["╰", "╯"], "dim")]);
   return out;
@@ -203,7 +209,7 @@ export function chipSpans(text: string, chips: readonly string[], styleOf: (labe
   for (const match of text.matchAll(pattern)) {
     if (match.index > at) out.push(span(text.slice(at, match.index)));
     const style = styleOf(match[0]);
-    out.push(span("[", "dim"), span(match[0].slice(1, -1), style), span("]", "dim"));
+    out.push(span(match[0], style));
     at = match.index + match[0].length;
   }
   if (at < text.length || out.length === 0) out.push(span(text.slice(at)));
