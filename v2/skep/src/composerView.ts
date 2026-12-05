@@ -85,7 +85,7 @@ function hints(composer: Composer, info: CardInfo, rows: number, completion: Com
   }
   const paste = composer.chips().some((label) => composer.chip(label)?.kind === "paste");
   const send = composer.urgency === "now" ? "Enter interrupts and sends" : composer.urgency === "idle" ? "Enter queues it for idle" : info.working ? "Enter queues it" : "Enter send";
-  if (paste) return words(send, "Ctrl-X Ctrl-O opens the paste", "⌫ removes a chip");
+  if (paste) return words(send, "Ctrl-X Ctrl-O opens the paste", "Backspace removes a chip");
   if (rows > 1) return words(send, "Alt-Enter new line", "Ctrl-X Ctrl-E editor", "Ctrl-Z undo");
   if (composer.historySize >= 3) return words(send, "Tab urgency");
   return words(send, "Alt-Enter new line", "Tab urgency", "Ctrl-C clear");
@@ -139,12 +139,20 @@ export function composerCard(composer: Composer, width: number, info: CardInfo):
   const topRight = first > 0 ? [span(`↑ ${first} more`, "dim")] : [];
   const top = border(topLeft, topRight, width, ["╭", "╮"], style);
   const completion = composer.completion();
-  const ackShort = info.ack && !composer.empty ? span(clipCells(info.ack.text, Math.max(12, Math.min(48, Math.floor(width * 0.42)))), "dim") : null;
+  const ackShort = info.ack && !composer.empty ? span(clipQuoted(info.ack.text, Math.max(16, Math.min(48, Math.floor(width * 0.42)))), "dim") : null;
   const bottomRight = below > 0 ? [span(`↓ ${below} more`, "dim")] : [ackShort ?? span("/help", "dim")];
   const bottomLeftRoom = Math.max(0, width - 6 - lineWidth(bottomRight) - 3);
   const bottom = border(fitSpans(hints(composer, info, rows.length, completion), bottomLeftRoom), bottomRight, width, ["╰", "╯"], style);
   const popup = completion ? completionCard(completion, width, caret.col + CARD_INSET, Math.max(3, Math.min(COMPLETION_SHOWN, Math.floor(info.screenRows / 5)))) : [];
   return { lines: [top, ...body, bottom], cursor: { row: 1 + caret.row - first, col: CARD_INSET + caret.col }, popup };
+}
+
+export function clipQuoted(text: string, room: number): string {
+  if (cellWidth(text) <= room) return text;
+  const quoted = /^(.*?“)(.*)(”.*)$/.exec(text);
+  if (!quoted) return clipCells(text, room);
+  const [, head = "", inner = "", tail = ""] = quoted;
+  return `${head}${clipCells(inner, Math.max(2, room - cellWidth(head) - cellWidth(tail)))}${tail}`;
 }
 
 export function completionCard(completion: Completion, width: number, caretCol: number, limit = COMPLETION_SHOWN): Line[] {
@@ -194,7 +202,8 @@ export function chipSpans(text: string, chips: readonly string[], styleOf: (labe
   let at = 0;
   for (const match of text.matchAll(pattern)) {
     if (match.index > at) out.push(span(text.slice(at, match.index)));
-    out.push(span(match[0], styleOf(match[0])));
+    const style = styleOf(match[0]);
+    out.push(span("[", "dim"), span(match[0].slice(1, -1), style), span("]", "dim"));
     at = match.index + match[0].length;
   }
   if (at < text.length || out.length === 0) out.push(span(text.slice(at)));
