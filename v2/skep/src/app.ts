@@ -661,7 +661,8 @@ export class App {
     if (session.overlay?.question && session.overlay.question.id !== question?.id) strips.push(line("  The question in this view is no longer open. Esc closes it.", "warn"));
     if (session.answerBinding && session.answerBinding !== "none" && session.composer.isCommand) strips.push(line(`  this answer is for: “${flat(session.answerBinding.text, width - 24)}”`, "cyan"));
     const asking = view?.view.working ? session.asking : null;
-    strips.push(...queueStrip(session.pending, session.pendingMore, width));
+    const queued = queueStrip(session.pending, session.pendingMore, width);
+    if (queued.length > 0) strips.push([], ...queued);
     const ack = this.ackRecord(session);
     strips.push(...this.actLines(session, ack));
     if (session.status) strips.push(...lines(wrapText(session.status, width)));
@@ -690,7 +691,6 @@ export class App {
       composer: composer.lines,
       composerCursor: composer.cursor,
       hint: null,
-      popup: session.overlay ? [] : composer.popup,
     }, body, this.screen.rows, width);
   }
 

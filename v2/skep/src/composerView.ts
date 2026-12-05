@@ -17,7 +17,6 @@ export interface CardInfo {
 export interface Card {
   lines: Line[];
   cursor: { row: number; col: number };
-  popup: Line[];
 }
 
 export const CARD_INSET = 2;
@@ -79,7 +78,7 @@ function hints(composer: Composer, info: CardInfo, rows: number, completion: Com
     return spec ? [span(spec.summary, "dim"), span(" · Enter runs", "dim")] : words("Enter runs the command", "// sends a line that starts with /");
   }
   const recall = composer.recalling;
-  if (recall) return words("↑↓ earlier, later", "Enter sends it again", "edit to change it");
+  if (recall) return info.wide ? words("↑↓ earlier, later", "Enter sends it again", "edit to change it") : words("↑↓ earlier, later", "Enter resends");
   if (composer.empty) {
     if (info.ack) return [info.ack];
     return words("/ commands", "@ files", ...(composer.historySize > 0 ? ["↑ earlier"] : []), "Tab urgency", `Esc ${info.leave}`);
@@ -139,12 +138,12 @@ export function composerCard(composer: Composer, width: number, info: CardInfo):
   const topRight = first > 0 ? [span(`↑ ${first} more`, "dim")] : [];
   const top = border(topLeft, topRight, width, ["╭", "╮"], style);
   const completion = composer.completion();
-  const ackShort = info.ack && !composer.empty && !(recall && width < 100) ? span(clipQuoted(info.ack.text, Math.max(16, Math.min(48, Math.floor(width * 0.42)))), "dim") : null;
+  const ackShort = info.ack && !composer.empty ? span(clipQuoted(info.ack.text, Math.max(16, Math.min(48, Math.floor(width * 0.42)))), "dim") : null;
   const bottomRight = below > 0 ? [span(`↓ ${below} more`, "dim")] : [ackShort ?? span("/help", "dim")];
   const bottomLeftRoom = Math.max(0, width - 6 - lineWidth(bottomRight) - 3);
   const bottom = border(fitSpans(hints(composer, info, rows.length, completion), bottomLeftRoom), bottomRight, width, ["╰", "╯"], style);
-  const popup = completion ? completionCard(completion, width, caret.col + CARD_INSET, Math.max(3, Math.min(COMPLETION_SHOWN, Math.floor(info.screenRows / 5)))) : [];
-  return { lines: [top, ...body, bottom], cursor: { row: 1 + caret.row - first, col: CARD_INSET + caret.col }, popup };
+  const list = completion ? completionRows(completion, width, Math.max(3, Math.min(COMPLETION_SHOWN, Math.floor(info.screenRows / 5))), style) : [];
+  return { lines: [top, ...list, ...body, bottom], cursor: { row: 1 + list.length + caret.row - first, col: CARD_INSET + caret.col } };
 }
 
 export function clipQuoted(text: string, room: number): string {
@@ -155,49 +154,51 @@ export function clipQuoted(text: string, room: number): string {
   return `${head}${clipCells(inner, Math.max(2, room - cellWidth(head) - cellWidth(tail)))}${tail}`;
 }
 
-export function completionCard(completion: Completion, width: number, caretCol: number, limit = COMPLETION_SHOWN): Line[] {
+export function completionRows(completion: Completion, width: number, limit: number, style: Style): Line[] {
   const count = completion.items.length;
   const shown = Math.min(limit, count);
   const start = Math.max(0, Math.min(completion.selected - shown + 1, count - shown));
+  const room = Math.max(4, width - 4);
   const items = completion.items.slice(start, start + shown).map((item) => {
     const cut = item.detail.indexOf(" · ");
     return { ...item, args: cut === -1 ? "" : item.detail.slice(0, cut), summary: cut === -1 ? item.detail : item.detail.slice(cut + 3) };
   });
   const labelWidth = Math.max(...items.map((item) => cellWidth(item.label)));
   const argsWidth = Math.max(0, ...items.map((item) => cellWidth(item.args)));
-  const summaryWidth = Math.max(0, ...items.map((item) => cellWidth(item.summary)));
-  const want = 4 + 2 + labelWidth + (argsWidth > 0 ? 2 + argsWidth : 0) + (summaryWidth > 0 ? 2 + summaryWidth : 0);
-  const boxWidth = Math.min(width, Math.max(24, want));
-  const inner = boxWidth - 4;
-  const anchor = completion.kind === "path" ? caretCol - completion.query.length - 1 - CARD_INSET : 0;
-  const left = Math.max(0, Math.min(anchor, width - boxWidth));
-  const indent = ownSpan(" ".repeat(left));
+  const side = ownSpan("│", style);
+  const needle = (completion.kind === "command" ? `/${completion.query}` : `@${completion.query}`).toLowerCase();
+  const rows: Line[] = items.map((item, index) => {
+    const selected = start + index === completion.selected;
+    const label = padCells(item.label, labelWidth);
+    let at = label.toLowerCase().indexOf(needle);
+    let size = needle.length;
+    if (at === -1 && completion.query.length > 1) {
+      const tail = completion.query.slice(completion.query.lastIndexOf("/") + 1).toLowerCase();
+      at = tail ? label.toLowerCase().indexOf(tail, label.lastIndexOf("/") + 1) : -1;
+      size = tail.length;
+    }
+    const lead = at > 0 ? label.slice(0, at) : at === 0 ? "" : label;
+    const hit = at >= 0 ? label.slice(at, at + size) : "";
+    const rest = at >= 0 ? label.slice(at + size) : "";
+    let left = Math.max(0, room - 2 - labelWidth);
+    const args = argsWidth > 0 && left > argsWidth + 2 ? `  ${padCells(item.args, argsWidth)}` : "";
+    left -= cellWidth(args);
+    const summary = item.summary && left > 5 ? `  ${padCells(clipCells(item.summary, left - 2), left - 2)}` : " ".repeat(left);
+    return [
+      side,
+      span(selected ? " › " : "   ", selected ? "pick" : undefined),
+      span(lead, selected ? "pick" : undefined),
+      span(hit, selected ? "pick" : "bold"),
+      span(rest, selected ? "pick" : undefined),
+      span(args, selected ? "cyan" : "dim"),
+      span(summary, selected ? undefined : "dim"),
+      span(" "),
+      side,
+    ];
+  });
   const title = completion.kind === "command" ? "commands" : "files";
   const more = count > shown ? `${completion.selected + 1} of ${count}` : "";
-  const out: Line[] = [[indent, ...border([span(title, "dim")], more ? [span(more, "dim")] : [], boxWidth, ["╭", "╮"], "dim")]];
-  items.forEach((item, index) => {
-    const selected = start + index === completion.selected;
-    let rest = Math.max(0, inner - 2 - labelWidth);
-    const args = argsWidth > 0 && rest > argsWidth + 2 ? `  ${padCells(item.args, argsWidth)}` : "";
-    rest -= cellWidth(args);
-    const summary = item.summary && rest > 5 ? `  ${padCells(clipCells(item.summary, rest - 2), rest - 2)}` : " ".repeat(rest);
-    const typed = completion.kind === "command" ? completion.query.length + 1 : item.label.lastIndexOf("/") + 1;
-    const matched = item.label.toLowerCase().startsWith(completion.kind === "command" ? `/${completion.query.toLowerCase()}` : item.label.slice(0, typed).toLowerCase()) ? Math.min(typed, item.label.length) : 0;
-    const label = padCells(item.label, labelWidth);
-    out.push(selected
-      ? [indent, ownSpan("│", "dim"), span(` › ${label}`, "pick"), span(args, "pick"), span(`${summary} `, "pick"), ownSpan("│", "dim")]
-      : [
-        indent,
-        ownSpan("│ ", "dim"),
-        span("  "),
-        span(label.slice(0, matched), "bold"),
-        span(label.slice(matched)),
-        span(args, "dim"),
-        span(summary, "dim"),
-        ownSpan(" │", "dim"),
-      ]);
-  });
-  return out;
+  return [...rows, border([span(title, "dim"), ...(more ? [span(` · ${more}`, "dim")] : [])], [], width, ["├", "┤"], style)];
 }
 
 export function chipSpans(text: string, chips: readonly string[], styleOf: (label: string) => Style = () => "chip"): Line {

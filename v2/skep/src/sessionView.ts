@@ -79,7 +79,6 @@ export interface SessionChrome {
   composer: Line[];
   composerCursor: { row: number; col: number } | null;
   hint: string | null;
-  popup?: Line[];
 }
 
 export interface TranscriptWindow {
@@ -98,8 +97,7 @@ export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows
   const fixed = top.length + (ruled ? 2 : 0) + chrome.composer.length;
   const stripRoom = Math.max(1, rows - fixed - MIN_BODY_ROWS);
   const strips = chrome.strips.length > stripRoom ? [line("  … more above · /help", "dim"), ...chrome.strips.slice(-(stripRoom - 1))] : chrome.strips;
-  const popup = chrome.popup ?? [];
-  const bottom: Line[] = [...strips, ...(ruled ? [[ownSpan("─".repeat(Math.max(4, columns)), "dim")]] : []), ...popup, ...chrome.composer, ...(ruled ? [line(chrome.hint!, "dim")] : [])];
+  const bottom: Line[] = [...strips, ...(ruled ? [[ownSpan("─".repeat(Math.max(4, columns)), "dim")]] : []), ...chrome.composer, ...(ruled ? [line(chrome.hint!, "dim")] : [])];
   const room = Math.max(1, rows - top.length - bottom.length);
   const end = Math.max(Math.min(body.lines.length, room), body.lines.length - body.scroll);
   const start = Math.max(0, end - room);
@@ -107,7 +105,7 @@ export function sessionFrame(chrome: SessionChrome, body: TranscriptWindow, rows
   const out: Line[] = [...top];
   const marker = body.more === "older" ? "  ↑ PgUp for earlier history" : body.more === "start" ? "  — start of this session —" : "";
   const finish = (): Frame => {
-    const composerRow = out.length + strips.length + (ruled ? 1 : 0) + popup.length;
+    const composerRow = out.length + strips.length + (ruled ? 1 : 0);
     out.push(...bottom);
     return { lines: out, cursor: chrome.composerCursor ? { row: composerRow + chrome.composerCursor.row, col: chrome.composerCursor.col } : null };
   };
