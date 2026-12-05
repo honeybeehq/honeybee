@@ -129,15 +129,15 @@ export function composerCard(composer: Composer, width: number, info: CardInfo):
   }
   const recall = composer.recalling;
   const urgency = composer.urgency === "now" ? span("now · interrupts", "warn") : composer.urgency === "idle" ? span("when idle", "yellow") : null;
+  const completion = composer.completion();
   const topLeft = join([
     info.state ?? span(info.name),
-    composer.isCommand ? span("command", "cyan") : urgency,
+    completion ? span(completion.kind === "command" ? `commands${completion.items.length > 1 ? ` · ${completion.selected + 1} of ${completion.items.length}` : ""}` : `files · ${completion.selected + 1} of ${completion.items.length}`, "cyan") : composer.isCommand ? span("command", "cyan") : urgency,
     info.queued > 0 ? span(`${info.queued} queued`, "dim") : null,
     recall ? span(`earlier send ${recall.index} of ${recall.total}`, "dim") : null,
   ]);
   const topRight = first > 0 ? [span(`↑ ${first} more`, "dim")] : [];
   const top = border(topLeft, topRight, width, ["╭", "╮"], style);
-  const completion = composer.completion();
   const ackShort = info.ack && !composer.empty ? span(clipQuoted(info.ack.text, Math.max(16, Math.min(48, Math.floor(width * 0.42)))), "dim") : null;
   const bottomRight = below > 0 ? [span(`↓ ${below} more`, "dim")] : [ackShort ?? span("/help", "dim")];
   const bottomLeftRoom = Math.max(0, width - 6 - lineWidth(bottomRight) - 3);
@@ -190,15 +190,12 @@ export function completionRows(completion: Completion, width: number, limit: num
       span(lead, selected ? "pick" : undefined),
       span(hit, selected ? "pick" : "bold"),
       span(rest, selected ? "pick" : undefined),
-      span(args, selected ? "cyan" : "dim"),
-      span(summary, selected ? undefined : "dim"),
-      span(" "),
+      span(args, selected ? "pick" : "dim"),
+      span(`${summary} `, selected ? "pick" : "dim"),
       side,
     ];
   });
-  const title = completion.kind === "command" ? "commands" : "files";
-  const more = count > shown ? `${completion.selected + 1} of ${count}` : "";
-  return [...rows, border([span(title, "dim"), ...(more ? [span(` · ${more}`, "dim")] : [])], [], width, ["├", "┤"], style)];
+  return [...rows, border([], [], width, ["├", "┤"], style)];
 }
 
 export function chipSpans(text: string, chips: readonly string[], styleOf: (label: string) => Style = () => "chip"): Line {
