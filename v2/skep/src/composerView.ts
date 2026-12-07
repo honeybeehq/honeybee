@@ -26,15 +26,8 @@ export function composerRows(screenRows: number): number {
 }
 
 function rule(width: number, label: string | null): Line {
-  if (!label || width < cellWidth(label) + 8) return [ownSpan("─".repeat(Math.max(4, width)))];
-  return [ownSpan(`${"─".repeat(width - cellWidth(label) - 4)} `), span(label, "dim"), ownSpan(" ───")];
-}
-
-function placeholder(composer: Composer, info: CardInfo): string {
-  if (composer.urgency === "now") return "Interrupt with a message";
-  if (composer.urgency === "idle") return "Message for when it is idle";
-  if (info.asked) return "Answer with /answer, or reply";
-  return "Message";
+  if (!label || width < cellWidth(label) + 8) return [ownSpan("─".repeat(Math.max(4, width)), "dim")];
+  return [ownSpan(`${"─".repeat(width - cellWidth(label) - 5)} `, "dim"), span(label, "dim"), ownSpan(" ───", "dim")];
 }
 
 function status(composer: Composer, info: CardInfo): Span[] {
@@ -52,8 +45,8 @@ function status(composer: Composer, info: CardInfo): Span[] {
   }
   if (composer.isCommand) add(span("runs as a command · // sends it as a message", "dim"));
   const recall = composer.recalling;
-  if (recall) add(span(`earlier send ${recall.index} of ${recall.total}`, "dim"));
   if (info.state && !info.state.text.endsWith("quiet")) add(info.state);
+  if (recall) add(span(`earlier send ${recall.index} of ${recall.total}`, "dim"));
   if (composer.urgency === "now") add(span("now · interrupts the turn", "warn"));
   if (composer.urgency === "idle") add(span("when idle", "yellow"));
   if (info.queued > 0) add(span(`${info.queued} queued`, "dim"));
@@ -62,7 +55,6 @@ function status(composer: Composer, info: CardInfo): Span[] {
 }
 
 function hint(composer: Composer, rows: number, cap: number): string {
-  if (composer.recalling) return "↑↓ earlier, later";
   if (composer.chips().some((label) => composer.chip(label)?.kind === "paste")) return "Ctrl-X Ctrl-O opens the paste";
   if (rows > cap) return "Ctrl-X Ctrl-E opens your editor";
   if (composer.empty && composer.historySize === 0) return "/ for commands";
@@ -87,8 +79,7 @@ export function composerCard(composer: Composer, width: number, info: CardInfo):
   const shown = rows.slice(first, first + cap);
   const below = rows.length - first - shown.length;
   const prompt = composer.urgency === "now" && !composer.isCommand ? span("› ", "warn") : span("› ", "bold");
-  const body: Line[] = shown.map((row, index) => [index === 0 && first === 0 ? prompt : span("  "), ...chipSpans(row.text, chips)]);
-  if (composer.empty) body[0] = [prompt, span(placeholder(composer, info), "dim")];
+  const body: Line[] = shown.map((row, index) => [index === 0 ? prompt : span("  "), ...chipSpans(row.text, chips)]);
   const spec = composer.command;
   if (spec && spec.args && /^\/\S+\s$/.test(composer.text) && composer.cursor === composer.text.length && caret.row - first < body.length) {
     const used = cellWidth(rows[caret.row]!.text);

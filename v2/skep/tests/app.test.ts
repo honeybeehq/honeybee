@@ -333,7 +333,7 @@ test("7: /question opens the whole question in a scrollable view and the compose
   screen.type("/question", ENTER);
   await tick();
   assert.match(screen.text(), /The open question/);
-  assert.match(lineText(screen.last.lines.at(-3)!), /Answer with \/answer, or reply/);
+  assert.match(lineText(screen.last.lines.at(-1)!), /\? asked you a question/);
   assert.equal(screen.last.lines.length, screen.rows);
   screen.type("\x1b[5~");
   await tick();
