@@ -96,6 +96,25 @@ to take the new credential anyway. This check applies to Cursor accounts and to
 accounts under central credential ownership (see
 [Credential status](#credential-status-and-central-ownership)).
 
+## Renaming an account
+
+```sh
+hive account rename <selector> <label>
+```
+
+`rename` changes only the account's label: the label `hive account list` and
+Apiary show, which also works as a selector. The account id, its home, its vault
+entry and its credentials stay the same, and bees on the account keep running.
+Words after the selector are joined with spaces. The daemon trims the label and
+refuses an empty one, or one longer than 200 characters, with `invalid_request`.
+An unknown selector is `account_not_found`. Renaming to the current label
+changes nothing and reports `unchanged`.
+
+The RPC verb is `account.rename {id, label, idempotencyKey?}`. It returns
+`{account, applied}` and emits the usual `account.put`, so mirrors pick up the
+new label. Daemons that have it advertise the capability `account.rename.v1`.
+Renaming a leased copy changes the label on this node only.
+
 ## Per-harness notes
 
 ### Claude

@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RpcError, type ListResult, type MailboxResult, type SendRpcResult, type SnapshotResult, type SpawnResult, type ViewResult, type WatchFrame } from "../src/protocol.ts";
+import { DAEMON_CAPABILITIES, RpcError, type ListResult, type MailboxResult, type SendRpcResult, type SnapshotResult, type SpawnResult, type ViewResult, type WatchFrame } from "../src/protocol.ts";
 import type {
   AccountAddResult,
   AccountBackfillResult,
@@ -194,6 +194,58 @@ test("rpc.accounts.1: CRUD verbs, typed errors, idempotent add, spawn binding (e
     await waitFor(() => frames.some((f) => f.type === "delta" && f.events.some((e) => e.kind === "account.removed")), "account.removed in the watch stream");
     watch.close();
     client.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.rename: account.rename changes only the label (trimmed, 1..200), refuses typed, replays one key, and streams account.put", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    assert.ok(DAEMON_CAPABILITIES.includes("account.rename.v1"));
+    const client = await daemon.client();
+    const watch = await daemon.client();
+    const frames: WatchFrame[] = [];
+    watch.onEvent = (f: WatchFrame) => frames.push(f);
+    await watch.request("watch");
+    const added = await client.request<AccountAddResult>("account.add", { harness: "stub", label: "new-c42ply", id: "stub-new" });
+    seedVault(dir, "stub", "stub-new", "token.json");
+
+    const renamed = await client.request<AccountUpdateResult>("account.rename", { id: "stub-new", label: "  Work laptop  ", idempotencyKey: "rename-1" });
+    assert.equal(renamed.applied, true);
+    assert.equal(renamed.account.label, "Work laptop", "trimmed");
+    assert.equal(renamed.account.id, added.account.id);
+    assert.equal(renamed.account.homePath, added.account.homePath, "home never moves");
+    assert.equal(renamed.account.status, added.account.status);
+    assert.ok(existsSync(join(dir, "vault", "stub", "stub-new", "token.json")), "vault untouched");
+    const listed = (await client.request<AccountListResult>("account.list")).accounts.find((a) => a.id === "stub-new");
+    assert.equal(listed?.label, "Work laptop");
+
+    // the same key replays the original effect; the same label is a quiet no-op
+    const replay = await client.request<AccountUpdateResult>("account.rename", { id: "stub-new", label: "Work laptop", idempotencyKey: "rename-1" });
+    assert.equal(replay.deduped, true);
+    assert.equal(replay.applied, true);
+    assert.equal((await client.request<AccountUpdateResult>("account.rename", { id: "stub-new", label: "Work laptop" })).applied, false);
+    await rejects(() => client.request("account.pause", { id: "stub-new", idempotencyKey: "rename-1" }), "idempotency_conflict");
+
+    // the new label reaches the fuzzy selector
+    assert.equal((await client.request<AccountGetResult>("account.get", { id: "laptop" })).account.id, "stub-new");
+
+    // refusals change nothing
+    await rejects(() => client.request("account.rename", { id: "stub-new", label: "   " }), "invalid_request");
+    await rejects(() => client.request("account.rename", { id: "stub-new", label: "x".repeat(201) }), "invalid_request");
+    await rejects(() => client.request("account.rename", { id: "stub-new" }), "invalid_request");
+    await rejects(() => client.request("account.rename", { id: "stub-new", label: 7 }), "invalid_request");
+    await rejects(() => client.request("account.rename", { id: "nope", label: "Anything" }), "account_not_found");
+    assert.equal((await client.request<AccountUpdateResult>("account.rename", { id: "stub-new", label: "y".repeat(200) })).account.label.length, 200);
+
+    const puts = () => frames.flatMap((f) => f.type === "delta" ? f.events : []).filter((e) => e.kind === "account.put");
+    await waitFor(() => puts().some((e) => JSON.stringify(e).includes("Work laptop")) ? true : null, "account.put carrying the new label");
+    client.close();
+    watch.close();
   } finally {
     if (daemon) await daemon.stop();
     cleanup();

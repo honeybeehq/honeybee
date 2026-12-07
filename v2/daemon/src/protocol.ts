@@ -360,6 +360,8 @@ export const DAEMON_CAPABILITIES = [
   "roster.read.refs_limit.v1",
   "mail.delivery_id.v1",
   "bee.setEnv.v1",
+  /** `account.rename {id, label}` — trimmed, 1..200 characters; changes only the label (emits `account.put`). */
+  "account.rename.v1",
 ] as const;
 export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number];
 
@@ -709,6 +711,7 @@ export const RPC_VERBS = [
   "account.config.preview",
   "account.config.import",
   "account.remove",
+  "account.rename",
   "account.pause",
   "account.unpause",
   "account.setPenalty",
@@ -1270,8 +1273,15 @@ export interface AccountRemoveResult extends DedupMarkers {
   account: MirrorAccountRow;
 }
 
+/** Longest account label `account.rename` accepts (after trimming). */
+export const ACCOUNT_LABEL_MAX = 200;
+
 /**
  * Account edits accept selectors in `id`; `applied:false` = already in the requested state.
+ *
+ * `account.rename {id, label}` — sets the trimmed label (1..200 characters,
+ * else `invalid_request`); the id, home, vault and credentials never change.
+ * A leased copy is renamed on this node only.
  *
  * `account.pause {id, owner?, ownerId?, force?}` / `account.unpause {id, owner?, ownerId?, force?}`
  * — v33 pause ownership. `owner` is `operator` (default) | `quota` | `lease`;

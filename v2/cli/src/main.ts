@@ -916,7 +916,7 @@ async function cmdSpawn(ctx: CliContext, parsed: Parsed): Promise<number> {
 const ACCOUNT_USAGE =
   "usage: hive account list [--harness h] | get <selector> | add <harness> <label> [--id id] [--home dir] [--penalty n] [--import-existing] | add <harness> --native [label]\n" +
   "       hive account config preview <selector> | config import <selector> [--idempotency-key key]\n" +
-  "       hive account remove <selector> | penalty <selector> <0-100> | ceiling <selector> <1-100|off>\n" +
+  "       hive account remove <selector> | rename <selector> <label> | penalty <selector> <0-100> | ceiling <selector> <1-100|off>\n" +
   "       hive account pin <project|champion> <id> <agy account> | unpin <project|champion> <id> | pins\n" +
   "       hive account pause|unpause <selector> [--by operator|quota|lease] [--owner <id>] [--force]\n" +
   "       hive account login <selector> [--method <id>] [--remote] [--no-wait] [--replace-account] | login-status <selector> | login-cancel <selector>\n" +
@@ -1213,6 +1213,14 @@ async function cmdAccount(ctx: CliContext, parsed: Parsed): Promise<number> {
       if (!id) throw new Error(ACCOUNT_USAGE);
       const r = await withClient(ctx, (c) => c.request<AccountRemoveResult>("account.remove", { id, idempotencyKey: key }));
       emit(ctx, [confirm("ok", "removed", `account ${r.account.id}`, r.deduped)], r, false);
+      return 0;
+    }
+    case "rename": {
+      const [, , id, ...words] = parsed.positional;
+      const label = words.join(" ");
+      if (!id || label.trim().length === 0) throw new Error(ACCOUNT_USAGE);
+      const r = await withClient(ctx, (c) => c.request<AccountUpdateResult>("account.rename", { id, label, idempotencyKey: key }));
+      emit(ctx, [confirm(r.applied ? "ok" : "info", r.applied ? "renamed" : "unchanged", `account ${r.account.id} → ${r.account.label}`, r.deduped)], r, false);
       return 0;
     }
     case "pause":

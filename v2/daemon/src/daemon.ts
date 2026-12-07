@@ -374,6 +374,7 @@ import { BEE_IMPORT_BUNDLE_BYTES_MAX,
   type AccountLimitsResult,
   type AccountResetLimitsResult,
   type AccountListResult,
+  ACCOUNT_LABEL_MAX,
   type AccountRemoveResult,
   type AccountUpdateResult,
   type AccountVerifyResult,
@@ -2668,6 +2669,8 @@ export class HiveDaemon {
         return this.rpcAccountConfigImport(params);
       case "account.remove":
         return this.rpcAccountRemove(params, conn);
+      case "account.rename":
+        return this.withIdempotency(verb, params, () => this.rpcAccountRename(params));
       case "account.pause":
         return this.withIdempotency(verb, params, () => this.rpcAccountPause(params));
       case "account.unpause":
@@ -8282,6 +8285,18 @@ export class HiveDaemon {
     if (by !== "operator" && owner === null) throw new RpcError("invalid_request", `${verb}: a ${by} pause requires ownerId`);
     if (params.force !== undefined && typeof params.force !== "boolean") throw new RpcError("invalid_request", `${verb}: force must be a boolean`);
     return { pause: { by, owner }, force: params.force === true };
+  }
+
+  /** `account.rename {id, label}` — the label only; id, home, vault and credentials stay. */
+  private rpcAccountRename(params: Record<string, unknown>): AccountUpdateResult {
+    const account = this.requireAccount(params);
+    if (typeof params.label !== "string") throw new RpcError("invalid_request", "account.rename: label must be a string");
+    const label = params.label.trim();
+    if (label.length === 0) throw new RpcError("invalid_request", "account.rename: label must not be empty");
+    if (label.length > ACCOUNT_LABEL_MAX) throw new RpcError("invalid_request", `account.rename: label must be at most ${ACCOUNT_LABEL_MAX} characters`);
+    const res = this.mustStore().updateAccountFields(account.id, { label });
+    this.log(`account.rename id=${account.id} applied=${res.applied}`);
+    return { account: this.mirrorAccount(res.account), applied: res.applied };
   }
 
   private rpcAccountPause(params: Record<string, unknown>): AccountUpdateResult {
