@@ -129,6 +129,7 @@ export interface TranscriptFamily {
   createProjector(): TranscriptProjector;
   restoreProjector(state: unknown): TranscriptProjector | undefined;
   repair?(line: string, events: TranscriptProjectedEvent[]): TranscriptProjectedEvent[];
+  openEvents?(state: unknown): TranscriptProjectedEvent[];
 }
 
 export type TranscriptTurnRole = "user" | "assistant" | "tool" | "system";

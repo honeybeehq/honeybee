@@ -854,4 +854,5 @@ export const grokTranscripts: TranscriptFamily = {
   harness: "grok",
   createProjector: () => createGrokProjector(),
   restoreProjector: (state) => isGrokCheckpointState(state) ? createGrokProjector(state) : undefined,
+  openEvents: (state) => isGrokCheckpointState(state) ? createGrokProjector(state).flush() : [],
 };

@@ -8,7 +8,7 @@ import { stubTranscripts } from "./stub.ts";
 import {
   checkpointRecord, restoreStateless, serializeTranscriptCheckpoint, turnsFromProjectedEvent,
   TRANSCRIPT_PROJECTION_VERSION, TRANSCRIPT_PROJECTOR_STATE_VERSION,
-  type TranscriptFamily, type TranscriptProjector, type TranscriptProjectorRestoreResult,
+  type TranscriptFamily, type TranscriptProjectedEvent, type TranscriptProjector, type TranscriptProjectorRestoreResult,
   type TranscriptTurn, type TranscriptTurnStream,
 } from "./transcript.ts";
 
@@ -77,6 +77,11 @@ export function restoreTranscriptProjector(harness: string, checkpoint: unknown)
   }
 }
 // checkpoint-digest:end
+
+export function openTranscriptEvents(projector: TranscriptProjector): TranscriptProjectedEvent[] {
+  const openEvents = familyOf(projector.harness).openEvents;
+  return openEvents ? openEvents(projector.checkpoint().state) : [];
+}
 
 /** Stateful raw-line to readable-turn projection for incremental consumers. */
 export function createTranscriptTurnStream(harness: string): TranscriptTurnStream {

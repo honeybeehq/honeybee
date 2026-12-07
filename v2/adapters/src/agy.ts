@@ -1062,4 +1062,5 @@ export const agyTranscripts: TranscriptFamily = {
   harness: "agy",
   createProjector: () => createAgyProjector(),
   restoreProjector: (state) => isAgyCheckpointState(state) ? createAgyProjector(state) : undefined,
+  openEvents: (state) => isAgyCheckpointState(state) ? createAgyProjector(state).flush() : [],
 };

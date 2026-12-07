@@ -33,6 +33,14 @@ requested harness name, even though their existing projector `harness` reports `
 `harness_mismatch`, `projection_version_mismatch`, `state_version_mismatch`, and
 `state_too_large`. Failure never returns a partially restored projector.
 
+`openTranscriptEvents(projector)` returns the events `flush()` would emit now, for a
+consumer that shows a thought or reply while it is still being written. It reads them
+from a throwaway projector restored from `projector.checkpoint()`, so it emits nothing,
+changes no state and needs no version bump: the line that closes the chunk still
+publishes it, as the first events of that line. Only the Grok and Agy families answer;
+every other family returns none. Each call costs one checkpoint (2.8 ms at the end of a
+12,910-line Agy log), so a live consumer coalesces its reads.
+
 The UTF-8 JSON envelope limit is inclusive at 4 MiB. `checkpoint()` may return a larger
 envelope; consumers can skip persisting it and retain an earlier safe checkpoint.
 Restore rejects oversized envelopes. Envelope and owned state fields are exact.
