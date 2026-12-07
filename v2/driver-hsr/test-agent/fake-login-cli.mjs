@@ -16,6 +16,7 @@
  * env FAKE_CLI_SPLIT_URL=1     print the URL in two chunks 30 ms apart (chunk-boundary test)
  * env FAKE_CLI_CODE            device/user code to print ("Enter this one-time code: XXXX-YYYY")
  * env FAKE_CLI_ANSI=1          wrap output in colors + a spinner redraw (\r) before the URL
+ * env FAKE_CLI_CHUNKS          JSON array of strings written verbatim, one write each, FAKE_CLI_CHUNK_GAP_MS (default 60) apart
  * env FAKE_CLI_PROMPT          code | apikey — ask on stdin; FAKE_CLI_EXPECT is the accepted value
  * env FAKE_CLI_EXPECT          accepted input (default "good")
  * env FAKE_CLI_REJECT_EXITS=1  exit 1 after the first rejected input (default: re-prompt)
@@ -66,6 +67,13 @@ async function main() {
       out(`${url.slice(cut)}\n\n`);
     } else {
       out(`${ansi ? "\u001b[1m" : ""}Open this URL to sign in: ${url}${ansi ? "\u001b[0m" : ""}\n`);
+    }
+  }
+  if (process.env.FAKE_CLI_CHUNKS) {
+    const gapMs = Number(process.env.FAKE_CLI_CHUNK_GAP_MS ?? 60);
+    for (const [index, chunk] of JSON.parse(process.env.FAKE_CLI_CHUNKS).entries()) {
+      if (index > 0) await sleep(gapMs);
+      out(chunk);
     }
   }
   if (process.env.FAKE_CLI_CODE) {

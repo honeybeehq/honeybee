@@ -29,6 +29,7 @@ import { AccountsService } from "../src/accountsService.ts";
 import { loadNodeConfig, type NodeConfigFile, type ResolvedNodeConfig } from "../src/config.ts";
 import { LoginFlowService, LoginFlowRefusal, MUSE_OAUTH_CLIENT_ID, WORKER_ENV_ALLOWLIST, claudeAuthorizeUrl, legacyLoginSeatName, museDeviceAuthorize, museDeviceToken, plausibleApiKey, splitClaudeCode, workerBaseEnv, type LoginTransports } from "../src/loginFlows.ts";
 import { DENIED, DROP, EXPIRED, PENDING, SLOW_DOWN, deviceAuthorization, granted, startFakeMetaDevice, type FakeMetaDevice } from "./fixtures/fake-meta-device.ts";
+import { CODEX_DEVICE_CODE, CODEX_DEVICE_URL, codexDeviceAuthOutput, splitAfterCueLine } from "./fixtures/codex-device-auth.ts";
 import { pipeSpawner } from "../src/loginWorker.ts";
 import { cursorBundledAgentPaths } from "../src/login/runnableCommand.ts";
 import { parseCursorAuth, type CursorAuthSnapshot } from "../src/cursorAuth.ts";
@@ -436,6 +437,40 @@ test("flows.opencode: provider selection + key (+ base URL / organization / proj
     assert.doesNotMatch(leakSurfaces(r), /SENTINEL|org-123|proj-9/);
   } finally {
     r.cleanup();
+  }
+});
+
+test("flows.cli-device: real `codex login --device-auth` output (code on the line after its cue, colors, split writes, \\n and \\r\\n) → waiting_device with the one-time code", async () => {
+  for (const eol of ["\n", "\r\n"] as const) {
+    const output = codexDeviceAuthOutput(eol);
+    for (const chunks of [[output], splitAfterCueLine(output, eol)]) {
+      const r = rig({ agents: fakeCliAgent("codex", "CODEX_HOME", "auth.json", { FAKE_CLI_CHUNKS: JSON.stringify(chunks), FAKE_CLI_WRITE_AFTER_MS: "400", FAKE_LOGIN_CONTENT: '{"tokens":{"access_token":"SENTINEL-DEVICE-TOKEN"}}' }) });
+      try {
+        const { flows, completed } = services(r);
+        const acct = account(r, "codex", "dev");
+        const { flow } = await flows.start(acct, { remote: true });
+        assert.equal(flow.methodId, "codex-device");
+        const label = `${JSON.stringify(eol)} in ${chunks.length} write(s)`;
+        const device = await waitFor(() => {
+          const f = r.store.getLoginFlow(flow.id) as LoginFlowRow;
+          return f.phase === "waiting_device" && f.userCode ? f : null;
+        }, `waiting_device: ${label}`, 5000, 20);
+        assert.equal(device.userCode, CODEX_DEVICE_CODE, label);
+        assert.equal(device.authorizationUrl, CODEX_DEVICE_URL, label);
+        assert.equal(device.detail, "Enter the code on the sign-in page.", label);
+        assert.deepEqual(flows.workerStatus(flow.id)?.recognized, { url: true, userCode: true, prompt: null }, label);
+        const done = await waitFor(() => {
+          flows.tick();
+          const f = r.store.getLoginFlow(flow.id) as LoginFlowRow;
+          return f.phase === "succeeded" ? f : null;
+        }, `succeeded: ${label}`, 8000, 25);
+        assert.equal(done.userCode, null, label);
+        assert.deepEqual(completed, [acct.id], label);
+        assert.doesNotMatch(leakSurfaces(r), /SENTINEL/, label);
+      } finally {
+        r.cleanup();
+      }
+    }
   }
 });
 

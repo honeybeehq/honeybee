@@ -12,9 +12,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { LOGIN_FIELD_CODE, recipeFor, type LoginCliSpec } from "../../core/src/index.ts";
+import { ACCOUNT_RECIPES, LOGIN_FIELD_CODE, recipeFor, type LoginCliSpec } from "../../core/src/index.ts";
 import { LoginOutputParser, LoginWorker, cleanTerminalText, ensurePtySpawnHelperExecutable, loadNodePtySpawner, pipeSpawner, type LoginWorkerEvent } from "../src/loginWorker.ts";
 import { waitFor } from "./helpers.ts";
+import { CODEX_DEVICE_CODE, CODEX_DEVICE_CUE_LINE, CODEX_DEVICE_URL, codexDeviceAuthOutput, splitAfterCueLine, withoutColor } from "./fixtures/codex-device-auth.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE_CLI = join(here, "..", "..", "driver-hsr", "test-agent", "fake-login-cli.mjs");
@@ -121,6 +122,154 @@ test("worker.parser: a failure cue fires again after the prompt is answered; a c
   q.feed("2mPaste code here if prompted: \u001b[0m", 2010);
   assert.equal(q.settle(2100).prompt?.id, "code", "no `[32m` residue on the prompt line");
   assert.equal(cleanTerminalText("https://x.example/a?s=1\u001b[2;1HPress enter"), "https://x.example/a?s=1 Press enter", "a cursor move separates TUI fragments");
+});
+
+function cliCues(harness: string, methodId: string): LoginCliSpec["cues"] {
+  const method = recipeFor(harness)?.loginFlow.methods.find((candidate) => candidate.id === methodId);
+  assert.ok(method?.run.mode === "cli", `${harness}/${methodId} is a CLI method`);
+  return method.run.cli.cues;
+}
+
+function userCodeOf(cues: LoginCliSpec["cues"], chunks: string[]): string | null {
+  const parser = new LoginOutputParser({ cues, settleMs: 50 });
+  for (const [index, chunk] of chunks.entries()) parser.feed(chunk, index);
+  return parser.settle(chunks.length + 1000).userCode;
+}
+
+const USER_CODE_METHODS: Array<[string, string]> = [["codex", "codex-device"], ["grok", "grok-cli"], ["kimi", "kimi-cli"], ["muse", "muse-device"]];
+const GENERIC_USER_CODE_METHODS = USER_CODE_METHODS.filter(([harness]) => harness !== "muse");
+
+test("worker.parser: real `codex login --device-auth` output yields the one-time code and the link in every chunk layout", () => {
+  const cues = cliCues("codex", "codex-device");
+  const variants: Array<[string, string, "\n" | "\r\n"]> = [
+    ["pipe", codexDeviceAuthOutput("\n"), "\n"],
+    ["pty", codexDeviceAuthOutput("\r\n"), "\r\n"],
+    ["uncolored", withoutColor(codexDeviceAuthOutput("\n")), "\n"],
+    ["uncolored pty", withoutColor(codexDeviceAuthOutput("\r\n")), "\r\n"],
+  ];
+  for (const [variant, output, eol] of variants) {
+    const cueLine = variant.startsWith("uncolored") ? withoutColor(CODEX_DEVICE_CUE_LINE) : CODEX_DEVICE_CUE_LINE;
+    const cueLineEnd = output.indexOf(cueLine) + cueLine.length;
+    const codeStart = output.indexOf(CODEX_DEVICE_CODE);
+    const cutAt = (index: number) => [output.slice(0, index), output.slice(index)];
+    const layouts: Array<[string, string[]]> = [
+      ["one write", [output]],
+      ["byte by byte", [...output]],
+      ["line by line", output.split(/(?<=\n)/)],
+      ["cut before the line break", cutAt(cueLineEnd)],
+      ["cut inside the line break", cutAt(cueLineEnd + 1)],
+      ["cut after the line break", cutAt(cueLineEnd + eol.length)],
+      ["cut inside the indentation", cutAt(cueLineEnd + eol.length + 2)],
+      ["cut inside the escape before the code", cutAt(codeStart - 2)],
+      ["cut inside the code", cutAt(codeStart + 6)],
+      ["cut right after the code", cutAt(codeStart + CODEX_DEVICE_CODE.length)],
+    ];
+    for (const [layout, chunks] of layouts) {
+      const parser = new LoginOutputParser({ cues, settleMs: 50 });
+      for (const [index, chunk] of chunks.entries()) {
+        const seen = parser.feed(chunk, index).userCode;
+        assert.ok(seen === null || seen === CODEX_DEVICE_CODE, `${variant} / ${layout}: partial code ${seen}`);
+      }
+      assert.equal(parser.state().userCode, CODEX_DEVICE_CODE, `${variant} / ${layout}`);
+      assert.equal(parser.state().url, CODEX_DEVICE_URL, `${variant} / ${layout}`);
+      assert.equal(parser.state().prompt, null, `${variant} / ${layout}: the code step is not an input prompt`);
+      assert.equal(parser.state().failure, null, `${variant} / ${layout}`);
+    }
+  }
+  assert.deepEqual(splitAfterCueLine(codexDeviceAuthOutput("\r\n"), "\r\n").map((part) => part.includes(CODEX_DEVICE_CODE)), [false, true]);
+  assert.equal(userCodeOf(cues, splitAfterCueLine(codexDeviceAuthOutput("\r\n"), "\r\n")), CODEX_DEVICE_CODE);
+});
+
+test("worker.parser: every code length Codex can print (4-6 + 4-6) is read off the line after the cue", () => {
+  const cues = cliCues("codex", "codex-device");
+  for (const code of ["ABCD-1234", "OJH8-1GO72", "ABCDE-1234", "ABCDEF-123456", "1234-5678", "A1B2-C3D4E5"]) {
+    for (const eol of ["\n", "\r\n"] as const) {
+      assert.equal(userCodeOf(cues, [codexDeviceAuthOutput(eol, code)]), code, `whole ${JSON.stringify(eol)}`);
+      assert.equal(userCodeOf(cues, splitAfterCueLine(codexDeviceAuthOutput(eol, code), eol)), code, `split ${JSON.stringify(eol)}`);
+    }
+  }
+  for (const malformed of ["ABC-1234", "ABCD-123", "ABCDEFG-1234", "ABCD-1234567", "ABCD1234", "ABCD_1234"]) {
+    assert.equal(userCodeOf(cues, [codexDeviceAuthOutput("\n", malformed)]), null, malformed);
+  }
+});
+
+test("worker.parser: single-line device codes still match for every recipe that reads one", () => {
+  const methods = Object.entries(ACCOUNT_RECIPES).flatMap(([harness, recipe]) => recipe.loginFlow.methods.flatMap((method) => (method.run.mode === "cli" && method.run.cli.cues.userCode ? [[harness, method.id]] : [])));
+  assert.deepEqual(methods.sort(), [...USER_CODE_METHODS].sort(), "every CLI method that reads a device code is covered here");
+  for (const [harness, methodId] of GENERIC_USER_CODE_METHODS) {
+    const cues = cliCues(harness, methodId);
+    const lines: Array<[string, string]> = [
+      ["Enter code: ABCD-1234", "ABCD-1234"],
+      ["Your one-time code is ABCD-1234", "ABCD-1234"],
+      ["Enter this one-time code: WXYZ-9876", "WXYZ-9876"],
+      ["First copy your one-time code: 1A2B-3C4D", "1A2B-3C4D"],
+      ["Enter the code ABCD-1234.", "ABCD-1234"],
+      ["Use code \u001b[1mABCDE-12345\u001b[0m to sign in", "ABCDE-12345"],
+      ["Enter the code shown as xxxx-xxxx: ABCD-1234", "ABCD-1234"],
+      ["Run `codex login --device-auth`, then enter code ABCD-1234", "ABCD-1234"],
+    ];
+    for (const [line, code] of lines) {
+      assert.equal(userCodeOf(cues, [`${line}\n`]), code, `${methodId}: ${line}`);
+      assert.equal(userCodeOf(cues, [`${line}\r\n`]), code, `${methodId} crlf: ${line}`);
+      assert.equal(userCodeOf(cues, [line]), code, `${methodId} unterminated: ${line}`);
+      assert.equal(userCodeOf(cues, [...`${line}\n`]), code, `${methodId} byte by byte: ${line}`);
+    }
+    assert.equal(userCodeOf(cues, ["Enter this code in your browser:\n", "\n", "  ABCD-1234\n"]), "ABCD-1234", `${methodId}: one blank line between cue and code`);
+  }
+  const muse = cliCues("muse", "muse-device");
+  assert.equal(userCodeOf(muse, ["and enter this code: ABCD-EFGH\n"]), "ABCD-EFGH");
+  assert.equal(userCodeOf(muse, ["Open this page to sign in:\n  https://auth.meta.com/oauth/device/?code=ABCD-EFGH\nconfirm this code matches:\n  ABCD-EFGH\n\nWaiting for approval…"]), "ABCD-EFGH");
+  assert.equal(userCodeOf(muse, ["Open this page to sign in:\n  https://auth.meta.com/oauth/device/?code=ABCD-EFGH\nconfirm this code matches:\n", "  ABCD-EFGH\n", "\nWaiting for approval…"]), "ABCD-EFGH", "the code line arrives in its own write");
+  assert.equal(userCodeOf(muse, ["Open this page to sign in:\n  https://auth.meta.com/oauth/device/?code=ABCD-EFGH\n"]), null, "the code inside the link is not the device code");
+});
+
+test("worker.parser: nothing but a device code is ever read as one", () => {
+  const notCodes = [
+    "codex-cli 0.156.1\n",
+    "Welcome to Codex [v0.156.1]\nOpenAI's command-line coding agent\n",
+    "2. Enter this one-time code (expires in 15 minutes)\n",
+    "2. Enter this one-time code (expires in 15 minutes)\n\nContinue only if you started this login in Codex. If a website or another person gave you this code, cancel.\n",
+    "Run `codex login --device-auth` to enter a one-time code\n",
+    "Enter a model code: gpt-5, gpt-5-codex, GPT-5-CODEX or o4-mini\n",
+    "Enter your code at https://auth.openai.com/codex/device/ABCD-1234\n",
+    "Enter the code at\n   https://auth.openai.com/ABCD-1234\n",
+    "error code 550E8400-E29B-41D4-A716-446655440000\n",
+    "error code: req_ABCD-1234\n",
+    "Enter the code before 2026-12-07 or by 12:30-13:45\n",
+    "Enter code ABCD-1234-WXYZ\n",
+    "Your code is abcd-1234\n",
+    "Enter this one-time code\n   device-auth\n",
+    "Enter this one-time code\n   HTTP-1234 Bad Request\n",
+    "Login failed: invalid code\nHTTP-5000: upstream said no\n",
+    "Enter this one-time code\n\n\n   ABCD-1234\n",
+    "Enter this one-time code\nfirst open the page\n   ABCD-1234\n",
+    "Welcome\n   ABCD-1234\n",
+    "ABCD-1234\n",
+  ];
+  for (const [harness, methodId] of USER_CODE_METHODS) {
+    const cues = cliCues(harness, methodId);
+    for (const text of notCodes) {
+      for (const chunks of [[text], [...text], text.split(/(?<=\n)/), [text.replace(/\n/g, "\r\n")]]) {
+        assert.equal(userCodeOf(cues, chunks), null, `${methodId}: ${JSON.stringify(text)}`);
+      }
+    }
+  }
+});
+
+test("worker.parser: a reissued device code replaces the first; a repeated one is not a change", () => {
+  const cues = cliCues("codex", "codex-device");
+  const parser = new LoginOutputParser({ cues, settleMs: 50 });
+  const [head, codeAndRest] = splitAfterCueLine(codexDeviceAuthOutput("\r\n"), "\r\n");
+  parser.feed(head, 0);
+  assert.equal(parser.state().userCode, null, "the cue line alone carries no code");
+  const first = parser.feed(codeAndRest, 1);
+  assert.equal(first.userCode, CODEX_DEVICE_CODE);
+  assert.equal(parser.feed("Still waiting for you to approve the sign-in…\r\n", 2), first, "unrelated output after the code changes nothing");
+  assert.equal(parser.feed(codexDeviceAuthOutput("\r\n"), 3), first, "the same code printed again changes nothing");
+  assert.equal(parser.feed(codexDeviceAuthOutput("\r\n", "WXYZ-98765"), 4).userCode, "WXYZ-98765", "a new code replaces the old one");
+  const [, onlyTheNewCode] = splitAfterCueLine(codexDeviceAuthOutput("\n", "QRST-4321"), "\n");
+  parser.feed("2. Enter this one-time code (expires in 15 minutes)\n", 5);
+  assert.equal(parser.feed(onlyTheNewCode, 6).userCode, "QRST-4321", "a reissue split across writes is read too");
 });
 
 test("worker.parser: buffers are bounded and a masked secret never survives in the tail", () => {
@@ -259,6 +408,43 @@ test("worker.pipe: fake CLI → url (split, ANSI) → prompt → wrong input re-
     assert.doesNotMatch(JSON.stringify(events), /wrong-code|good-code/, "typed events carry no input");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("worker.pipe + worker.node-pty: real `codex login --device-auth` output written in separate chunks emits one user_code event with the whole code", { skip: process.platform === "win32" }, async () => {
+  const pty = await loadNodePtySpawner();
+  if (!pty) console.log("node-pty not installed — real PTY path not exercised here");
+  for (const spawner of [pipeSpawner(), ...(pty ? [pty] : [])]) {
+    for (const eol of ["\n", "\r\n"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), "hb-v2-login-device-"));
+      const events: LoginWorkerEvent[] = [];
+      const worker = new LoginWorker({
+        spawner,
+        launch: {
+          command: process.execPath,
+          args: [FAKE_CLI],
+          cwd: dir,
+          env: { ...(process.env as Record<string, string>), CODEX_HOME: join(dir, "home"), FAKE_LOGIN_HOME_ENV: "CODEX_HOME", FAKE_CLI_CHUNKS: JSON.stringify(splitAfterCueLine(codexDeviceAuthOutput(eol), eol)), FAKE_CLI_HANG: "1" },
+        },
+        cues: cliCues("codex", "codex-device"),
+        now: Date.now,
+        onEvent: (e) => events.push(e),
+        killGraceMs: 500,
+        settleMs: 20,
+      });
+      try {
+        worker.start();
+        const label = `${spawner.kind} ${JSON.stringify(eol)}`;
+        await waitFor(() => events.find((e) => e.kind === "user_code") ?? null, `user_code over ${label}`, 8000);
+        assert.deepEqual(events.filter((e) => e.kind === "user_code"), [{ kind: "user_code", code: CODEX_DEVICE_CODE }], label);
+        assert.deepEqual(events.filter((e) => e.kind === "url"), [{ kind: "url", url: CODEX_DEVICE_URL }], label);
+        assert.deepEqual(events.filter((e) => e.kind === "prompt" || e.kind === "failure"), [], label);
+        assert.deepEqual(worker.status().recognized, { url: true, userCode: true, prompt: null }, label);
+      } finally {
+        await worker.kill();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
   }
 });
 

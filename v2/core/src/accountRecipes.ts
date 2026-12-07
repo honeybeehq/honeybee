@@ -308,7 +308,9 @@ const GENERIC_PROMPTS: LoginCliCue[] = [
   { match: "(paste|enter)[^\\n]{0,60}\\b(code|token)\\b[^\\n]{0,40}[:>]\\s*$", field: LOGIN_FIELD_CODE },
   { match: "(paste|enter)[^\\n]{0,60}\\bapi[ -]?key\\b[^\\n]{0,40}[:>]\\s*$", field: LOGIN_FIELD_API_KEY },
 ];
-const GENERIC_USER_CODE = "\\b(?:code|enter)[^\\n]{0,40}?\\b([A-Z0-9]{4,6}-[A-Z0-9]{4,6})\\b";
+const SAME_LINE_AS_CUE = "[^\\n]{0,40}?";
+const ALONE_ON_LINE_AFTER_CUE = "[^\\n]{0,80}\\n(?:[ \\t]*\\n)?[ \\t]*(?=\\S+[ \\t]*(?:\\n|$))";
+const GENERIC_USER_CODE = `\\b(?:code|enter)(?:${SAME_LINE_AS_CUE}|${ALONE_ON_LINE_AFTER_CUE})(?<![\\w-])([A-Z0-9]{4,6}-[A-Z0-9]{4,6})(?![\\w-])`;
 const GENERIC_FAILURE = ["\\b(login|authentication|authorization) (failed|error|denied)\\b", "\\binvalid (code|token|api key)\\b"];
 const AGY_AUTH_URL = GENERIC_URL;
 const AGY_CODE_PROMPT: LoginCliCue = {

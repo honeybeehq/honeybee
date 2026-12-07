@@ -228,8 +228,18 @@ export interface LoginOutputParserOptions {
 
 const DEFAULT_URL_CUE = "(https?://[^\\s'\"<>)\\]]+)";
 
+const USER_CODE_CUE_LINES = 3;
+
 function compile(source: string): RegExp {
   return new RegExp(source, "i");
+}
+
+function compileRepeatable(source: string): RegExp {
+  return new RegExp(source, "dgi");
+}
+
+function withoutUrls(text: string): string {
+  return text.replace(/https?:\/\/[^\s'"<>)\]]+/g, " ");
 }
 
 /**
@@ -254,7 +264,7 @@ export class LoginOutputParser {
 
   constructor(opts: LoginOutputParserOptions) {
     this.urlRe = compile(opts.cues.url ?? DEFAULT_URL_CUE);
-    this.codeRe = opts.cues.userCode ? compile(opts.cues.userCode) : null;
+    this.codeRe = opts.cues.userCode ? compileRepeatable(opts.cues.userCode) : null;
     this.prompts = opts.cues.prompts.map((cue) => ({ re: compile(cue.match), cue }));
     this.failures = (opts.cues.failure ?? []).map(compile);
     this.maxTail = opts.maxTailChars ?? 16_384;
@@ -290,15 +300,20 @@ export class LoginOutputParser {
     }
     const complete = this.clean(text.slice(0, lastNl + 1));
     this.pending = text.slice(lastNl + 1).slice(-8192);
+    const precedingLines = this.precedingLines();
     this.tail = (this.tail + complete).slice(-this.maxTail);
-    this.scan(complete, false);
+    this.scan(complete, false, precedingLines);
     return this.current;
   }
 
   /** Evaluate the unfinished last line once output has been quiet for settleMs. */
   settle(now: number): ParsedLoginState {
-    if (this.pending.length > 0 && now - this.lastChunkAt >= this.settleMs) this.scan(this.clean(this.pending), true);
+    if (this.pending.length > 0 && now - this.lastChunkAt >= this.settleMs) this.scan(this.clean(this.pending), true, this.precedingLines());
     return this.current;
+  }
+
+  private precedingLines(): string {
+    return this.tail.split("\n").slice(-(USER_CODE_CUE_LINES + 1)).join("\n");
   }
 
   /** A prompt was answered: the next prompt line is a NEW ask and a failure cue may fire again. */
@@ -316,7 +331,28 @@ export class LoginOutputParser {
     return { ...this.current };
   }
 
-  private scan(text: string, isPending: boolean): void {
+  private firstUpperCaseCodeReachingInto(text: string, precedingLines: string): string | null {
+    const re = this.codeRe;
+    if (!re) return null;
+    const alreadyScanned = withoutUrls(precedingLines);
+    let haystack = alreadyScanned + withoutUrls(text);
+    re.lastIndex = 0;
+    for (let match = re.exec(haystack); match; match = re.exec(haystack)) {
+      const span = match.indices?.[1];
+      if (!span) return null;
+      const [start, end] = span;
+      const code = haystack.slice(start, end);
+      const lowerCaseLookAlike = code !== code.toUpperCase();
+      if (lowerCaseLookAlike) {
+        haystack = haystack.slice(0, start) + " ".repeat(end - start) + haystack.slice(end);
+        re.lastIndex = match.index;
+      } else if (end > alreadyScanned.length) return code;
+      else if (re.lastIndex === match.index) re.lastIndex += 1;
+    }
+    return null;
+  }
+
+  private scan(text: string, isPending: boolean, precedingLines: string): void {
     // URL: the first one wins; a DIFFERENT later URL is a reissue. A URL that
     // is still being written (the pending line ends inside it) waits for the
     // line to settle.
@@ -325,13 +361,10 @@ export class LoginOutputParser {
       const url = (urlMatch[1] ?? urlMatch[0]).replace(/[.,;:]+$/, "");
       if (this.current.url !== url) this.current = { ...this.current, url };
     }
-    if (this.codeRe) {
-      // Never read a device code out of a URL path segment, and codes are
-      // upper-case by convention (the cue regex itself is case-insensitive).
-      const codeMatch = this.codeRe.exec(text.replace(/https?:\/\/[^\s'"<>)\]]+/g, " "));
-      const code = codeMatch?.[1] ?? null;
-      if (code && code === code.toUpperCase() && this.current.userCode !== code) this.current = { ...this.current, userCode: code };
-    }
+    // Never read a device code out of a URL path segment, and codes are
+    // upper-case by convention (the cue regex itself is case-insensitive).
+    const code = this.firstUpperCaseCodeReachingInto(text, precedingLines);
+    if (code && this.current.userCode !== code) this.current = { ...this.current, userCode: code };
     for (let i = 0; i < this.failures.length; i += 1) {
       if ((this.failures[i] as RegExp).test(text) && this.current.failure === null) this.current = { ...this.current, failure: i };
     }
