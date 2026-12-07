@@ -113,7 +113,7 @@ import type { ResolvedNodeConfig } from "./config.ts";
 import { readClaudeKeychain, readClaudeKeychainState, writeClaudeKeychainEntry, claudeKeychainService, removeClaudeKeychainEntry, type KeychainRemover, type KeychainState, type KeychainStateReader, type KeychainReader, type KeychainWriter } from "./keychain.ts";
 import { atomicWriteFileSync } from "./homeDefaults.ts";
 import { withClaudeRefreshLock } from "./claudeRefreshLock.ts";
-import { AGY_LEGACY_MARKER, AGY_MIN_SHIP_TTL_MS, advanceAgyGeneration, repairAgyMarker, parseAgyOauthToken, refreshAgyOauthToken, type AgyGeneration } from "./agyCredentials.ts";
+import { AGY_LEGACY_MARKER, AGY_MIN_SHIP_TTL_MS, advanceAgyGeneration, repairAgyMarker, parseAgyOauthEmail, parseAgyOauthToken, refreshAgyOauthToken, type AgyGeneration } from "./agyCredentials.ts";
 import { serviceAccountKey } from "./login/agyKey.ts";
 import { createLeaseMaterialCodecs, hasRefreshGrant, type LeaseMaterialCodec } from "./leaseMaterial.ts";
 import { LEASE_FENCE_FIELDS, RpcError, type AccountLeaseExportResult, type AccountLeaseInstallParams, type AccountLeaseInstallResult, type AccountLeaseLimits, type AccountLeaseTokenCheck, type AccountLeaseRemoveResult, type AccountLeaseRemoveParams } from "./protocol.ts";
@@ -443,6 +443,9 @@ export interface VerifyOutcome {
   probe: "limits" | "credential_file" | "none";
   limits: AccountLimitsRow | null;
 }
+
+/** Apiary's pre-sign-in label for a new account slot (its `PLACEHOLDER_LABEL`). */
+const PLACEHOLDER_ACCOUNT_LABEL = /^new-[a-z0-9]{1,8}$/;
 
 /** Harnesses with either an authenticated limits read or an explicit credential-file probe. */
 const PROBE_CAPABLE_HARNESSES: ReadonlySet<string> = new Set(["claude", "codex", "grok", "kimi", "cursor", "opencode", "agy", "muse"]);
@@ -5224,7 +5227,24 @@ export class AccountsService {
     this.store.recordAccountLogin(account.id, at);
     const refreshTokenExpiresAt = account.harness === "claude" ? parseClaudeCredentials(primaryRaw)?.refreshTokenExpiresAt ?? null : null;
     const updated = this.store.setAccountRefreshTokenExpiry(account.id, refreshTokenExpiresAt, "credential captured").account;
-    return { ok: true, account: updated, captured, at };
+    return { ok: true, account: this.relabelPlaceholderAgy(updated, primaryRaw, overrides), captured, at };
+  }
+
+  /**
+   * An agy account still wearing Apiary's placeholder label (`new-<hash>`)
+   * takes the Google email its OAuth token names. Only the label changes; a
+   * label anyone chose is never overwritten, and a missing email changes nothing.
+   */
+  private relabelPlaceholderAgy(account: AccountRow, primaryRaw: string | null, overrides: Record<string, string>): AccountRow {
+    if (account.harness !== "agy" || !PLACEHOLDER_ACCOUNT_LABEL.test(account.label)) return account;
+    const authDoc = parseAgyAuthDocument(primaryRaw);
+    if (!authDoc || !agyAuthUsesOauth(authDoc)) return account;
+    const oauthRaw = overrides[AGY_OAUTH_TOKEN_FILE] ?? readIfFile(join(account.homePath, AGY_OAUTH_TOKEN_FILE)) ?? readIfFile(join(this.vaultDirOf(account), AGY_OAUTH_TOKEN_FILE));
+    const email = parseAgyOauthEmail(oauthRaw);
+    if (email === null) return account;
+    const relabeled = this.store.updateAccountFields(account.id, { label: email }).account;
+    this.log(`account.login.relabeled account=${account.id}`);
+    return relabeled;
   }
 
   private cursorStaleRefusal(account: AccountRow, accessToken: string): { reason: "credential_stale"; message: string } | null {

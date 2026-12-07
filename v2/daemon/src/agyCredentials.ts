@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { existsSync } from "node:fs";
 import { AGY_AUTH_FILE, AGY_OAUTH_TOKEN_FILE } from "../../core/src/index.ts";
 import { atomicWriteFileSync } from "./homeDefaults.ts";
+import { ACCOUNT_LABEL_MAX } from "./protocol.ts";
 
 export const AGY_MIN_SHIP_TTL_MS = 10 * 60_000;
 export const AGY_GENERATION_FILE = ".agy-generation.json";
@@ -63,6 +64,24 @@ export function parseAgyOauthToken(raw: string | null): AgyOauthToken | null {
   } catch {
     return null;
   }
+}
+
+/** The signed-in Google email agy records beside its OAuth token (`id_token_email`), or null. */
+export function parseAgyOauthEmail(raw: string | null): string | null {
+  if (raw === null) return null;
+  let document: unknown;
+  try {
+    document = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!document || typeof document !== "object" || Array.isArray(document)) return null;
+  const value = (document as Record<string, unknown>).id_token_email;
+  if (typeof value !== "string") return null;
+  const email = value.trim();
+  // eslint-disable-next-line no-control-regex
+  if (email.length === 0 || email.length > ACCOUNT_LABEL_MAX || /[\u0000-\u001f\u007f]/.test(email)) return null;
+  return email;
 }
 
 export function agyExpiredCopy(document: Record<string, unknown>): Record<string, unknown> {

@@ -67,7 +67,9 @@ if (process.env.FAKE_AGY_FAIL === "1") {
   input.once("line", (code) => {
     if (code.trim() !== process.env.FAKE_AGY_EXPECT) return fail();
     for (const [file, content] of [
-      [".gemini/antigravity-cli/antigravity-oauth-token", JSON.stringify({ access_token: "fake-agy-access", refresh_token: "fake-agy-refresh", token_type: "Bearer", expiry: new Date(Date.now() + 3600000).toISOString() })],
+      [".gemini/antigravity-cli/antigravity-oauth-token", process.env.FAKE_AGY_EMAIL
+        ? JSON.stringify({ token: { access_token: "fake-agy-access", token_type: "Bearer", refresh_token: "fake-agy-refresh", expiry: new Date(Date.now() + 3600000).toISOString(), expires_in: 3599 }, auth_method: "consumer", id_token_email: process.env.FAKE_AGY_EMAIL })
+        : JSON.stringify({ access_token: "fake-agy-access", refresh_token: "fake-agy-refresh", token_type: "Bearer", expiry: new Date(Date.now() + 3600000).toISOString() })],
       [".gemini/antigravity/antigravity_state.pbtxt", "fake-agy-state"],
     ]) {
       const path = join(home, file);
@@ -1023,6 +1025,36 @@ test("flows.muse-api-key: the key reaches `muse auth set` only on stdin, lands i
     assert.doesNotMatch(leakSurfaces(failing), /SENTINEL/);
   } finally {
     failing.cleanup();
+  }
+});
+
+test("flows.agy-oauth: a placeholder-labelled agy account takes the signed-in Google email as its label; a chosen label stays", async () => {
+  for (const [label, expected] of [["new-8hcvrm", "tormod.haugland@gmail.com"], ["personal", "personal"]] as const) {
+    const r = rig({ agents: fakeAgyAgent({ FAKE_AGY_EXPECT: SENTINEL_CODE, FAKE_AGY_EMAIL: "tormod.haugland@gmail.com" }) });
+    try {
+      const { flows, completed } = services(r);
+      const acct = account(r, "agy", label);
+      const { flow } = await flows.start(acct);
+      await waitFor(() => r.store.getLoginFlow(flow.id)?.phase === "waiting_input" ? true : null, "agy authorization code prompt", 5000, 20);
+      const seq = r.store.lastAuditSeq();
+      await flows.submit(flow.id, { code: SENTINEL_CODE });
+      await waitFor(() => {
+        flows.tick();
+        return r.store.getLoginFlow(flow.id)?.phase === "succeeded" ? true : null;
+      }, "agy credential landing", 5000, 20);
+      const after = r.store.getAccount(acct.id)!;
+      assert.equal(after.label, expected);
+      assert.equal(after.id, acct.id);
+      assert.equal(after.homePath, acct.homePath);
+      assert.equal(after.status, "ok");
+      assert.deepEqual(completed, [acct.id]);
+      const labels = r.store.auditRows(seq).filter((row) => row.kind === "account.put").map((row) => (row.payload.account as { label: string }).label);
+      assert.equal(labels.includes("tormod.haugland@gmail.com"), expected !== "personal");
+      assert.equal(r.log.includes(`account.login.relabeled account=${acct.id}`), expected !== "personal");
+      assert.doesNotMatch(leakSurfaces(r), /SENTINEL/);
+    } finally {
+      r.cleanup();
+    }
   }
 });
 

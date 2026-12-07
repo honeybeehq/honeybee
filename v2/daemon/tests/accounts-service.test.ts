@@ -41,6 +41,7 @@ import { recipeFingerprint } from "../src/activation.ts";
 import { parseCursorAuth } from "../src/cursorAuth.ts";
 import { waitFor } from "./helpers.ts";
 import { seedGatewayMcp } from "../src/gatewayMcpSeed.ts";
+import { parseAgyOauthEmail } from "../src/agyCredentials.ts";
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -2892,5 +2893,83 @@ test("lease unknown background refresh cannot activate a home or probe credentia
       try { assert.equal(inspect.prepare("SELECT leased_from FROM accounts").get()?.leased_from, "{}"); }
       finally { inspect.close(); }
     } finally { r.cleanup(); }
+  }
+});
+
+test("agy.email: parseAgyOauthEmail reads a clean id_token_email and refuses anything else", () => {
+  const doc = (email: unknown) => JSON.stringify({ token: { access_token: "a", token_type: "Bearer", refresh_token: "r", expiry: "2026-12-07T00:00:00Z", expires_in: 3599 }, auth_method: "consumer", id_token_email: email });
+  assert.equal(parseAgyOauthEmail(doc("tormod.haugland@gmail.com")), "tormod.haugland@gmail.com");
+  assert.equal(parseAgyOauthEmail(doc("  person@example.com \t")), "person@example.com");
+  assert.equal(parseAgyOauthEmail(JSON.stringify({ token: { access_token: "a" } })), null);
+  assert.equal(parseAgyOauthEmail(doc("")), null);
+  assert.equal(parseAgyOauthEmail(doc("   ")), null);
+  assert.equal(parseAgyOauthEmail(doc(42)), null);
+  assert.equal(parseAgyOauthEmail(doc(null)), null);
+  assert.equal(parseAgyOauthEmail(doc("a@b.c\nlabel")), null);
+  assert.equal(parseAgyOauthEmail(doc("a@b.c\rx")), null);
+  assert.equal(parseAgyOauthEmail(doc("a\u0000@b.c")), null);
+  assert.equal(parseAgyOauthEmail(doc("a\u007f@b.c")), null);
+  assert.equal(parseAgyOauthEmail(doc(`${"a".repeat(195)}@b.co`)), `${"a".repeat(195)}@b.co`);
+  assert.equal(parseAgyOauthEmail(doc(`${"a".repeat(196)}@b.co`)), null);
+  assert.equal(parseAgyOauthEmail("{not json"), null);
+  assert.equal(parseAgyOauthEmail("[]"), null);
+  assert.equal(parseAgyOauthEmail(null), null);
+});
+
+test("agy.relabel: a placeholder agy account that completes an OAuth capture takes its id_token_email as label; chosen labels, missing emails and non-OAuth methods stay put", () => {
+  const r = rig();
+  try {
+    const svc = service(r);
+    const oauthMarker = '{"method":"oauth-personal"}';
+    const token = (email?: string) => JSON.stringify({ token: { access_token: "agy-access-SENTINEL", token_type: "Bearer", refresh_token: "agy-refresh-SENTINEL", expiry: new Date(r.now() + 3_600_000).toISOString(), expires_in: 3599 }, auth_method: "consumer", ...(email === undefined ? {} : { id_token_email: email }) });
+
+    // placeholder + OAuth + email → relabeled, id/home unchanged, account.put carries the label
+    const fresh = addAccount(r, "agy", "x", { vault: {} });
+    const placeholder = r.store.updateAccountFields(fresh.id, { label: "new-8hcvrm" }).account;
+    agyHome(placeholder, { [AGY_AUTH]: oauthMarker, [AGY_TOKEN]: token(" tormod.haugland@gmail.com ") });
+    const seq = r.store.lastAuditSeq();
+    const captured = svc.persistCredentialCapture(placeholder, AGY_AUTH, oauthMarker, {});
+    assert.equal(captured.ok, true);
+    assert.ok(captured.ok);
+    assert.equal(captured.account.label, "tormod.haugland@gmail.com");
+    assert.equal(captured.account.id, placeholder.id);
+    assert.equal(captured.account.homePath, placeholder.homePath);
+    assert.equal(r.store.getAccount(placeholder.id)?.label, "tormod.haugland@gmail.com");
+    const puts = r.store.auditRows(seq).filter((row) => row.kind === "account.put" && (row.payload.account as { id: string }).id === placeholder.id);
+    assert.equal((puts.at(-1)?.payload.account as { label: string }).label, "tormod.haugland@gmail.com");
+    assert.ok(r.log.includes(`account.login.relabeled account=${placeholder.id}`));
+    assert.doesNotMatch(r.log.join("\n"), /SENTINEL|gmail/);
+    assert.equal(readFileSync(join(r.vault, "agy", placeholder.id, AGY_TOKEN), "utf8"), token(" tormod.haugland@gmail.com "), "credentials are captured untouched");
+
+    // a chosen label is never replaced
+    const personal = addAccount(r, "agy", "personal", { vault: {} });
+    agyHome(personal, { [AGY_AUTH]: oauthMarker, [AGY_TOKEN]: token("someone@example.com") });
+    const kept = svc.persistCredentialCapture(personal, AGY_AUTH, oauthMarker, {});
+    assert.ok(kept.ok);
+    assert.equal(kept.account.label, "personal");
+
+    // placeholder without id_token_email: capture succeeds, label stays
+    const noEmail = r.store.updateAccountFields(addAccount(r, "agy", "y", { vault: {} }).id, { label: "new-abc123" }).account;
+    agyHome(noEmail, { [AGY_AUTH]: oauthMarker, [AGY_TOKEN]: token() });
+    const quiet = svc.persistCredentialCapture(noEmail, AGY_AUTH, oauthMarker, {});
+    assert.ok(quiet.ok);
+    assert.equal(quiet.account.label, "new-abc123");
+    const bad = r.store.updateAccountFields(addAccount(r, "agy", "z", { vault: {} }).id, { label: "new-bad1" }).account;
+    agyHome(bad, { [AGY_AUTH]: oauthMarker, [AGY_TOKEN]: token("a@b.c\nnew line") });
+    const refused = svc.persistCredentialCapture(bad, AGY_AUTH, oauthMarker, {});
+    assert.ok(refused.ok);
+    assert.equal(refused.account.label, "new-bad1");
+
+    // API-key and Agent Platform sign-ins never relabel from a leftover OAuth token
+    for (const [suffix, doc] of [["k", { method: "gemini-api-key", apiKey: "AIza-SENTINEL" }], ["v", { method: "agent-platform", project: "my-proj-1", location: "global" }]] as const) {
+      const acct = r.store.updateAccountFields(addAccount(r, "agy", suffix, { vault: {} }).id, { label: `new-${suffix}1` }).account;
+      const raw = JSON.stringify(doc);
+      agyHome(acct, { [AGY_AUTH]: raw, [AGY_TOKEN]: token("leftover@example.com"), [AGY_ADC]: "{}" });
+      const result = svc.persistCredentialCapture(acct, AGY_AUTH, raw, {});
+      assert.ok(result.ok, `${doc.method} capture succeeds`);
+      assert.equal(result.account.label, `new-${suffix}1`, `${doc.method} keeps its placeholder`);
+    }
+  } finally {
+    r.cleanup();
   }
 });
