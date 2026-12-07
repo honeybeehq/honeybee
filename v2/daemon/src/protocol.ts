@@ -84,7 +84,7 @@ import type {
   Urgency,
 } from "../../core/src/index.ts";
 import type { BootReport } from "./loops.ts";
-import type { ContextPolicyFacts, ContextRole, ContextWindow } from "./contextPolicy.ts";
+import type { ColdWakeHandoffPolicy, ContextPolicyFacts, ContextRole, ContextWindow } from "./contextPolicy.ts";
 import type { AccountAdmissionClaim, AccountAllocationContext, AccountAllocationReceipt, AccountNodeActivity, EphemeralCredentialFile } from "./accountsService.ts";
 
 export type { AccountAdmissionClaim, AccountAllocationContext, AccountAllocationReceipt, AccountNodeActivity, EphemeralCredential, EphemeralCredentialFile } from "./accountsService.ts";
@@ -306,6 +306,7 @@ export const DAEMON_CAPABILITIES = [
   "account.native.v1",
   "context.policy.v1",
   "context.policy.roles.v1",
+  "context.policy.token_optimisation.v1",
   "bee.tag.apiary_reserved.v1",
   /**
    * 2026-11-04 (additive, no schema change): per-node lease grants for the
@@ -1831,6 +1832,8 @@ export interface ContextPolicyView {
   window?: ContextWindow;
   autoCompactWindow?: number;
   autoCompactPercent?: number;
+  coldWakeHandoff?: ColdWakeHandoffPolicy;
+  asleepMailBatchMs?: number;
 }
 
 export interface ContextPolicyResult {

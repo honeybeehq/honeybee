@@ -314,6 +314,12 @@ import {
   type ContextPolicyScope,
   type ContextRole,
 } from "./contextPolicy.ts";
+import {
+  coldWakeHandoffKey,
+  readChampionMemory,
+  readLastContextTokens,
+  readLatestCompactSummary,
+} from "./coldWake.ts";
 import { createStoreAutoTitleDispatcher, type AutoTitleDispatcher } from "./autoTitle.ts";
 import { TitleGeneratorService } from "./namingService.ts";
 import { TelemetryStore, formatI1Violation } from "./telemetry.ts";
@@ -1151,6 +1157,7 @@ export class HiveDaemon {
       maxAttempts: this.cfg.maxAttempts,
       backoffBaseMs: this.cfg.backoffBaseMs,
       threadWriterLockRetryWindowMs: this.cfg.threadLockWindowMs,
+      asleepMailBatchMsForBee: (bee) => effectiveContextPolicy(this.contextPolicy, workspaceOfTags(bee.tags), roleOfTags(bee.tags)).asleepMailBatchMs ?? null,
       ...(this.deps.storeMigrateSteps ? { testMigrationSteps: this.deps.storeMigrateSteps } : {}),
     }, {
       pacer,
@@ -1450,6 +1457,7 @@ export class HiveDaemon {
       blockedRuntimeStartBeeIds: () => this.prepareRuntimeStartCommands(),
       assertRuntimeStartReady: (command) => this.assertRuntimeStartReady(command),
       readHandoffTranscript: (bee, segments) => this.readHandoffTranscript(bee, segments),
+      tryColdWakeHandoff: (bee, rt, now) => this.tryColdWakeHandoff(bee, rt, now),
       ...(this.deps.summarizeHandoff ? { summarizeHandoff: this.deps.summarizeHandoff } : {}),
       cellCaptureExecutor: this.cellCaptureExecutor(store),
       reconnectTools: command => driver.reconnectTools(command.beeId, command.targetGeneration!, command.id, async (apply, home) => {
@@ -5747,14 +5755,64 @@ export class HiveDaemon {
    * harness that WROTE it (never the target's). Runs after the source is
    * quiesced (its host has closed the file), off the RPC path.
    */
-  private readHandoffTranscript(bee: BeeRow, segments: TranscriptSegmentRow[]): { turns: HandoffContextTurn[]; truncated: boolean } {
+  private tryColdWakeHandoff(bee: BeeRow, rt: RuntimeRow, now: number): boolean {
+    const store = this.store;
+    if (!store) return false;
+    const policy = effectiveContextPolicy(this.contextPolicy, workspaceOfTags(bee.tags), roleOfTags(bee.tags));
+    const cw = policy.coldWakeHandoff;
+    if (!cw) return false;
+    if (bee.lifecycle !== "active" || bee.activeHandoffId || bee.activeMoveId) return false;
+    if (rt.state !== "stopped") return false;
+    const key = coldWakeHandoffKey(bee.id, rt.generation);
+    if (store.getBeeHandoffByKey(key)) return false;
+    const lastActiveAt = bee.lastOutputAt ?? rt.updatedAt;
+    const idleFor = now - lastActiveAt;
+    if (idleFor < cw.minIdleMs) return false;
+    const segment = store.currentTranscriptSegment(bee.id);
+    if (!segment) return false;
+    const logPath = segment.path ?? bee.sessionLogPath;
+    const contextTokens = readLastContextTokens(bee.agent, logPath);
+    if (contextTokens === null || contextTokens < cw.minContextTokens) return false;
+    const instruction = "Automatic cold-wake handoff after idle cache expiry. Continue seamlessly from the preserved context and handle all queued messages in order.";
+    const requestHash = hashBeeHandoffRequest({
+      beeId: bee.id,
+      expected: { generation: rt.generation, agent: bee.agent },
+      target: { agent: bee.agent, args: bee.args, account: bee.account },
+      instruction,
+      stopAt: "now",
+    });
+    const targetSessionLogPath = segmentSessionLogPath(this.canonicalSessionLogPath(bee.id), segment.ordinal + 1);
+    try {
+      const handoff = store.admitBeeHandoff({
+        beeId: bee.id,
+        idempotencyKey: key,
+        requestHash,
+        expected: { generation: rt.generation, agent: bee.agent },
+        target: { agent: bee.agent, args: bee.args, account: bee.account, env: bee.env },
+        instruction,
+        stopAt: "now",
+        targetSessionLogPath,
+      });
+      this.log(`cold_wake.handoff bee=${bee.id} handoff=${handoff.id} gen=${rt.generation} idleMs=${idleFor} contextTokens=${contextTokens}`);
+      return true;
+    } catch (err) {
+      this.log(`cold_wake.skip bee=${bee.id} gen=${rt.generation} err=${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  private readHandoffTranscript(bee: BeeRow, segments: TranscriptSegmentRow[]): { turns: HandoffContextTurn[]; truncated: boolean; memory: string | null; compactSummary: string | null } {
     const turns: HandoffContextTurn[] = [];
     let truncated = false;
     let budget = HANDOFF_TRANSCRIPT_TAIL_BYTES;
     // Newest segment first so the tail budget favors recent history.
     const ordered = [...segments].sort((a, b) => b.ordinal - a.ordinal);
     const rendered: Array<{ ordinal: number; turns: HandoffContextTurn[] }> = [];
+    let compactSummary: string | null = null;
     for (const segment of ordered) {
+      if (compactSummary === null && segment.path && existsSync(segment.path)) {
+        compactSummary = readLatestCompactSummary(segment.path);
+      }
       if (!segment.path || !existsSync(segment.path) || budget <= 0) {
         if (segment.path && budget <= 0) truncated = true;
         continue;
@@ -5780,7 +5838,8 @@ export class HiveDaemon {
     }
     rendered.sort((a, b) => a.ordinal - b.ordinal);
     for (const r of rendered) turns.push(...r.turns);
-    return { turns, truncated };
+    const memory = roleOfTags(bee.tags) === "champion" ? readChampionMemory(bee.cwd) : null;
+    return { turns, truncated, memory, compactSummary };
   }
 
   private cellExecResultFromOp(
@@ -6368,6 +6427,7 @@ export class HiveDaemon {
       } catch (err) {
         throw new RpcError("invalid_request", err instanceof Error ? err.message : String(err));
       }
+      this.store?.expediteAsleepMailBatches();
       this.log(`contextPolicy.set ${workspace !== null ? `workspace=${workspace}` : role !== null ? `role=${role}` : "default"} policy=${JSON.stringify(policy)}`);
     }
     return { ...this.contextPolicyResult(workspace, role), applied };

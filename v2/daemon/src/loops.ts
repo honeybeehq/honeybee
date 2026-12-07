@@ -79,6 +79,7 @@ import {
   type HandoffContextTurn,
   type I1PendingBee,
   type MessageRow,
+  type RuntimeRow,
   type RuntimeState,
   type StoreChange,
   type TranscriptSegmentRow,
@@ -283,7 +284,13 @@ export interface DaemonCoreOptions {
    * is quiesced, never on the RPC path. Absent (the harness sim): the context
    * is built from durable store facts alone.
    */
-  readHandoffTranscript?: (bee: BeeRow, segments: TranscriptSegmentRow[]) => { turns: HandoffContextTurn[]; truncated: boolean };
+  readHandoffTranscript?: (bee: BeeRow, segments: TranscriptSegmentRow[]) => { turns: HandoffContextTurn[]; truncated: boolean; memory?: string | null; compactSummary?: string | null };
+  /**
+   * Optional lazy cold-wake handoff hook: invoked before reviving a stopped bee
+   * on `send_wake`. Returning true means the hook admitted a durable handoff
+   * (so `send_wake` settles and the handoff loop drives the fresh start).
+   */
+  tryColdWakeHandoff?: (bee: BeeRow, rt: RuntimeRow, now: number) => boolean;
   /**
    * v23 handoff: optional refinement of the extractive context (an LLM-backed
    * summarizer). Async; the handoff stays `summarizing` until it settles, and
@@ -397,7 +404,8 @@ export class DaemonCore {
   private readonly onTranscriptQuiet: (beeId: string, generation: number, reason: "turn_ended" | "exited") => void;
   private readonly onSpawnFailure: (beeId: string, generation: number, flagged: boolean) => void;
   private readonly assertRuntimeStartReady: (command: CommandRow) => void;
-  private readonly readHandoffTranscript: ((bee: BeeRow, segments: TranscriptSegmentRow[]) => { turns: HandoffContextTurn[]; truncated: boolean }) | null;
+  private readonly readHandoffTranscript: ((bee: BeeRow, segments: TranscriptSegmentRow[]) => { turns: HandoffContextTurn[]; truncated: boolean; memory?: string | null; compactSummary?: string | null }) | null;
+  private readonly tryColdWakeHandoff: ((bee: BeeRow, rt: RuntimeRow, now: number) => boolean) | null;
   private readonly summarizeHandoff: ((input: { handoff: BeeHandoffRow; bee: BeeRow; base: HandoffContext }) => Promise<HandoffContext>) | null;
   private readonly cellCapture: CellCaptureExecutor | null;
   private readonly reconnectTools: DaemonCoreOptions["reconnectTools"];
@@ -457,6 +465,7 @@ export class DaemonCore {
     this.onSpawnFailure = opts.onSpawnFailure ?? (() => undefined);
     this.assertRuntimeStartReady = opts.assertRuntimeStartReady ?? (() => undefined);
     this.readHandoffTranscript = opts.readHandoffTranscript ?? null;
+    this.tryColdWakeHandoff = opts.tryColdWakeHandoff ?? null;
     this.summarizeHandoff = opts.summarizeHandoff ?? null;
     this.cellCapture = opts.cellCaptureExecutor ?? null;
     this.reconnectTools = opts.reconnectTools;
@@ -1447,6 +1456,13 @@ export class DaemonCore {
           this.log(`cmd.${cmd.verb} id=${cmd.id} bee=${cmd.beeId} timeout`);
           return false;
         }
+        if (cmd.verb === "send_wake" && rt && rt.state === "stopped" && this.tryColdWakeHandoff) {
+          const bee = this.store.getBee(cmd.beeId);
+          if (bee && this.tryColdWakeHandoff(bee, rt, this.now())) {
+            this.log(`cmd.send_wake id=${cmd.id} bee=${cmd.beeId} handoff=cold_wake gen=${rt.generation}`);
+            return true;
+          }
+        }
         this.store.prepareExecutionStart(cmd.beeId,(rt?.generation ?? 0)+1);
         const next = this.store.reviveBee(cmd.beeId, reviveArgs === undefined ? {} : { args: reviveArgs });
         if (!this.startRuntime(cmd, next.generation)) return false;
@@ -1631,7 +1647,7 @@ export class DaemonCore {
   private buildHandoffContext(handoff: BeeHandoffRow, bee: BeeRow): void {
     if (this.summarizing.has(handoff.id)) return;
     const segments = this.store.listTranscriptSegments(bee.id).filter((s) => s.ordinal <= (this.store.currentTranscriptSegment(bee.id)?.ordinal ?? 0));
-    let transcript: { turns: HandoffContextTurn[]; truncated: boolean } = { turns: [], truncated: false };
+    let transcript: { turns: HandoffContextTurn[]; truncated: boolean; memory?: string | null; compactSummary?: string | null } = { turns: [], truncated: false };
     if (this.readHandoffTranscript) {
       try {
         transcript = this.readHandoffTranscript(bee, segments);
@@ -1650,6 +1666,8 @@ export class DaemonCore {
       seals: this.store.listSeals({ beeId: bee.id }),
       tasks: this.store.listTasks({ beeId: bee.id }),
       questions: this.store.listQuestions({ beeId: bee.id }),
+      ...(transcript.memory ? { memory: transcript.memory } : {}),
+      ...(transcript.compactSummary ? { compactSummary: transcript.compactSummary } : {}),
       now: this.now(),
     });
     if (!this.summarizeHandoff) {
@@ -2622,6 +2640,11 @@ export class DaemonCore {
         // I1 violation. While the runtime is running the clock is suspended;
         // once out of `running`, the base is that transition (rt.updatedAt).
         let base = Math.max(m.enqueuedAt, resumedAt);
+        const batchWakeAt = this.store.asleepMailBatchWakeAt(beeId, m.enqueuedAt);
+        if (batchWakeAt !== null) {
+          if (batchWakeAt > now) { wakeAt(batchWakeAt + 1); return; }
+          base = Math.max(base, batchWakeAt);
+        }
         if (humanState.enabled) {
           seenPolicyMessages.add(m.id);
           const quotaContinuation = quotaGate?.messageIds.includes(m.id) === true;

@@ -16,6 +16,12 @@ export type ContextWindow = (typeof CONTEXT_WINDOWS)[number];
 export const CONTEXT_WINDOW_TOKENS: Record<ContextWindow, number> = { "1m": 1_000_000, "200k": 200_000 };
 export const AUTO_COMPACT_WINDOW_MIN = 100_000;
 export const AUTO_COMPACT_WINDOW_MAX = 1_000_000;
+export const COLD_WAKE_MIN_IDLE_MIN_MS = 60_000;
+export const COLD_WAKE_MIN_IDLE_MAX_MS = 86_400_000;
+export const COLD_WAKE_MIN_CONTEXT_MIN_TOKENS = 10_000;
+export const COLD_WAKE_MIN_CONTEXT_MAX_TOKENS = 1_000_000;
+export const ASLEEP_MAIL_BATCH_MIN_MS = 5_000;
+export const ASLEEP_MAIL_BATCH_MAX_MS = 600_000;
 export const CLAUDE_AUTO_COMPACT_SUMMARY_BUFFER = 13_000;
 export const CLAUDE_AUTO_COMPACT_OUTPUT_RESERVE = 20_000;
 export const WORKSPACE_TAG_PREFIX = "apiary:workspace=";
@@ -79,10 +85,17 @@ export const CLAUDE_CONTEXT_ENV = {
   autoCompactPercent: "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
 } as const;
 
+export interface ColdWakeHandoffPolicy {
+  minIdleMs: number;
+  minContextTokens: number;
+}
+
 export interface ContextPolicy {
   window?: ContextWindow;
   autoCompactWindow?: number;
   autoCompactPercent?: number;
+  coldWakeHandoff?: ColdWakeHandoffPolicy;
+  asleepMailBatchMs?: number;
 }
 
 export interface ContextPolicyConfig {
@@ -103,8 +116,14 @@ export function contextPolicyOf(raw: unknown, where: string): ContextPolicy {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new ContextPolicyError(`${where} must be an object`);
   const value = raw as Record<string, unknown>;
   for (const key of Object.keys(value)) {
-    if (key !== "window" && key !== "autoCompactWindow" && key !== "autoCompactPercent") {
-      throw new ContextPolicyError(`${where}.${key} is not a context policy field (window, autoCompactWindow, autoCompactPercent)`);
+    if (
+      key !== "window"
+      && key !== "autoCompactWindow"
+      && key !== "autoCompactPercent"
+      && key !== "coldWakeHandoff"
+      && key !== "asleepMailBatchMs"
+    ) {
+      throw new ContextPolicyError(`${where}.${key} is not a context policy field (window, autoCompactWindow, autoCompactPercent, coldWakeHandoff, asleepMailBatchMs)`);
     }
   }
   const policy: ContextPolicy = {};
@@ -125,6 +144,34 @@ export function contextPolicyOf(raw: unknown, where: string): ContextPolicy {
       throw new ContextPolicyError(`${where}.autoCompactPercent must be an integer from 1 to 100`);
     }
     policy.autoCompactPercent = n;
+  }
+  if (value.coldWakeHandoff !== undefined) {
+    const cw = value.coldWakeHandoff;
+    if (cw === null || typeof cw !== "object" || Array.isArray(cw)) {
+      throw new ContextPolicyError(`${where}.coldWakeHandoff must be an object`);
+    }
+    const obj = cw as Record<string, unknown>;
+    for (const k of Object.keys(obj)) {
+      if (k !== "minIdleMs" && k !== "minContextTokens") {
+        throw new ContextPolicyError(`${where}.coldWakeHandoff.${k} is not a coldWakeHandoff field (minIdleMs, minContextTokens)`);
+      }
+    }
+    const minIdleMs = obj.minIdleMs;
+    const minContextTokens = obj.minContextTokens;
+    if (typeof minIdleMs !== "number" || !Number.isInteger(minIdleMs) || minIdleMs < COLD_WAKE_MIN_IDLE_MIN_MS || minIdleMs > COLD_WAKE_MIN_IDLE_MAX_MS) {
+      throw new ContextPolicyError(`${where}.coldWakeHandoff.minIdleMs must be an integer from ${COLD_WAKE_MIN_IDLE_MIN_MS} to ${COLD_WAKE_MIN_IDLE_MAX_MS}`);
+    }
+    if (typeof minContextTokens !== "number" || !Number.isInteger(minContextTokens) || minContextTokens < COLD_WAKE_MIN_CONTEXT_MIN_TOKENS || minContextTokens > COLD_WAKE_MIN_CONTEXT_MAX_TOKENS) {
+      throw new ContextPolicyError(`${where}.coldWakeHandoff.minContextTokens must be an integer from ${COLD_WAKE_MIN_CONTEXT_MIN_TOKENS} to ${COLD_WAKE_MIN_CONTEXT_MAX_TOKENS}`);
+    }
+    policy.coldWakeHandoff = { minIdleMs, minContextTokens };
+  }
+  if (value.asleepMailBatchMs !== undefined) {
+    const n = value.asleepMailBatchMs;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < ASLEEP_MAIL_BATCH_MIN_MS || n > ASLEEP_MAIL_BATCH_MAX_MS) {
+      throw new ContextPolicyError(`${where}.asleepMailBatchMs must be an integer from ${ASLEEP_MAIL_BATCH_MIN_MS} to ${ASLEEP_MAIL_BATCH_MAX_MS}`);
+    }
+    policy.asleepMailBatchMs = n;
   }
   return policy;
 }
@@ -171,9 +218,16 @@ function scopedPolicy(config: ContextPolicyConfig, scope: ContextPolicyScope): C
   return workspacePolicy(config, scope.workspace);
 }
 
+function clonePolicy(policy: ContextPolicy): ContextPolicy {
+  return {
+    ...policy,
+    ...(policy.coldWakeHandoff ? { coldWakeHandoff: { ...policy.coldWakeHandoff } } : {}),
+  };
+}
+
 export function storedContextPolicy(config: ContextPolicyConfig, scope: ContextPolicyScope): ContextPolicy | null {
   const policy = scopedPolicy(config, scope);
-  return isEmpty(policy) ? null : { ...policy };
+  return isEmpty(policy) ? null : clonePolicy(policy!);
 }
 
 export function roleContextPolicy(config: ContextPolicyConfig, role: ContextRole, launch: ClaudeLaunchFacts = NO_LAUNCH_FACTS): ContextPolicy {
@@ -194,7 +248,10 @@ export function effectiveContextPolicy(config: ContextPolicyConfig, workspace: s
 export function sameContextPolicy(a: ContextPolicy | null, b: ContextPolicy | null): boolean {
   return (a?.window ?? null) === (b?.window ?? null)
     && (a?.autoCompactWindow ?? null) === (b?.autoCompactWindow ?? null)
-    && (a?.autoCompactPercent ?? null) === (b?.autoCompactPercent ?? null);
+    && (a?.autoCompactPercent ?? null) === (b?.autoCompactPercent ?? null)
+    && (a?.coldWakeHandoff?.minIdleMs ?? null) === (b?.coldWakeHandoff?.minIdleMs ?? null)
+    && (a?.coldWakeHandoff?.minContextTokens ?? null) === (b?.coldWakeHandoff?.minContextTokens ?? null)
+    && (a?.asleepMailBatchMs ?? null) === (b?.asleepMailBatchMs ?? null);
 }
 
 export function writeContextPolicy(configPath: string, scope: ContextPolicyScope, policy: ContextPolicy | null): ContextPolicyConfig {
@@ -217,14 +274,14 @@ export function writeContextPolicy(configPath: string, scope: ContextPolicyScope
   const next: ContextPolicyConfig = { ...current, roles: { ...(current.roles ?? {}) }, workspaces: { ...(current.workspaces ?? {}) } };
   if (scope === null) {
     if (isEmpty(policy)) delete next.default;
-    else next.default = { ...policy };
+    else next.default = clonePolicy(policy!);
   } else if ("role" in scope) {
     if (isEmpty(policy)) delete next.roles![scope.role];
-    else next.roles![scope.role] = { ...policy };
+    else next.roles![scope.role] = clonePolicy(policy!);
   } else if (isEmpty(policy)) {
     delete next.workspaces![scope.workspace];
   } else {
-    next.workspaces![scope.workspace] = { ...policy };
+    next.workspaces![scope.workspace] = clonePolicy(policy!);
   }
   if (Object.keys(next.roles!).length === 0) delete next.roles;
   if (Object.keys(next.workspaces!).length === 0) delete next.workspaces;

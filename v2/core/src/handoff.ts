@@ -32,6 +32,8 @@ export const HANDOFF_MAX_RECENT_TURNS = 24;
 export const HANDOFF_MAX_TURN_CHARS = 2_000;
 export const HANDOFF_MAX_LIST_ITEMS = 16;
 export const HANDOFF_MAX_ITEM_CHARS = 600;
+export const HANDOFF_MAX_MEMORY_CHARS = 8_000;
+export const HANDOFF_MAX_COMPACT_SUMMARY_CHARS = 12_000;
 export const HANDOFF_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 
 export function beeHandoffStopKey(handoffId: string, generation: number): string {
@@ -135,6 +137,8 @@ export interface ExtractiveHandoffInput {
   seals: SealRow[];
   tasks: TaskRow[];
   questions: QuestionRow[];
+  memory?: string | null;
+  compactSummary?: string | null;
   now: number;
 }
 
@@ -190,6 +194,8 @@ export function buildExtractiveHandoffContext(input: ExtractiveHandoffInput): Ha
   if (queued.length > 0) outstanding.push(`${queued.length} queued mailbox message(s) follow this context and must be handled in order.`);
 
   const recent = input.turns.slice(-HANDOFF_MAX_RECENT_TURNS).map((t) => ({ role: t.role, text: clip(t.text, HANDOFF_MAX_TURN_CHARS) }));
+  const memory = input.memory ? clip(input.memory, HANDOFF_MAX_MEMORY_CHARS) : "";
+  const compactSummary = input.compactSummary ? clip(input.compactSummary, HANDOFF_MAX_COMPACT_SUMMARY_CHARS) : "";
   return {
     version: 1,
     summarizer: "extractive",
@@ -201,6 +207,8 @@ export function buildExtractiveHandoffContext(input: ExtractiveHandoffInput): Ha
     completedWork: uniqueBounded(completed),
     outstandingWork: uniqueBounded(outstanding),
     recentTurns: recent,
+    ...(memory ? { memory } : {}),
+    ...(compactSummary ? { compactSummary } : {}),
     transcript: {
       segments: input.segments.map((s) => ({
         id: s.id,
@@ -235,6 +243,8 @@ export function renderHandoffSeed(context: HandoffContext, opts: { beeName: stri
   section("Decisions so far", context.decisions);
   section("Completed work", context.completedWork);
   section("Outstanding work", context.outstandingWork);
+  if (context.memory) lines.push("", "## Champion memory (MEMORY.md)", context.memory);
+  if (context.compactSummary) lines.push("", "## Latest compaction summary", context.compactSummary);
   if (context.recentTurns.length > 0) {
     lines.push("", `## Recent transcript${context.transcript.truncated ? " (tail; earlier history truncated)" : ""}`);
     for (const t of context.recentTurns) lines.push(`[${t.role}] ${t.text}`);

@@ -1666,6 +1666,10 @@ export interface HandoffContext {
   outstandingWork: string[];
   /** Bounded tail of readable turns from the source transcript. */
   recentTurns: HandoffContextTurn[];
+  /** Champion MEMORY.md verbatim (bounded), when present. */
+  memory?: string | null;
+  /** Latest provider compaction summary verbatim (bounded), when present. */
+  compactSummary?: string | null;
   transcript: {
     /** Every segment before the handoff (ordinal order); the new segment is not part of the artifact. */
     segments: Array<Pick<TranscriptSegmentRow, "id" | "ordinal" | "harness" | "providerSessionId" | "path" | "fromGeneration" | "toGeneration">>;
