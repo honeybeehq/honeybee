@@ -284,7 +284,7 @@ test("6: an unknown command keeps its text, /stop asks first, the prompt says wh
   await tick();
   screen.type("/usr/local/bin is on PATH");
   await tick();
-  assert.match(screen.text(), /· command ─[\s\S]*│ \/usr/);
+  assert.match(screen.text(), /› \/usr[\s\S]*runs as a command/);
   screen.type(ENTER);
   await tick();
   assert.equal(app.draft(), "/usr/local/bin is on PATH");
@@ -333,7 +333,7 @@ test("7: /question opens the whole question in a scrollable view and the compose
   screen.type("/question", ENTER);
   await tick();
   assert.match(screen.text(), /The open question/);
-  assert.match(lineText(screen.last.lines.at(-2)!), /Answer with \/answer #<n>, or write a reply/);
+  assert.match(lineText(screen.last.lines.at(-3)!), /Answer with \/answer, or reply/);
   assert.equal(screen.last.lines.length, screen.rows);
   screen.type("\x1b[5~");
   await tick();
@@ -470,7 +470,7 @@ test("r3-6: skep's own act lines start with a mark session text cannot draw", as
   await tick(60);
   const act = screen.last.lines.find((value) => lineText(value).includes("sent"));
   assert.equal(act?.[0]?.own, true);
-  assert.match(act?.[0]?.text ?? "", /^╰/);
+  assert.match(act?.[0]?.text ?? "", /^\s+$/);
   app.crash("end");
 });
 

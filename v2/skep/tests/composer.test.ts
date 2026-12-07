@@ -96,7 +96,7 @@ test("cursor moves between lines and the view keeps the cursor line", () => {
   typed(composer, key("down"));
   assert.equal(composer.cursor, 9);
   const view = rendered(composer, 12);
-  assert.deepEqual(view.lines.slice(1, -1).map(rowText), ["│ abcdef   │", "│ xy       │"]);
+  assert.deepEqual(view.lines.slice(1, -2).map(rowText), ["› abcdef", "  xy"]);
   assert.deepEqual(view.cursor, { row: 2, col: 4 });
 });
 
@@ -106,10 +106,9 @@ test("a long draft wraps at words, never splits a chip, and keeps the cursor whe
   composer.attach({ path: "/tmp/shot.png", name: "shot.png" });
   typed(composer, text("fix it"));
   const view = rendered(composer, 26);
-  const rows = view.lines.slice(1, -1).map(rowText);
-  assert.deepEqual(rows, ["│ the footer wraps at    │", "│ narrow widths          │", "│ [image 1: shot.png]    │", "│ fix it                 │"]);
+  const rows = view.lines.slice(1, -2).map(rowText).map((row) => row.trimEnd());
+  assert.deepEqual(rows, ["› the footer wraps at", "  narrow widths", "  [image 1: shot.png]", "  fix it"]);
   assert.deepEqual(view.cursor, { row: 4, col: 8 });
-  assert.ok(rows.every((row) => row.length === 26));
   typed(composer, key("home"));
   assert.deepEqual(rendered(composer, 26).cursor, { row: 1, col: 2 });
 });
