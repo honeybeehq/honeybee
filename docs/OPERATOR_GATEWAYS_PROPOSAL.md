@@ -259,7 +259,12 @@ Ownership rules:
   `<home>/.hive-gateways.json` stamp (the `readKitHomeStamp` pattern,
   `spawn.ts:270`), and on each activation reconciles: live gateway → entry
   upserted; gateway gone/stale → **its** entry removed; entries honeybee
-  didn't write are never touched.
+  didn't write are never touched. An entry already on disk that equals the
+  live gateway's entry is an upsert with nothing to write: it is stamped
+  like any other, so it is retired with the gateway. Otherwise an entry
+  whose stamp was lost (a crash between the config write and the stamp
+  write, a copied home) outlives its gateway and every Claude start waits
+  out the dead shim's 30 s MCP connect timeout.
 - **Kit boundary**: kit owns files claimed in `<home>/.kit/manifest.json`
   (`src/kit.ts:13-14`). Where kit claims the harness's MCP file, honeybee
   defers entirely and the gateway should instead register as a kit

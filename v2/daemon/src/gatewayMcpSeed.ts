@@ -353,9 +353,10 @@ function reconcileClaude(
   }
 
   for (const [name, entry] of Object.entries(desired)) {
-    if (name in owned || sameEntry(claudeFromDisk(servers[name]), entry)) continue;
-    servers[name] = claudeOnDisk(entry);
+    if (name in owned) continue;
     nextOwned[name] = entry;
+    if (sameEntry(claudeFromDisk(servers[name]), entry)) continue;
+    servers[name] = claudeOnDisk(entry);
     changed = true;
   }
 
@@ -438,9 +439,10 @@ function reconcileOpenCode(
   }
 
   for (const [name, entry] of Object.entries(desired)) {
-    if (name in owned || sameEntry(opencodeFromDisk(servers[name]), entry)) continue;
-    servers[name] = opencodeOnDisk(entry);
+    if (name in owned) continue;
     nextOwned[name] = entry;
+    if (sameEntry(opencodeFromDisk(servers[name]), entry)) continue;
+    servers[name] = opencodeOnDisk(entry);
     changed = true;
   }
 
@@ -649,10 +651,10 @@ function reconcileCodex(
     if (!sections) return null;
     const current = sections.find((section) => section.name === name);
     const rendered = renderCodexEntry(name, entry, current?.raw);
+    nextOwned[name] = entry;
     if (current?.raw === rendered) continue;
     if (current) lines = replaceTomlSection(lines, current, rendered);
     else lines = appendTomlSection(lines, rendered);
-    nextOwned[name] = entry;
   }
   return { text: lines.length > 0 ? `${lines.join("\n")}\n` : "", owned: nextOwned };
 }
