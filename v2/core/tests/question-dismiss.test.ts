@@ -108,14 +108,26 @@ test("schema46 migration without a status CHECK gains dismissal columns additive
 });
 
 
-test("dismiss result durably reports first notice unarchive and wake effects on same and new keys", () => {
-  const h = harness(); let store = h.open();
+test("dismiss notice leaves an archived asker archived and unwoken", () => {
+  const h = harness(); const store = h.open();
   try {
     const {bee} = makeBee(store); const question = store.askQuestion(bee.id, {text: "Archive notice?"});
     store.updateRuntimeState(bee.id, 1, "stopped", {exitCause: "stopped_by_user"});
     store.archiveBee(bee.id);
+    const dismissed = store.dismissQuestionWithKey(question.id, "archived");
+    assert.equal(dismissed.unarchived, false); assert.equal(dismissed.commandId, null);
+    assert.equal(store.getBee(bee.id)!.lifecycle, "archived");
+    assert.equal(store.undeliveredMessages(bee.id).length, 1);
+  } finally {store.close(); h.cleanup();}
+});
+
+test("dismiss result durably reports first notice wake effects on same and new keys", () => {
+  const h = harness(); let store = h.open();
+  try {
+    const {bee} = makeBee(store); const question = store.askQuestion(bee.id, {text: "Wake notice?"});
+    store.updateRuntimeState(bee.id, 1, "stopped", {exitCause: "stopped_by_user"});
     const first = store.dismissQuestionWithKey(question.id, "first");
-    assert.equal(first.unarchived, true); assert.equal(typeof first.commandId, "number");
+    assert.equal(first.unarchived, false); assert.equal(typeof first.commandId, "number");
     assert.equal(store.getBee(bee.id)!.lifecycle, "active");
     const before = store.dumpState();
     assert.deepEqual(store.dismissQuestionWithKey(question.id, "first"), {...first, deduped: true});

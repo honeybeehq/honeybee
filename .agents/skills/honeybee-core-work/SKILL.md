@@ -23,7 +23,9 @@ a new architecture decision and the governing spec/tests change with the code.
 Lifecycle is `active <-> archived -> deleted`.
 
 - `stop` ends a runtime and preserves the active bee.
-- `archive` files the bee; sending auto-unarchives it.
+- `archive` files the bee; human, operator and peer mail auto-unarchives it. Automated
+  mail (`senderKind: automation`, `automationKind`, `auth.resume`/`quota.resume`) and
+  system revives (`after_stop`, `quota_recovery`, auth-death) queue but never unarchive.
 - `delete` immediately removes the bee and owned durable data.
 - A message is accepted whenever lifecycle is not `deleted`.
 

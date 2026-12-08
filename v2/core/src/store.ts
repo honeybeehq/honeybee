@@ -766,6 +766,14 @@ export function beeRefCandidate(bee: Pick<BeeRow, "id" | "name" | "handle" | "hu
 }
 
 export const STORE_PAGE_CACHE_KIB = 32 * 1024;
+const ARCHIVE_KEEPING_ORIGINS: readonly MailOrigin[] = ["auth.resume", "quota.resume"];
+
+export function sendUnarchives(opts: { origin: MailOrigin; senderKind?: SenderKind; automationKind?: AutomationKind; humanChat?: unknown; replayHumanChatMessageId?: number }): boolean {
+  if (opts.humanChat !== undefined || opts.replayHumanChatMessageId !== undefined) return true;
+  if (opts.senderKind === "automation" || opts.automationKind !== undefined) return false;
+  return !ARCHIVE_KEEPING_ORIGINS.includes(opts.origin);
+}
+
 const BEES_OF_LIFECYCLE = "(SELECT id FROM bees WHERE lifecycle = ?)";
 const beeRowSelect = (source: string): string => `SELECT bees.*, ${HUMAN_OUTPUT_FACT_COLUMNS}, phone_origin.origin_json AS phone_origin_json
   FROM ${source} ${HUMAN_OUTPUT_FACT_JOIN}
@@ -4661,7 +4669,8 @@ export class CoreStore {
 
   /**
    * B4 — a single transactional insert. Succeeds iff lifecycle ≠ deleted (a deleted
-   * bee has no row → BeeNotFoundError). Archived bees auto-unarchive (Q3). When no
+   * bee has no row → BeeNotFoundError). Archived bees auto-unarchive (Q3) only for
+   * mail meant to wake them (see sendUnarchives); automation stays queued. When no
    * live runtime exists, a `send_wake` command is enqueued in the SAME transaction.
    */
   multilineDelivery(messageId: number): MultilineDeliveryRow | undefined {
@@ -5564,7 +5573,7 @@ export class CoreStore {
       }
       const bee = this.mustGetBee(beeId);
       let unarchived = false;
-      if (bee.lifecycle === "archived") {
+      if (bee.lifecycle === "archived" && sendUnarchives({ ...opts, origin })) {
         this.applyUnarchive(beeId);
         unarchived = true;
       }
@@ -9753,6 +9762,7 @@ export class CoreStore {
       if (!supply.on || supply.paused || supply.feeds >= supply.limit) return null;
       const tasks = this.listTasks({ list: beeTaskList(beeId) });
       if (tasks.length === 0) return null;
+      if (!this.stmt("SELECT 1 FROM bees WHERE id = ? AND lifecycle = 'active'").get(beeId)) return null;
       const needsInput = this.stmt(
         "SELECT 1 FROM questions WHERE bee_id = ? AND status = 'open' LIMIT 1",
       ).get(beeId) !== undefined;

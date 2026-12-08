@@ -97,8 +97,9 @@ a blank line and that body. It never uses the answer envelope or claims human
 identity. The durable dismissalMessageId selects this envelope, including file
 fallback/pointers, rather than sender or body heuristics. The notice has automation
 sender kind, ordinary next urgency and the existing other turn trigger. It does
-not stamp human bookkeeping. Standard mailbox wake/unarchive/recovery applies to
-stopped and archived askers. Existing answer envelope bytes remain unchanged.
+not stamp human bookkeeping. Standard mailbox wake/recovery applies to stopped
+askers. Like all automation mail, the notice queues on an archived asker without
+unarchiving or waking it; `unarchived` is then false and `commandId` null. Existing answer envelope bytes remain unchanged.
 
 ## Per-reader compatibility
 

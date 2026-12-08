@@ -103,6 +103,10 @@ test("int.1: verb round-trips over the real socket — the full bee lifecycle", 
       return v.view.lifecycle === "archived";
     }, "archived");
 
+    const notice = await client.request<SendRpcResult>("send", { beeId, body: "Apiary: your proof was dismissed", senderKind: "automation" });
+    assert.equal(notice.unarchived, false);
+    assert.equal((await client.request<ViewResult>("view", { beeId })).view.lifecycle, "archived");
+
     // send to archived → auto-unarchive (Q3 spec01) and delivery
     const sent2 = await client.request<SendRpcResult>("send", { beeId, body: "wake from archive" });
     assert.equal(sent2.unarchived, true);

@@ -68,3 +68,44 @@ test("an operator revive of an archived bee is not cancelled and still unarchive
   assert.equal(store.getBee(bee.id)?.lifecycle, "active");
   store.close();
 });
+
+test("automated mail to an archived bee stays queued without unarchiving or waking it", (t) => {
+  const h = harness();
+  t.after(() => h.cleanup());
+  const store = h.open({ maxAttempts: 5 });
+  const { bee } = makeBee(store);
+  crashDuringBoot(store, bee.id);
+  store.archiveBee(bee.id);
+  const automated = [
+    store.send(bee.id, "Apiary: your proof was dismissed", { sender: "operator", senderKind: "automation" }),
+    store.send(bee.id, "Apiary: proof accepted", { sender: "operator", automationKind: "proof-notice" }),
+    store.send(bee.id, "[Hive] conversation resumed", { sender: "hive:auth-resume", origin: "auth.resume" }),
+    store.send(bee.id, "Continue the interrupted turn", { sender: "hive:quota-resume", origin: "quota.resume" }),
+  ];
+  for (const sent of automated) {
+    assert.equal(sent.unarchived, false);
+    assert.equal(sent.wakeCommand, null);
+  }
+  assert.equal(store.getBee(bee.id)?.lifecycle, "archived");
+  assert.equal(store.undeliveredMessages(bee.id).length, automated.length);
+  assert.deepEqual(store.listCommands({ beeId: bee.id, status: "queued" }), []);
+  assert.ok(!store.auditRows().some((row) => row.kind === "bee.unarchived"));
+  store.close();
+});
+
+test("human, operator and peer mail still unarchive an archived bee", (t) => {
+  const h = harness();
+  t.after(() => h.cleanup());
+  const store = h.open({ maxAttempts: 5 });
+  const { bee } = makeBee(store);
+  const { bee: peer } = makeBee(store, "peer");
+  crashDuringBoot(store, bee.id);
+  const senders = [{ sender: "operator" }, { sender: "human:tormod", senderKind: "human" as const }, { sender: peer.id }];
+  for (const opts of senders) {
+    store.archiveBee(bee.id);
+    const sent = store.send(bee.id, "come back", opts);
+    assert.equal(sent.unarchived, true, opts.sender);
+    assert.equal(store.getBee(bee.id)?.lifecycle, "active");
+  }
+  store.close();
+});

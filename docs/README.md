@@ -45,7 +45,7 @@ hive x fixer "Fix the failing test in ids.ts" --agent codex
 
 ## Messages
 
-`hive send` inserts into the bee's mailbox whether or not its runtime is up; a stopped bee is woken to receive it. Archiving cancels the bee's queued wakes: mail still queued when it is archived waits until the next send unarchives and wakes it. `--urgency` controls when mail is delivered:
+`hive send` inserts into the bee's mailbox whether or not its runtime is up; a stopped bee is woken to receive it. Archiving cancels the bee's queued wakes: mail still queued when it is archived waits until the next send unarchives and wakes it. Only human, operator and peer mail unarchives a bee; automated notices (`senderKind: automation`, Apiary automation kinds, delivery receipts, auth/quota resume) queue on an archived bee without unarchiving or waking it. `--urgency` controls when mail is delivered:
 
 - `now`: interrupt the current turn, then deliver.
 - `next`: at the next accept point (default).

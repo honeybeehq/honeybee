@@ -1487,6 +1487,65 @@ test("unit.7b: I1 telemetry — mail held on an archived bee records no violatio
   }
 });
 
+function archiveStoppedWorker(rig: Rig): void {
+  spawnIdleBee(rig);
+  rig.store.createBee({ id: "parent", name: "parent", agent: "stub", substrate: "hsr", cwd: "/tmp" });
+  rig.store.enqueueCommand("stop", "bee-1", { cause: "stopped_by_user" });
+  stepUntilQuiet(rig, 5);
+  assert.equal(rig.store.currentRuntime("bee-1")?.state, "stopped");
+  rig.store.enqueueCommand("archive", "bee-1");
+  stepUntilQuiet(rig, 5);
+  assert.equal(rig.store.getBee("bee-1")?.lifecycle, "archived");
+}
+
+test("ghost unarchive: an Apiary automation notice to an archived worker leaves it archived and asleep until someone messages it", () => {
+  const rig = makeRig({ i1DeadlineSteps: 200 });
+  try {
+    archiveStoppedWorker(rig);
+    const notice = rig.store.send("bee-1", "Apiary: A Champion, for the operator, dismissed your proof proof-1.", { sender: "operator", senderKind: "automation" });
+    const proofNotice = rig.store.send("bee-1", "Apiary: proof accepted.", { sender: "operator", automationKind: "proof-notice" });
+    assert.equal(notice.unarchived, false);
+    assert.equal(notice.wakeCommand, null);
+    assert.equal(proofNotice.unarchived, false);
+    rig.clock.now += 10_000;
+    stepUntilQuiet(rig, 20);
+    assert.equal(rig.store.getBee("bee-1")?.lifecycle, "archived");
+    assert.equal(rig.store.currentRuntime("bee-1")?.generation, 1);
+    assert.equal(rig.store.currentRuntime("bee-1")?.state, "stopped");
+    assert.equal(rig.store.undeliveredMessages("bee-1").length, 2);
+    assert.equal(rig.violations.length, 0);
+    assert.ok(!rig.store.auditRows().some(row => row.kind === "bee.unarchived"));
+    const direct = rig.store.send("bee-1", "come back", { sender: "parent" });
+    assert.equal(direct.unarchived, true);
+    stepUntilQuiet(rig, 40);
+    assert.equal(rig.store.getBee("bee-1")?.lifecycle, "active");
+    assert.deepEqual(rig.store.undeliveredMessages("bee-1"), []);
+    assert.deepEqual(rig.driver.deliveredIds.slice(-3), [notice.message.id, proofNotice.message.id, direct.message.id]);
+  } finally {
+    rig.cleanup();
+  }
+});
+
+test("ghost unarchive: system revives (account swap, quota recovery) never unarchive; an operator revive does", () => {
+  const rig = makeRig();
+  try {
+    archiveStoppedWorker(rig);
+    const afterStop = rig.store.enqueueCommand("revive", "bee-1", { reason: "after_stop" });
+    const quota = rig.store.enqueueCommand("revive", "bee-1", { reason: "quota_recovery" });
+    stepUntilQuiet(rig, 10);
+    assert.equal(rig.store.getCommand(afterStop.id)?.status, "done");
+    assert.equal(rig.store.getCommand(quota.id)?.status, "done");
+    assert.equal(rig.store.getBee("bee-1")?.lifecycle, "archived");
+    assert.equal(rig.store.currentRuntime("bee-1")?.generation, 1);
+    rig.store.enqueueCommand("revive", "bee-1");
+    stepUntilQuiet(rig, 10);
+    assert.equal(rig.store.getBee("bee-1")?.lifecycle, "active");
+    assert.equal(rig.store.currentRuntime("bee-1")?.generation, 2);
+  } finally {
+    rig.cleanup();
+  }
+});
+
 test("unit.8: continuity (spec 07 §F) — a booted session id is recorded on the bee for the CURRENT generation only; stale/no-bee evidence is skipped", () => {
   const rig = makeRig();
   try {

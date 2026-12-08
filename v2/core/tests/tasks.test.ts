@@ -120,6 +120,25 @@ test("tasks.transition: start/done/block/cancel; queued close cancels carrying m
   }
 });
 
+test("tasks.supply: an archived bee is never fed, so the feed cannot unarchive it", () => {
+  const h = harness();
+  try {
+    const store = h.open();
+    const bee = makeBee(store).bee;
+    store.setTaskSupply(bee.id, { on: true });
+    store.addTask({ list: beeTaskList(bee.id), title: "auto one", originKind: "user", originSender: "operator" });
+    store.archiveBee(bee.id);
+    assert.equal(store.tryFeedTaskSupply(bee.id), null);
+    assert.equal(store.getBee(bee.id)?.lifecycle, "archived");
+    assert.equal(store.undeliveredMessages(bee.id).length, 0);
+    store.unarchiveBee(bee.id);
+    assert.ok(store.tryFeedTaskSupply(bee.id));
+    store.close();
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("tasks.claim/move/edit: claim takes top unclaimed; move bisects; edit respects self auto lock", () => {
   const h = harness();
   try {

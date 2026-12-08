@@ -337,6 +337,12 @@ const NAMED_KEY_PREFIX = "k:";
 const HOST_AUTH_RECHECK_MS = 1_000;
 const HELD_CONFIRMATION_POLL_MS = 30_000;
 
+const SYSTEM_REVIVE_REASONS: readonly unknown[] = ["quota_recovery", "after_stop"];
+
+function isSystemRevive(cmd: CommandRow): boolean {
+  return cmd.verb === "revive" && (typeof cmd.args.authDeathRecoveryId === "number" || SYSTEM_REVIVE_REASONS.includes(cmd.args.reason));
+}
+
 function neverWrittenAuthHold(intent: DeliveryConfirmationIntent | null, generation: number): boolean {
   return intent !== null && intent.wireLine === null && intent.state === "held" && intent.reason === "host_auth_failed" && intent.generation === generation;
 }
@@ -1415,8 +1421,8 @@ export class DaemonCore {
       case "spawn":
       case "revive":
       case "send_wake": {
-        if (cmd.verb === "send_wake" && this.store.getBee(cmd.beeId)?.lifecycle === "archived") {
-          this.log(`cmd.send_wake id=${cmd.id} bee=${cmd.beeId} noop=archived`);
+        if ((cmd.verb === "send_wake" || isSystemRevive(cmd)) && this.store.getBee(cmd.beeId)?.lifecycle === "archived") {
+          this.log(`cmd.${cmd.verb} id=${cmd.id} bee=${cmd.beeId} noop=archived`);
           return true;
         }
         const interruption = typeof cmd.args.authDeathRecoveryId === "number" ? this.store.getAuthInterruption(cmd.args.authDeathRecoveryId) : null;
