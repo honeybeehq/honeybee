@@ -5,6 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openCoreStore } from "../../core/src/index.ts";
 import { HiveDaemon } from "../src/daemon.ts";
+import { CellNamespaceWatch, runnerHostUserNamespace, runtimeUserNamespace } from "../src/confinedPeer.ts";
+
+const namespaceWatch = (owner: Record<string, unknown>) => new CellNamespaceWatch({
+  probe: (pid, runnerHost) => runnerHost ? runnerHostUserNamespace(pid) : runtimeUserNamespace(pid),
+  resolvePid: () => null,
+  live: () => true,
+  changed: () => (owner.cellNamespacesChanged as () => void).call(owner),
+  log: () => {},
+  reprobeMs: [],
+});
 
 test("Cell runtime readiness records the namespace fail-closed when the Cell row cannot be resolved", {skip: process.platform !== "linux"}, () => {
   const dir = mkdtempSync(join(tmpdir(), "cell-namespace-"));
@@ -13,9 +23,9 @@ test("Cell runtime readiness records the namespace fail-closed when the Cell row
     const fixture = (cellSandbox: boolean | null) => {
       const logs: string[] = [];
       const owner = Object.create(HiveDaemon.prototype) as Record<string, unknown>;
-      Object.assign(owner, { store, cfg: { nodeKind: "satellite", cellSandbox }, cellNamespaces: new Map(), confinementReasons: new Set(), log: (line: string) => logs.push(line) });
+      Object.assign(owner, { store, cfg: { nodeKind: "satellite", cellSandbox }, cellNamespaces: namespaceWatch(owner), confinementReasons: new Set(), log: (line: string) => logs.push(line) });
       const observe = (beeId: string) => (owner.observeCellRuntimeNamespace as (beeId: string, pid: number | null) => void).call(owner, beeId, process.pid);
-      return { observe, logs, namespaces: owner.cellNamespaces as Map<string, string>, reasons: owner.confinementReasons as Set<string> };
+      return { observe, logs, namespaces: owner.cellNamespaces as CellNamespaceWatch, reasons: owner.confinementReasons as Set<string> };
     };
     const cell = (name: string, sandbox: boolean | null) => {
       const bee = store.createBee({ name, agent: "stub", substrate: "cell", cwd: dir }).bee;
@@ -57,8 +67,8 @@ test("a Cell bee with no resolvable Cell row still spawns and adopts through the
   const beeId = store.createBee({ name: "rowless", agent: "stub", substrate: "cell", cwd: dir }).bee.id;
   const owner = Object.create(HiveDaemon.prototype) as Record<string, unknown>;
   const logs: string[] = [];
-  Object.assign(owner, { store, cfg: { nodeKind: "satellite", cellSandbox: null }, cellNamespaces: new Map(), confinementReasons: new Set(), log: (line: string) => logs.push(line) });
-  const namespaces = owner.cellNamespaces as Map<string, string>;
+  Object.assign(owner, { store, cfg: { nodeKind: "satellite", cellSandbox: null }, cellNamespaces: namespaceWatch(owner), confinementReasons: new Set(), log: (line: string) => logs.push(line) });
+  const namespaces = owner.cellNamespaces as CellNamespaceWatch;
   const onRuntimeReady = (id: string, pid: number | null) => (owner.observeCellRuntimeNamespace as (beeId: string, pid: number | null) => void).call(owner, id, pid);
   const adapter = { ...stubAdapter, readyAtSpawn: true, parseLine: () => [] };
   const driver = () => new RuntimeHost({ onRuntimeReady, runtimeIdentity: fixtureRuntimeIdentity(dir), sessionLogDir: join(dir, "logs"), stopKillGraceMs: 400, resolve: () => ({ adapter, command: process.execPath, args: [AGENT_PATH], cwd: dir, env: { ...process.env, STUB_TURN_MS: "5" } }) });
@@ -71,7 +81,7 @@ test("a Cell bee with no resolvable Cell row still spawns and adopts through the
     const runtime = first.procOf(beeId, 1)!;
     persistFixtureProcess(dir, beeId, 1, runtime);
     first.detachAll();
-    namespaces.clear();
+    namespaces.dispose();
     second = driver();
     assert.equal(second.adopt(beeId, 1, runtime.pid, runtime.pidStartedAt, "idle", 0), true);
     assert.equal(namespaces.has(beeId), true);

@@ -16,6 +16,7 @@ export interface ProcReader {
   userns(fd: number): string;
   selfUserns(): string;
   children?(fd: number, pid: number): number[];
+  name?(fd: number): string;
   close(fd: number): void;
 }
 export const procReader: ProcReader = {
@@ -29,6 +30,10 @@ export const procReader: ProcReader = {
   userns: fd => readlinkSync(`/proc/self/fd/${fd}/ns/user`),
   selfUserns: () => readlinkSync("/proc/self/ns/user"),
   children: fd => readdirSync(`/proc/self/fd/${fd}/task`).flatMap(tid => readFileSync(`/proc/self/fd/${fd}/task/${tid}/children`, "utf8").trim().split(/\s+/).filter(Boolean).map(Number)),
+  name: fd => {
+    const stat = readFileSync(`/proc/self/fd/${fd}/stat`, "utf8");
+    return stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
+  },
   close: closeSync,
 };
 export function peerUserNamespace(peer: LocalPeer | undefined, proc: ProcReader = procReader): "same" | "different" | "unavailable" {
@@ -43,21 +48,132 @@ export function peerUserNamespace(peer: LocalPeer | undefined, proc: ProcReader 
   } catch { return "unavailable"; }
   finally { if (fd !== undefined) proc.close(fd); }
 }
-export function runtimeUserNamespace(pid: number, proc: ProcReader = procReader, seen = new Set<number>()): "same" | "different" | "unavailable" {
+export function runtimeUserNamespace(pid: number, proc: ProcReader = procReader, seen = new Set<number>()): RuntimeNamespace {
   if (seen.size >= 64 || seen.has(pid)) return "unavailable";
   seen.add(pid);
   let fd: number | undefined;
   try {
-    fd = proc.open(pid);
-    const birth = proc.birth(fd);
-    const own = proc.userns(fd) === proc.selfUserns() ? "same" : "different";
-    if (own === "different") return proc.birth(fd) === birth ? "different" : "unavailable";
-    const children = proc.children?.(fd, pid) ?? [];
-    const result = children.length ? children.map(child => runtimeUserNamespace(child, proc, seen)) : [own];
-    if (proc.birth(fd) !== birth || result.includes("unavailable")) return "unavailable";
-    return result.every(value => value === "different") ? "different" : "same";
+    const opened = fd = proc.open(pid);
+    const birth = proc.birth(opened);
+    if (proc.userns(opened) !== proc.selfUserns()) return proc.birth(opened) === birth ? "different" : "unavailable";
+    return descendantNamespace(pid, opened, birth, proc, seen, () => SANDBOX_WRAPPERS.has(proc.name?.(opened) ?? "") ? "pending" : "same");
   } catch { return "unavailable"; }
   finally { if (fd !== undefined) proc.close(fd); }
+}
+export function runnerHostUserNamespace(pid: number, proc: ProcReader = procReader): RuntimeNamespace {
+  let fd: number | undefined;
+  try {
+    fd = proc.open(pid);
+    if (proc.userns(fd) !== proc.selfUserns()) return "unavailable";
+    return descendantNamespace(pid, fd, proc.birth(fd), proc, new Set([pid]), () => "pending");
+  } catch { return "unavailable"; }
+  finally { if (fd !== undefined) proc.close(fd); }
+}
+function descendantNamespace(pid: number, fd: number, birth: string, proc: ProcReader, seen: Set<number>, leaf: () => RuntimeNamespace): RuntimeNamespace {
+  const children = proc.children?.(fd, pid) ?? [];
+  const result = children.length ? children.map(child => runtimeUserNamespace(child, proc, seen)) : [leaf()];
+  if (proc.birth(fd) !== birth || result.includes("unavailable")) return "unavailable";
+  if (result.every(value => value === "different")) return "different";
+  return result.includes("same") ? "same" : "pending";
+}
+const SANDBOX_WRAPPERS = new Set(["bwrap"]);
+export type RuntimeNamespace = "same" | "different" | "pending" | "unavailable";
+export const CELL_NAMESPACE_REPROBE_MS: readonly number[] = [50, 150, 400, 1000, 2500, 5000, 10000, 30000];
+type Timer = ReturnType<typeof setTimeout>;
+interface CellNamespaceEntry { pid: number | null; namespace: RuntimeNamespace; attempt: number; timer: Timer | null }
+export interface CellNamespaceWatchOptions {
+  probe(pid: number, runnerHost: boolean): RuntimeNamespace;
+  resolvePid(beeId: string): number | null;
+  live(beeId: string): boolean;
+  changed(): void;
+  log(line: string): void;
+  reprobeMs?: readonly number[];
+  setTimer?(run: () => void, delayMs: number): Timer;
+  clearTimer?(timer: Timer): void;
+}
+export class CellNamespaceWatch {
+  private readonly entries = new Map<string, CellNamespaceEntry>();
+  private readonly retained = new Set<string>();
+  private readonly options: CellNamespaceWatchOptions;
+  constructor(options: CellNamespaceWatchOptions) { this.options = options; }
+  get size(): number { return this.entries.size; }
+  has(beeId: string): boolean { return this.entries.has(beeId); }
+  namespace(beeId: string): RuntimeNamespace | undefined { return this.entries.get(beeId)?.namespace; }
+  retainedUnisolated(): number { return this.retained.size; }
+  unisolated(): boolean {
+    if (this.retained.size > 0) return true;
+    for (const entry of this.entries.values()) if (entry.namespace !== "different") return true;
+    return false;
+  }
+  observe(beeId: string, pid: number | null): void {
+    const replaced = this.entries.get(beeId);
+    this.cancel(replaced);
+    if (replaced) this.retainUnisolated(beeId, replaced);
+    const entry: CellNamespaceEntry = {pid, namespace: "unavailable", attempt: 0, timer: null};
+    this.entries.set(beeId, entry);
+    this.probe(beeId, entry);
+  }
+  forget(beeId: string): void {
+    const entry = this.entries.get(beeId);
+    if (!entry) return;
+    this.cancel(entry);
+    this.entries.delete(beeId);
+    this.options.log(`security.confinement cell_userns_released bee=${beeId} namespace=${entry.namespace}`);
+    this.options.changed();
+  }
+  ended(beeId: string): void {
+    const entry = this.entries.get(beeId);
+    if (!entry) return;
+    this.retainUnisolated(beeId, entry);
+    this.forget(beeId);
+  }
+  prune(): void {
+    for (const beeId of [...this.entries.keys()]) if (!this.live(beeId)) this.ended(beeId);
+  }
+  dispose(): void {
+    for (const entry of this.entries.values()) this.cancel(entry);
+    this.entries.clear();
+  }
+  private probe(beeId: string, entry: CellNamespaceEntry): void {
+    const previous = entry.attempt === 0 ? null : entry.namespace;
+    let pid: number | null = entry.pid;
+    try { pid ??= this.options.resolvePid(beeId); } catch { pid = null; }
+    entry.namespace = pid ? this.options.probe(pid, entry.pid === null) : "unavailable";
+    const delay = entry.namespace === "different" ? undefined : (this.options.reprobeMs ?? CELL_NAMESPACE_REPROBE_MS)[entry.attempt];
+    if (delay !== undefined) entry.timer = (this.options.setTimer ?? unrefTimer)(() => this.reprobe(beeId, entry), delay);
+    if (entry.namespace !== previous) this.options.log(`security.confinement cell_userns bee=${beeId} pid=${pid ?? "-"} namespace=${entry.namespace} attempt=${entry.attempt}${delay === undefined ? "" : ` reprobe_ms=${delay}`}`);
+    else if (delay === undefined) this.options.log(`security.confinement cell_userns_settled bee=${beeId} pid=${pid ?? "-"} namespace=${entry.namespace} attempt=${entry.attempt}`);
+    this.options.changed();
+  }
+  private retainUnisolated(beeId: string, entry: CellNamespaceEntry): void {
+    if (entry.namespace !== "same") return;
+    const key = `${beeId}:${entry.pid ?? "-"}`;
+    if (this.retained.has(key)) return;
+    this.retained.add(key);
+    this.options.log(`security.confinement cell_userns_unisolated_retained bee=${beeId} pid=${entry.pid ?? "-"}`);
+  }
+  private reprobe(beeId: string, entry: CellNamespaceEntry): void {
+    entry.timer = null;
+    if (this.entries.get(beeId) !== entry) return;
+    try {
+      if (!this.live(beeId)) { this.ended(beeId); return; }
+      entry.attempt += 1;
+      this.probe(beeId, entry);
+    } catch { this.options.log(`security.confinement cell_userns_reprobe_failed bee=${beeId}`); }
+  }
+  private live(beeId: string): boolean {
+    try { return this.options.live(beeId); } catch { return true; }
+  }
+  private cancel(entry: CellNamespaceEntry | undefined): void {
+    if (!entry?.timer) return;
+    (this.options.clearTimer ?? clearTimeout)(entry.timer);
+    entry.timer = null;
+  }
+}
+function unrefTimer(run: () => void, delayMs: number): Timer {
+  const timer = setTimeout(run, delayMs);
+  timer.unref();
+  return timer;
 }
 function kernel(platform: string | undefined): string { return platform ?? (type() === "Linux" ? "linux" : type()); }
 export function classifyPeer(peer: LocalPeer, options: {platform?: string; proc?: ProcReader; owner: () => PeerOwner | null}): PeerClass {

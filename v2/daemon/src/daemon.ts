@@ -2,7 +2,7 @@ import { ChildHealthMonitor } from "./childHealth.ts";
 import { PROCESS_CPU_SAMPLE_MS, ProcessCpuMeter } from "./processCpu.ts";
 import type { SchedulingStatus } from "../../core/src/processScheduling.ts";
 import type { LoginFlowError } from "../../core/src/loginFlow.ts";
-import { assertConfinedSpawn, ConfinedAdmission, assertConfinedVerb, bwrapMode, classifyPeer, peerConfinement, peerOwner, runtimeUserNamespace, strictConfinementReasons, type PeerOwner } from "./confinedPeer.ts";
+import { assertConfinedSpawn, CellNamespaceWatch, ConfinedAdmission, assertConfinedVerb, bwrapMode, classifyPeer, peerConfinement, peerOwner, runnerHostUserNamespace, runtimeUserNamespace, strictConfinementReasons, type PeerOwner } from "./confinedPeer.ts";
 import { admitSecretExecution } from "./secretExecution.ts";
 import type { BeeTellParams, BeeReactParams, HumanOutputMode, BeeTellResult, BeeReactResult, SetHumanOutputModeResult } from "../../core/src/humanOutputTypes.ts";
 import type { AutomationKind, HumanChatAdmission } from "../../core/src/types.ts";
@@ -1570,6 +1570,7 @@ export class HiveDaemon {
       if (this.identityRecoveryTimer) clearInterval(this.identityRecoveryTimer);
       if (this.loopDelayTimer) clearInterval(this.loopDelayTimer);
       if (this.processCpuTimer) clearInterval(this.processCpuTimer);
+      this.cellNamespaces.dispose();
       this.loopDelay?.disable();
       this.tickTimer = null;
       await this.quotaRecovery?.stop();
@@ -1999,6 +2000,7 @@ export class HiveDaemon {
       this.authResume?.reconcile();
       this.performance.measureSync("daemon.tick.core", () => {
         core.step();
+        if (this.cellNamespaces.size > 0) this.cellNamespaces.prune();
         if (this.quotaRecoveryLive || changed(changes => changes.any)) this.quotaRecoveryLive = (this.quotaRecovery?.reconcile() ?? 0) > 0;
       });
       tStep = Date.now();
@@ -3557,14 +3559,28 @@ export class HiveDaemon {
       sandboxed = sandboxEnabled(this.cfg.nodeKind, cell.sandbox ?? this.cfg.cellSandbox);
     } catch { this.log("security.confinement cell_sandbox_unresolved assumed=sandboxed"); }
     try {
-      if (!sandboxed) return;
-      this.cellNamespaces.set(beeId, pid ? runtimeUserNamespace(pid) : "unavailable");
-      if ([...this.cellNamespaces.values()].some(value => value !== "different")) this.confinementReason("cell_userns_unisolated");
-      else if (this.confinementReasons.delete("cell_userns_unisolated")) this.log(`security.confinement strict=${this.confinementReasons.size > 0} reasons=${[...this.confinementReasons].join(",")}`);
+      if (sandboxed) this.cellNamespaces.observe(beeId, pid);
+      else this.cellNamespaces.forget(beeId);
     } catch { this.log("security.confinement cell_namespace_unrecorded"); }
   }
 
-  private readonly cellNamespaces = new Map<string, "same" | "different" | "unavailable">();
+  private cellNamespacesChanged(): void {
+    if (this.cellNamespaces.unisolated()) this.confinementReason("cell_userns_unisolated");
+    else if (this.confinementReasons.delete("cell_userns_unisolated")) this.log(`security.confinement strict=${this.confinementReasons.size > 0} reasons=${[...this.confinementReasons].join(",")}`);
+  }
+
+  private cellRuntimeHostPid(beeId: string): number | null {
+    const generation = this.store?.currentRuntime(beeId)?.generation;
+    return generation === undefined ? null : this.driver?.procOf(beeId, generation)?.pid ?? null;
+  }
+
+  private readonly cellNamespaces = new CellNamespaceWatch({
+    probe: (pid, runnerHost) => runnerHost ? runnerHostUserNamespace(pid) : runtimeUserNamespace(pid),
+    resolvePid: beeId => this.stopping ? null : this.cellRuntimeHostPid(beeId),
+    live: beeId => this.stopping || !this.driver || this.driver.hasRetainedProcess(beeId),
+    changed: () => this.cellNamespacesChanged(),
+    log: line => this.log(line),
+  });
   private readonly confinementReasons = new Set<string>();
   private confinementBwrap = {path: null as string | null, setuid: false};
   private confinementReason(reason: string): void {
