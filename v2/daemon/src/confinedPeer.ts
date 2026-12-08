@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, openSync, readFileSync, readlinkSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { type } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { LocalPeer } from "./peerCredentials.ts";
 import { RpcError } from "./protocol.ts";
 import type { RpcConn } from "./rpc.ts";
@@ -16,7 +16,8 @@ export interface ProcReader {
   userns(fd: number): string;
   selfUserns(): string;
   children?(fd: number, pid: number): number[];
-  name?(fd: number): string;
+  exe?(fd: number): string;
+  cmdline?(fd: number): string;
   close(fd: number): void;
 }
 export const procReader: ProcReader = {
@@ -30,10 +31,8 @@ export const procReader: ProcReader = {
   userns: fd => readlinkSync(`/proc/self/fd/${fd}/ns/user`),
   selfUserns: () => readlinkSync("/proc/self/ns/user"),
   children: fd => readdirSync(`/proc/self/fd/${fd}/task`).flatMap(tid => readFileSync(`/proc/self/fd/${fd}/task/${tid}/children`, "utf8").trim().split(/\s+/).filter(Boolean).map(Number)),
-  name: fd => {
-    const stat = readFileSync(`/proc/self/fd/${fd}/stat`, "utf8");
-    return stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
-  },
+  exe: fd => readlinkSync(`/proc/self/fd/${fd}/exe`).replace(/ \(deleted\)$/, ""),
+  cmdline: fd => readFileSync(`/proc/self/fd/${fd}/cmdline`, "utf8"),
   close: closeSync,
 };
 export function peerUserNamespace(peer: LocalPeer | undefined, proc: ProcReader = procReader): "same" | "different" | "unavailable" {
@@ -48,39 +47,71 @@ export function peerUserNamespace(peer: LocalPeer | undefined, proc: ProcReader 
   } catch { return "unavailable"; }
   finally { if (fd !== undefined) proc.close(fd); }
 }
-export function runtimeUserNamespace(pid: number, proc: ProcReader = procReader, seen = new Set<number>()): RuntimeNamespace {
-  if (seen.size >= 64 || seen.has(pid)) return "unavailable";
-  seen.add(pid);
+export type RuntimeNamespace = "same" | "different" | "pending" | "unavailable";
+export interface NamespaceWalkOptions { isSandboxWrapper?(exe: string): boolean }
+interface ProcessImage { exe: string; cmdline: string }
+interface NamespaceWalk { proc: ProcReader; seen: Set<number>; isSandboxWrapper(exe: string): boolean }
+export function runtimeUserNamespace(pid: number, proc: ProcReader = procReader, options: NamespaceWalkOptions = {}): RuntimeNamespace {
+  return walkNamespace(pid, namespaceWalk(proc, options), null);
+}
+export function runnerHostUserNamespace(pid: number, proc: ProcReader = procReader, options: NamespaceWalkOptions = {}): RuntimeNamespace {
+  const walk = namespaceWalk(proc, options);
+  walk.seen.add(pid);
+  let fd: number | undefined;
+  try {
+    const opened = fd = proc.open(pid);
+    if (proc.userns(opened) !== proc.selfUserns()) return "unavailable";
+    return descendantNamespace(pid, opened, proc.birth(opened), walk, processImage(proc, opened), true, () => "pending");
+  } catch { return "unavailable"; }
+  finally { if (fd !== undefined) proc.close(fd); }
+}
+export function trustedSandboxWrapper(bwrapPath: string | null): (exe: string) => boolean {
+  return exe => {
+    if (bwrapPath !== null && exe === bwrapPath) return true;
+    if (basename(exe) !== "bwrap") return false;
+    try {
+      const stat = statSync(exe);
+      return stat.isFile() && stat.uid === 0 && (stat.mode & 0o022) === 0;
+    } catch { return false; }
+  };
+}
+function namespaceWalk(proc: ProcReader, options: NamespaceWalkOptions): NamespaceWalk {
+  return {proc, seen: new Set(), isSandboxWrapper: options.isSandboxWrapper ?? (() => false)};
+}
+function processImage(proc: ProcReader, fd: number): () => ProcessImage {
+  let image: ProcessImage | undefined;
+  const read = (field: "exe" | "cmdline"): string => { try { return proc[field]?.(fd) ?? ""; } catch { return ""; } };
+  return () => image ??= {exe: read("exe"), cmdline: read("cmdline")};
+}
+function walkNamespace(pid: number, walk: NamespaceWalk, parent: (() => ProcessImage) | null): RuntimeNamespace {
+  if (walk.seen.size >= 64 || walk.seen.has(pid)) return "unavailable";
+  walk.seen.add(pid);
+  const {proc} = walk;
   let fd: number | undefined;
   try {
     const opened = fd = proc.open(pid);
     const birth = proc.birth(opened);
     if (proc.userns(opened) !== proc.selfUserns()) return proc.birth(opened) === birth ? "different" : "unavailable";
-    return descendantNamespace(pid, opened, birth, proc, seen, () => SANDBOX_WRAPPERS.has(proc.name?.(opened) ?? "") ? "pending" : "same");
+    const image = processImage(proc, opened);
+    const wrapper = () => image().exe !== "" && walk.isSandboxWrapper(image().exe);
+    const unexecFork = () => { const own = image(), host = parent?.(); return !!host && own.exe !== "" && own.exe === host.exe && own.cmdline === host.cmdline; };
+    return descendantNamespace(pid, opened, birth, walk, image, wrapper(), () => wrapper() || unexecFork() ? "pending" : "same");
   } catch { return "unavailable"; }
   finally { if (fd !== undefined) proc.close(fd); }
 }
-export function runnerHostUserNamespace(pid: number, proc: ProcReader = procReader): RuntimeNamespace {
-  let fd: number | undefined;
-  try {
-    fd = proc.open(pid);
-    if (proc.userns(fd) !== proc.selfUserns()) return "unavailable";
-    return descendantNamespace(pid, fd, proc.birth(fd), proc, new Set([pid]), () => "pending");
-  } catch { return "unavailable"; }
-  finally { if (fd !== undefined) proc.close(fd); }
-}
-function descendantNamespace(pid: number, fd: number, birth: string, proc: ProcReader, seen: Set<number>, leaf: () => RuntimeNamespace): RuntimeNamespace {
-  const children = proc.children?.(fd, pid) ?? [];
-  const result = children.length ? children.map(child => runtimeUserNamespace(child, proc, seen)) : [leaf()];
-  if (proc.birth(fd) !== birth || result.includes("unavailable")) return "unavailable";
+function descendantNamespace(pid: number, fd: number, birth: string, walk: NamespaceWalk, image: () => ProcessImage, trusted: boolean, leaf: () => RuntimeNamespace): RuntimeNamespace {
+  const children = walk.proc.children?.(fd, pid) ?? [];
+  const result = children.length ? children.map(child => walkNamespace(child, walk, image)) : [leaf()];
+  if (walk.proc.birth(fd) !== birth || result.includes("unavailable")) return "unavailable";
   if (result.every(value => value === "different")) return "different";
-  return result.includes("same") ? "same" : "pending";
+  if (!children.length) return result[0]!;
+  return trusted && !result.includes("same") ? "pending" : "same";
 }
-const SANDBOX_WRAPPERS = new Set(["bwrap"]);
-export type RuntimeNamespace = "same" | "different" | "pending" | "unavailable";
 export const CELL_NAMESPACE_REPROBE_MS: readonly number[] = [50, 150, 400, 1000, 2500, 5000, 10000, 30000];
+export const CELL_NAMESPACE_PENDING_GRACE_MS = 3000;
+export const CELL_NAMESPACE_RETAINED_MAX = 256;
 type Timer = ReturnType<typeof setTimeout>;
-interface CellNamespaceEntry { pid: number | null; namespace: RuntimeNamespace; attempt: number; timer: Timer | null }
+interface CellNamespaceEntry { pid: number | null; generation: number | null; since: number; namespace: RuntimeNamespace; attempt: number; timer: Timer | null; graceTimer: Timer | null }
 export interface CellNamespaceWatchOptions {
   probe(pid: number, runnerHost: boolean): RuntimeNamespace;
   resolvePid(beeId: string): number | null;
@@ -88,29 +119,35 @@ export interface CellNamespaceWatchOptions {
   changed(): void;
   log(line: string): void;
   reprobeMs?: readonly number[];
+  pendingGraceMs?: number;
+  now?(): number;
   setTimer?(run: () => void, delayMs: number): Timer;
   clearTimer?(timer: Timer): void;
 }
 export class CellNamespaceWatch {
   private readonly entries = new Map<string, CellNamespaceEntry>();
   private readonly retained = new Set<string>();
+  private retainedOverflow = false;
   private readonly options: CellNamespaceWatchOptions;
   constructor(options: CellNamespaceWatchOptions) { this.options = options; }
   get size(): number { return this.entries.size; }
   has(beeId: string): boolean { return this.entries.has(beeId); }
   namespace(beeId: string): RuntimeNamespace | undefined { return this.entries.get(beeId)?.namespace; }
-  retainedUnisolated(): number { return this.retained.size; }
+  retainedUnisolated(): number { return this.retained.size + (this.retainedOverflow ? 1 : 0); }
   unisolated(): boolean {
-    if (this.retained.size > 0) return true;
-    for (const entry of this.entries.values()) if (entry.namespace !== "different") return true;
+    if (this.retained.size > 0 || this.retainedOverflow) return true;
+    for (const entry of this.entries.values()) if (this.blocking(entry)) return true;
     return false;
   }
-  observe(beeId: string, pid: number | null): void {
+  observe(beeId: string, pid: number | null, generation: number | null): void {
     const replaced = this.entries.get(beeId);
     this.cancel(replaced);
-    if (replaced) this.retainUnisolated(beeId, replaced);
-    const entry: CellNamespaceEntry = {pid, namespace: "unavailable", attempt: 0, timer: null};
+    const sameGeneration = replaced !== undefined && replaced.generation === generation;
+    if (replaced && !sameGeneration) this.retainUnisolated(beeId, replaced);
+    const entry: CellNamespaceEntry = {pid, generation, since: sameGeneration ? replaced.since : this.now(), namespace: "unavailable", attempt: 0, timer: null, graceTimer: null};
     this.entries.set(beeId, entry);
+    const graceLeft = entry.since + this.grace() - this.now();
+    if (graceLeft > 0) entry.graceTimer = this.setTimer(() => this.graceExpired(beeId, entry), graceLeft);
     this.probe(beeId, entry);
   }
   forget(beeId: string): void {
@@ -134,23 +171,36 @@ export class CellNamespaceWatch {
     for (const entry of this.entries.values()) this.cancel(entry);
     this.entries.clear();
   }
+  private blocking(entry: CellNamespaceEntry): boolean {
+    if (entry.namespace === "different") return false;
+    return entry.namespace !== "pending" || this.now() - entry.since >= this.grace();
+  }
   private probe(beeId: string, entry: CellNamespaceEntry): void {
     const previous = entry.attempt === 0 ? null : entry.namespace;
     let pid: number | null = entry.pid;
     try { pid ??= this.options.resolvePid(beeId); } catch { pid = null; }
     entry.namespace = pid ? this.options.probe(pid, entry.pid === null) : "unavailable";
     const delay = entry.namespace === "different" ? undefined : (this.options.reprobeMs ?? CELL_NAMESPACE_REPROBE_MS)[entry.attempt];
-    if (delay !== undefined) entry.timer = (this.options.setTimer ?? unrefTimer)(() => this.reprobe(beeId, entry), delay);
-    if (entry.namespace !== previous) this.options.log(`security.confinement cell_userns bee=${beeId} pid=${pid ?? "-"} namespace=${entry.namespace} attempt=${entry.attempt}${delay === undefined ? "" : ` reprobe_ms=${delay}`}`);
-    else if (delay === undefined) this.options.log(`security.confinement cell_userns_settled bee=${beeId} pid=${pid ?? "-"} namespace=${entry.namespace} attempt=${entry.attempt}`);
+    if (delay !== undefined) entry.timer = this.setTimer(() => this.reprobe(beeId, entry), delay);
+    if (entry.namespace !== previous) this.options.log(`security.confinement cell_userns bee=${beeId} generation=${entry.generation ?? "-"} pid=${pid ?? "-"} namespace=${entry.namespace} attempt=${entry.attempt}${delay === undefined ? "" : ` reprobe_ms=${delay}`}`);
+    else if (delay === undefined) this.options.log(`security.confinement cell_userns_settled bee=${beeId} generation=${entry.generation ?? "-"} pid=${pid ?? "-"} namespace=${entry.namespace} attempt=${entry.attempt}`);
     this.options.changed();
+  }
+  private graceExpired(beeId: string, entry: CellNamespaceEntry): void {
+    entry.graceTimer = null;
+    if (this.entries.get(beeId) !== entry) return;
+    try {
+      if (entry.namespace === "pending") this.options.log(`security.confinement cell_userns_pending_grace_expired bee=${beeId} generation=${entry.generation ?? "-"}`);
+      this.options.changed();
+    } catch { this.options.log(`security.confinement cell_userns_grace_failed bee=${beeId}`); }
   }
   private retainUnisolated(beeId: string, entry: CellNamespaceEntry): void {
     if (entry.namespace !== "same") return;
-    const key = `${beeId}:${entry.pid ?? "-"}`;
-    if (this.retained.has(key)) return;
-    this.retained.add(key);
-    this.options.log(`security.confinement cell_userns_unisolated_retained bee=${beeId} pid=${entry.pid ?? "-"}`);
+    const key = `${beeId}:${entry.generation ?? "-"}:${entry.pid ?? "-"}`;
+    if (this.retained.has(key) || this.retainedOverflow) return;
+    if (this.retained.size >= CELL_NAMESPACE_RETAINED_MAX) this.retainedOverflow = true;
+    else this.retained.add(key);
+    this.options.log(`security.confinement cell_userns_unisolated_retained bee=${beeId} generation=${entry.generation ?? "-"} pid=${entry.pid ?? "-"}${this.retainedOverflow ? " overflow=true" : ""}`);
   }
   private reprobe(beeId: string, entry: CellNamespaceEntry): void {
     entry.timer = null;
@@ -164,10 +214,14 @@ export class CellNamespaceWatch {
   private live(beeId: string): boolean {
     try { return this.options.live(beeId); } catch { return true; }
   }
+  private now(): number { return (this.options.now ?? Date.now)(); }
+  private grace(): number { return this.options.pendingGraceMs ?? CELL_NAMESPACE_PENDING_GRACE_MS; }
+  private setTimer(run: () => void, delayMs: number): Timer { return (this.options.setTimer ?? unrefTimer)(run, delayMs); }
   private cancel(entry: CellNamespaceEntry | undefined): void {
-    if (!entry?.timer) return;
-    (this.options.clearTimer ?? clearTimeout)(entry.timer);
+    if (!entry) return;
+    for (const timer of [entry.timer, entry.graceTimer]) if (timer) (this.options.clearTimer ?? clearTimeout)(timer);
     entry.timer = null;
+    entry.graceTimer = null;
   }
 }
 function unrefTimer(run: () => void, delayMs: number): Timer {

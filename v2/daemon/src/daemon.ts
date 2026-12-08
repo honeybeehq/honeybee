@@ -2,7 +2,7 @@ import { ChildHealthMonitor } from "./childHealth.ts";
 import { PROCESS_CPU_SAMPLE_MS, ProcessCpuMeter } from "./processCpu.ts";
 import type { SchedulingStatus } from "../../core/src/processScheduling.ts";
 import type { LoginFlowError } from "../../core/src/loginFlow.ts";
-import { assertConfinedSpawn, CellNamespaceWatch, ConfinedAdmission, assertConfinedVerb, bwrapMode, classifyPeer, peerConfinement, peerOwner, runnerHostUserNamespace, runtimeUserNamespace, strictConfinementReasons, type PeerOwner } from "./confinedPeer.ts";
+import { assertConfinedSpawn, CellNamespaceWatch, ConfinedAdmission, assertConfinedVerb, bwrapMode, classifyPeer, peerConfinement, peerOwner, runnerHostUserNamespace, runtimeUserNamespace, strictConfinementReasons, trustedSandboxWrapper, type PeerOwner } from "./confinedPeer.ts";
 import { admitSecretExecution } from "./secretExecution.ts";
 import type { BeeTellParams, BeeReactParams, HumanOutputMode, BeeTellResult, BeeReactResult, SetHumanOutputModeResult } from "../../core/src/humanOutputTypes.ts";
 import type { AutomationKind, HumanChatAdmission } from "../../core/src/types.ts";
@@ -3551,15 +3551,17 @@ export class HiveDaemon {
   private observeCellRuntimeNamespace(beeId: string, pid: number | null): void {
     if (this.stopping || !this.store || process.platform !== "linux") return;
     let sandboxed = true;
+    let generation: number | null = null;
     try {
       const bee = this.store.getBee(beeId);
-      if (bee?.substrate !== "cell") return;
+      if (bee?.substrate !== "cell") { this.cellNamespaces.ended(beeId); return; }
+      generation = this.store.currentRuntime(beeId)?.generation ?? null;
       const cell = bee.cellId ? this.store.getCell(bee.cellId) : null;
       if (!cell || cell.state === "removed") throw new Error("cell_unresolved");
       sandboxed = sandboxEnabled(this.cfg.nodeKind, cell.sandbox ?? this.cfg.cellSandbox);
     } catch { this.log("security.confinement cell_sandbox_unresolved assumed=sandboxed"); }
     try {
-      if (sandboxed) this.cellNamespaces.observe(beeId, pid);
+      if (sandboxed) this.cellNamespaces.observe(beeId, pid, generation);
       else this.cellNamespaces.forget(beeId);
     } catch { this.log("security.confinement cell_namespace_unrecorded"); }
   }
@@ -3575,7 +3577,10 @@ export class HiveDaemon {
   }
 
   private readonly cellNamespaces = new CellNamespaceWatch({
-    probe: (pid, runnerHost) => runnerHost ? runnerHostUserNamespace(pid) : runtimeUserNamespace(pid),
+    probe: (pid, runnerHost) => {
+      const options = {isSandboxWrapper: trustedSandboxWrapper(this.confinementBwrap.path)};
+      return runnerHost ? runnerHostUserNamespace(pid, undefined, options) : runtimeUserNamespace(pid, undefined, options);
+    },
     resolvePid: beeId => this.stopping ? null : this.cellRuntimeHostPid(beeId),
     live: beeId => this.stopping || !this.driver || this.driver.hasRetainedProcess(beeId),
     changed: () => this.cellNamespacesChanged(),

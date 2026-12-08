@@ -14,6 +14,7 @@ const namespaceWatch = (owner: Record<string, unknown>) => new CellNamespaceWatc
   changed: () => (owner.cellNamespacesChanged as () => void).call(owner),
   log: () => {},
   reprobeMs: [],
+  pendingGraceMs: 0,
 });
 
 test("Cell runtime readiness records the namespace fail-closed when the Cell row cannot be resolved", {skip: process.platform !== "linux"}, () => {
