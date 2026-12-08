@@ -103,8 +103,10 @@ import {
   type BeeHandoffFailure,
   type BeeHandoffPhase,
   type BeeHandoffRow,
+  type BeeHandoffSeed,
   type BeeHandoffStopAt,
   type BeeHandoffView,
+  type BeeHandoffWake,
   type HandoffContext,
   type TranscriptSegmentRow,
   type TranscriptSegmentObjectRow,
@@ -125,7 +127,9 @@ import {
   HandoffInProgressError,
   HandoffNotFoundError,
   StaleGenerationError,
+  BEE_HANDOFF_SEEDS,
   BEE_HANDOFF_STOP_AT,
+  BEE_HANDOFF_WAKES,
   ActionClaimedError,
   ActionKindUnknownError,
   ActionNotFoundError,
@@ -233,7 +237,7 @@ import {
 import { deliveredSenderKind } from "./automation.ts";
 import { lastMessageExcerpt } from "./lastMessage.ts";
 import { beeTokenTotals, parseBeeTokenTotals, parseTokenTally } from "./tokenTally.ts";
-import { ACCOUNT_CREDENTIAL_ATTENTION_TABLE_SQL, QUESTIONS_TABLE_SQL, ACTIONS_TABLE_SQL, AUTH_INTERRUPTIONS_TABLE_SQL, ACCOUNT_ADMISSIONS_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_V27_COLUMNS, ACCOUNT_LIMITS_TABLE_SQL, ACCOUNTS_NATIVE_INDEX_SQL, BEES_ADDITIVE_COLUMNS, BEES_ACTIVE_MOVE_INDEX_SQL, BEES_ACTIVE_HANDOFF_INDEX_SQL, BEE_HANDOFFS_TABLE_SQL, TRANSCRIPT_SEGMENTS_TABLE_SQL, TRANSCRIPT_SEGMENT_OBJECTS_SQL, TRANSCRIPT_SEGMENT_CURSOR_ADDITIVE_COLUMNS, CHAMPIONS_SQL, GATEWAYS_SQL, BEE_RESUME_BUNDLES_SQL, MAILBOX_PENDING_METADATA_INDEX_SQL, BEE_MOVES_TABLE_SQL, CELLS_TABLE_SQL, CELLS_V22_COLUMNS, CELLS_ADDITIVE_COLUMNS, CELL_OPS_TABLE_SQL, FLAGS_ADDITIVE_COLUMNS, FLAGS_EXPIRY_INDEX_SQL, HANDLE_INDEX_SQL, IDEMPOTENCY_INDEX_SQL, MAILBOX_ADDITIVE_COLUMNS, MAIL_HISTORY_BEE_INDEX_SQL, MAIL_HISTORY_INDEX_SQL, MAIL_HISTORY_PROJECTION_SQL, RUNTIMES_ADDITIVE_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION, MIN_READER_SCHEMA } from "./schema.ts";
+import { ACCOUNT_CREDENTIAL_ATTENTION_TABLE_SQL, QUESTIONS_TABLE_SQL, ACTIONS_TABLE_SQL, AUTH_INTERRUPTIONS_TABLE_SQL, ACCOUNT_ADMISSIONS_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_V27_COLUMNS, ACCOUNT_LIMITS_TABLE_SQL, ACCOUNTS_NATIVE_INDEX_SQL, BEES_ADDITIVE_COLUMNS, BEES_ACTIVE_MOVE_INDEX_SQL, BEES_ACTIVE_HANDOFF_INDEX_SQL, BEE_HANDOFFS_ADDITIVE_COLUMNS, BEE_HANDOFFS_TABLE_SQL, TRANSCRIPT_SEGMENTS_TABLE_SQL, TRANSCRIPT_SEGMENT_OBJECTS_SQL, TRANSCRIPT_SEGMENT_CURSOR_ADDITIVE_COLUMNS, CHAMPIONS_SQL, GATEWAYS_SQL, BEE_RESUME_BUNDLES_SQL, MAILBOX_PENDING_METADATA_INDEX_SQL, BEE_MOVES_TABLE_SQL, CELLS_TABLE_SQL, CELLS_V22_COLUMNS, CELLS_ADDITIVE_COLUMNS, CELL_OPS_TABLE_SQL, FLAGS_ADDITIVE_COLUMNS, FLAGS_EXPIRY_INDEX_SQL, HANDLE_INDEX_SQL, IDEMPOTENCY_INDEX_SQL, MAILBOX_ADDITIVE_COLUMNS, MAIL_HISTORY_BEE_INDEX_SQL, MAIL_HISTORY_INDEX_SQL, MAIL_HISTORY_PROJECTION_SQL, RUNTIMES_ADDITIVE_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION, MIN_READER_SCHEMA } from "./schema.ts";
 import { beeMoveReviveKey, beeMoveStopKey, beeMoveTransitionLegal, toBeeMoveView } from "./cellMove.ts";
 import {
   ACTION_DISPATCH_SENDER,
@@ -986,6 +990,8 @@ function mapBeeHandoff(r: Row): BeeHandoffRow {
     sourceWasLive: Number(r.source_was_live ?? 0) === 1,
     targetEnv: JSON.parse((r.to_env as string | null) ?? "{}") as Record<string, string>,
     targetSessionLogPath: (r.to_session_log_path as string | null) ?? null,
+    wake: (r.wake as BeeHandoffWake | undefined) ?? "now",
+    seed: (r.seed as BeeHandoffSeed | undefined) ?? "extractive",
   };
 }
 
@@ -2432,6 +2438,7 @@ export class CoreStore {
     this.db.exec(BEE_MOVES_TABLE_SQL);
     this.db.exec(CELL_OPS_TABLE_SQL);
     this.db.exec(BEE_HANDOFFS_TABLE_SQL);
+    this.addMissingColumns("bee_handoffs", BEE_HANDOFFS_ADDITIVE_COLUMNS);
     this.db.exec(TRANSCRIPT_SEGMENTS_TABLE_SQL);
     this.db.exec(TRANSCRIPT_SEGMENT_OBJECTS_SQL);
     this.addMissingColumns("transcript_segment_cursors", TRANSCRIPT_SEGMENT_CURSOR_ADDITIVE_COLUMNS);
@@ -2595,7 +2602,7 @@ export class CoreStore {
     return { schemaVersion: read("schema_version"), minReaderSchema: read("min_reader_schema") };
   }
 
-  private addMissingColumns(table: "bees" | "mailbox" | "cells" | "transcript_segment_cursors", columns: ReadonlyArray<readonly [name: string, ddl: string]>): void {
+  private addMissingColumns(table: "bees" | "mailbox" | "cells" | "transcript_segment_cursors" | "bee_handoffs", columns: ReadonlyArray<readonly [name: string, ddl: string]>): void {
     const existing = new Set(
       (this.stmt(`SELECT name FROM pragma_table_info('${table}')`).all() as Row[]).map((c) => String(c.name)),
     );
@@ -4338,10 +4345,11 @@ export class CoreStore {
    * one, and returning to the args the live runtime started with cancels the
    * restart. Only a restart that is already executing refuses.
    */
-  reconfigureBee(beeId: string, args: string[] | null, env?: Record<string, string>):
+  reconfigureBee(beeId: string, args: string[] | null, env?: Record<string, string>, opts?: { force?: boolean }):
     | { outcome: "queued"; commandId: number }
     | { outcome: "recorded" | "unchanged"; bee: BeeRow } {
     const next = normalizeBeeArgs(args, "reconfigureBee");
+    const forced = opts?.force === true;
     return this.tx(() => {
       const bee = this.mustGetBee(beeId);
       const rt = this.currentRuntime(beeId);
@@ -4367,25 +4375,31 @@ export class CoreStore {
       const live = rt !== null && rt.state !== "stopped";
       const envChanged = env !== undefined && this.setBeeEnv(beeId, env).applied;
       const pendingEnv = pending?.args.envApplied === true;
-      if (live && pending && pendingEnv && !envChanged && sameArgs(bee.args, next)) return { outcome: "queued", commandId: pending.id };
-      if (!live || (sameArgs(runningArgs, next) && !envChanged && !pendingEnv)) {
+      const pendingForced = pending?.args.forced === true;
+      if (live && pending && (pendingEnv || pendingForced) && !envChanged && sameArgs(bee.args, next)) {
+        if (forced && !pendingForced) this.stmt("UPDATE commands SET args = json_set(args, '$.forced', json('true')) WHERE id = ?").run(pending.id);
+        return { outcome: "queued", commandId: pending.id };
+      }
+      if (!live || (!forced && !pendingForced && sameArgs(runningArgs, next) && !envChanged && !pendingEnv)) {
         if (pending) this.mootModelChange(pending, "superseded_by_model_change");
         const changed = this.applyArgs(beeId, next);
         return { outcome: changed || envChanged ? "recorded" : "unchanged", bee: this.mustGetBee(beeId) };
       }
       if (pending?.args.argsApplied === true && sameArgs(bee.args, next)) {
         if (envChanged && !pendingEnv) this.stmt("UPDATE commands SET args = json_set(args, '$.envApplied', json('true')) WHERE id = ?").run(pending.id);
+        if (forced && !pendingForced) this.stmt("UPDATE commands SET args = json_set(args, '$.forced', json('true')) WHERE id = ?").run(pending.id);
         return { outcome: "queued", commandId: pending.id };
       }
       this.applyArgs(beeId, next);
       if (pending) this.mootModelChange(pending, "superseded_by_model_change");
       const command = this.enqueueCommand("stop", beeId, {
         cause: "stopped_by_system",
-        reason: envChanged && sameArgs(runningArgs, next) ? "env_change" : "args_change",
+        reason: forced && sameArgs(runningArgs, next) && !envChanged ? "forced_restart" : envChanged && sameArgs(runningArgs, next) ? "env_change" : "args_change",
         replacementArgs: next,
         previousArgs: runningArgs,
         argsApplied: true,
         ...(envChanged || pendingEnv ? { envApplied: true } : {}),
+        ...(forced || pendingForced ? { forced: true } : {}),
         thenRevive: true,
       });
       return { outcome: "queued", commandId: command.id };
@@ -11032,6 +11046,8 @@ export class CoreStore {
     target: { agent: string; args: string[] | null; account: string | null; env: Record<string, string> };
     instruction: string | null;
     stopAt: BeeHandoffStopAt;
+    wake?: BeeHandoffWake;
+    seed?: BeeHandoffSeed;
     /** Session log file for the target segment; default = `<bee log>.s<n>.jsonl` beside the bee's current log. */
     targetSessionLogPath?: string | null;
   }): BeeHandoffRow {
@@ -11040,6 +11056,17 @@ export class CoreStore {
     }
     if (!(BEE_HANDOFF_STOP_AT as readonly string[]).includes(input.stopAt)) {
       throw new CoreError(`admitBeeHandoff: stopAt must be one of ${BEE_HANDOFF_STOP_AT.join(", ")}`);
+    }
+    const wake: BeeHandoffWake = input.wake ?? "now";
+    if (!(BEE_HANDOFF_WAKES as readonly string[]).includes(wake)) {
+      throw new CoreError(`admitBeeHandoff: wake must be one of ${BEE_HANDOFF_WAKES.join(", ")}`);
+    }
+    const seed: BeeHandoffSeed = input.seed ?? (wake === "on_mail" ? "none" : "extractive");
+    if (!(BEE_HANDOFF_SEEDS as readonly string[]).includes(seed)) {
+      throw new CoreError(`admitBeeHandoff: seed must be one of ${BEE_HANDOFF_SEEDS.join(", ")}`);
+    }
+    if (wake === "on_mail" && seed !== "none") {
+      throw new CoreError("admitBeeHandoff: wake 'on_mail' requires seed 'none'");
     }
     const targetArgs = normalizeBeeArgs(input.target.args, "admitBeeHandoff");
     return this.tx(() => {
@@ -11081,9 +11108,9 @@ export class CoreStore {
           `INSERT INTO bee_handoffs(id, bee_id, idempotency_key, request_hash, phase, source_generation, target_generation,
              from_agent, from_args, from_account, from_provider_session_id, from_segment_id,
              to_agent, to_args, to_account, to_segment_id, to_env, to_session_log_path,
-             instruction, stop_at, source_was_live, stop_command_key, revive_command_key, seed_message_id,
+             instruction, stop_at, wake, seed, source_was_live, stop_command_key, revive_command_key, seed_message_id,
              context_json, failure_json, created_at, updated_at)
-           VALUES(?, ?, ?, ?, 'stopping', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
+           VALUES(?, ?, ?, ?, 'stopping', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
         )
         .run(
           id,
@@ -11103,6 +11130,8 @@ export class CoreStore {
           targetLog,
           input.instruction,
           input.stopAt,
+          wake,
+          seed,
           sourceWasLive ? 1 : 0,
           stopKey,
           reviveKey,
@@ -11138,7 +11167,7 @@ export class CoreStore {
    * seed mailbox row, enqueue the fenced revive, phase `starting`. Requires
    * phase `summarizing` and the source generation stopped.
    */
-  switchBeeHandoff(handoffId: string, context: HandoffContext): BeeHandoffRow {
+  switchBeeHandoff(handoffId: string, context: HandoffContext | null): BeeHandoffRow {
     return this.tx(() => {
       const previous = this.mustBeeHandoff(handoffId);
       if (previous.phase === "starting" || previous.phase === "complete") return previous;
@@ -11207,19 +11236,32 @@ export class CoreStore {
       // spawn_failed described the OLD harness; the target starts with a fresh budget.
       const flagged = this.activeFlags(previous.beeId).some((f) => f.flag === "spawn_failed");
       if (flagged) this.clearFlag(previous.beeId, "spawn_failed", `handoff ${handoffId}: target harness starts fresh`);
-      const seedBody = renderHandoffSeed(context, { beeName: bee.name, fromAgent: bee.agent, toAgent: previous.to.agent });
-      const seed = this.send(previous.beeId, seedBody, { sender: HANDOFF_SEED_SENDER, origin: "handoff.seed" });
+      const seed = previous.seed === "none" || context === null
+        ? null
+        : this.send(
+            previous.beeId,
+            renderHandoffSeed(context, { beeName: bee.name, fromAgent: bee.agent, toAgent: previous.to.agent }),
+            { sender: HANDOFF_SEED_SENDER, origin: "handoff.seed" },
+          );
       this.stmt(
         "UPDATE bee_handoffs SET context_json = ?, to_segment_id = ?, seed_message_id = ?, target_generation = ?, updated_at = ? WHERE id = ?",
-      ).run(JSON.stringify(context), targetSegment.id, seed.message.id, previous.sourceGeneration + 1, at, handoffId);
+      ).run(context === null ? null : JSON.stringify(context), targetSegment.id, seed?.message.id ?? null, previous.sourceGeneration + 1, at, handoffId);
       this.audit("bee.handoff_context", previous.beeId, {
         handoffId,
         beeId: previous.beeId,
         context,
-        seedMessageId: seed.message.id,
+        seedMessageId: seed?.message.id ?? null,
         targetSegmentId: targetSegment.id,
         targetGeneration: previous.sourceGeneration + 1,
       });
+      if (previous.wake === "on_mail") {
+        this.stmt("UPDATE bees SET active_handoff_id = NULL WHERE id = ? AND active_handoff_id = ?").run(previous.beeId, handoffId);
+        const done = this.applySetBeeHandoffPhase(handoffId, "complete");
+        if (this.undeliveredMessages(previous.beeId).some((message) => message.deliveryHold?.stage !== "held")) {
+          this.applyWakeIfNeeded(previous.beeId);
+        }
+        return done;
+      }
       this.applyEnqueue("revive", previous.beeId, { reason: "bee.handoff" }, previous.sourceGeneration, previous.reviveCommandKey);
       return this.applySetBeeHandoffPhase(handoffId, "starting");
     });

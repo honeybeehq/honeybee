@@ -35,8 +35,10 @@ import type {
   ActionStatus,
   ActionView,
   AuditRow,
+  BeeHandoffSeed,
   BeeHandoffStopAt,
   BeeHandoffView,
+  BeeHandoffWake,
   BeeMoveView,
   BeeRow,
   CellHoldDetail,
@@ -252,6 +254,13 @@ export const DAEMON_CAPABILITIES = [
    * bee identity, mailbox, Cell and history; only execution ownership moves.
    */
   "bee.handoff.v1",
+  /**
+   * v65: `bee.handoff` accepts `wake: 'now' | 'on_mail'`, `seed: 'extractive' | 'none'`,
+   * and `target.env` (string values set, null removes); `bee.reconfigure` accepts `force: true`
+   * to restart a live runtime at idle without changing args or env.
+   */
+  "bee.handoff.options.v1",
+  "bee.reconfigure.force.v1",
   /**
    * v24 (2026-09-16): durable per-bee action queue — `action.*` verbs, the
    * `actions` + `actionQueues` snapshot tables and their `action.put` /
@@ -3170,7 +3179,7 @@ export interface CellGcPurgeReport {
   otherIgnored: Array<{ name: string; cells: number; paths: number; bytes: number | null }>;
 }
 
-export type { BeeHandoffView, BeeHandoffStopAt, TranscriptSegmentRow };
+export type { BeeHandoffView, BeeHandoffStopAt, BeeHandoffWake, BeeHandoffSeed, TranscriptSegmentRow };
 
 /**
  * `bee.handoff` (capability `bee.handoff.v1`) — hand the SAME bee to a fresh
@@ -3225,10 +3234,16 @@ export interface BeeHandoffParams {
     args?: string[] | null;
     /** Target-harness account selector: explicit id, 'auto' (default), 'rr', or null = unbound. */
     account?: string | null;
+    /** Optional env patch applied over the bee's env (string sets, null removes; harness home env stays Honeybee-managed). */
+    env?: Record<string, string | null>;
   };
   /** Operator instruction carried into the context artifact and the seed. */
   instruction?: string;
   stopAt?: BeeHandoffStopAt;
+  /** 'now' (default) revives immediately; 'on_mail' completes stopped and wakes on the next message (requires seed 'none'). */
+  wake?: BeeHandoffWake;
+  /** 'extractive' (default for wake 'now') inserts a handoff.seed row; 'none' (default for wake 'on_mail') starts without one. */
+  seed?: BeeHandoffSeed;
   /** Fresh, complete all-other-nodes facts required when active automatic allocation applies. */
   allocationContext?: AccountAllocationContext;
   /** Active-mode automatic placement claim minted by the stable allocator owner. */

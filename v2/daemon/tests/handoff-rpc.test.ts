@@ -399,3 +399,49 @@ test("handoff.rpc.cell: a Cell bee hands off in place — same Cell, cwd, dirty 
   assert.equal(mailbox.messages.find((m) => m.id === post.messageId)?.deliveredGeneration, after.runtime?.generation);
   assert.equal(mailbox.messages.find((m) => m.id === done.seedMessageId)?.deliveredGeneration, after.runtime?.generation);
 });
+
+test("handoff.rpc.lazy-on-mail-and-env: wake on_mail switches agent, args and env without booting until next mail, keeping the same beeId", { timeout: 120_000 }, async (t) => {
+  const f = await fixture(t, { cells: true });
+  const v = await f.spawnIdle("champ-lazy", "claude", { env: { DROP_ME: "old", KEEP_ME: "still" } });
+  const beeId = v.bee!.id;
+  const req = handoffRequest(v, { agent: "codex", args: ["--model", "gpt-5"], env: { CUSTOM_FLAG: "yes", DROP_ME: null } } as Record<string, unknown>, { wake: "on_mail", seed: "none", idempotencyKey: "lazy-rpc-1" });
+  const admitted = await f.rpc<BeeHandoffResult>("bee.handoff", req);
+  const done = await f.waitPhase(admitted.id, ["complete"], "lazy handoff complete");
+  assert.equal(done.seedMessageId, null);
+  const switched = await f.view(beeId);
+  assert.equal(switched.bee?.id, beeId);
+  assert.equal(switched.bee?.agent, "codex");
+  assert.deepEqual(switched.bee?.args, ["--model", "gpt-5"]);
+  assert.equal(switched.runtime?.state, "stopped", "bee stays stopped until the next message arrives");
+  assert.equal(switched.runtime?.generation, v.runtime?.generation, "no target runtime booted yet");
+  // Idempotent replay after completion still returns deduped receipt.
+  const replayed = await f.rpc<BeeHandoffResult>("bee.handoff", req);
+  assert.equal(replayed.id, admitted.id);
+  assert.equal(replayed.deduped, true);
+  // Next message wakes on codex with the updated env (CUSTOM_FLAG set, KEEP_ME kept, DROP_ME removed).
+  const sent = await f.rpc<SendRpcResult>("send", { beeId, body: "@sh printf '%s|%s|%s' \"$CUSTOM_FLAG\" \"$KEEP_ME\" \"${DROP_ME:-unset}\" > env.txt" });
+  await waitFor(async () => {
+    const view = await f.view(beeId);
+    return existsSync(join(view.bee!.cwd, "env.txt")) && readFileSync(join(view.bee!.cwd, "env.txt"), "utf8") === "yes|still|unset";
+  }, "target woke on mail with target.env");
+  const woke = await f.view(beeId);
+  assert.equal(woke.bee?.id, beeId);
+  assert.equal(woke.bee?.agent, "codex");
+  assert.equal(woke.runtime?.generation, v.runtime!.generation + 1);
+  const mailbox = await f.rpc<MailboxResult>("mailbox", { beeId });
+  assert.equal(mailbox.messages.find((m) => m.id === sent.messageId)?.deliveredGeneration, woke.runtime?.generation);
+
+  // Forced reconfigure restarts a live bee at idle without changing args or beeId.
+  await waitFor(async () => (await f.view(beeId)).view.runtimeState === "idle", "codex idle before force restart");
+  const beforeGen = (await f.view(beeId)).runtime!.generation;
+  const forced = await f.rpc<{ outcome: string; commandId?: number }>("bee.reconfigure", { beeId, force: true, idempotencyKey: "force-restart-1" });
+  assert.equal(forced.outcome, "queued");
+  await waitFor(async () => {
+    const cur = await f.view(beeId);
+    return cur.runtime && cur.runtime.generation > beforeGen && cur.view.runtimeState === "idle" ? cur : null;
+  }, "bee restarted on force reconfigure");
+  const restarted = await f.view(beeId);
+  assert.equal(restarted.bee?.id, beeId);
+  assert.equal(restarted.bee?.agent, "codex");
+  assert.deepEqual(restarted.bee?.args, ["--model", "gpt-5"]);
+});

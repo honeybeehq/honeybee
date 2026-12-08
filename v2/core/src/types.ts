@@ -1620,7 +1620,7 @@ export type BeeHandoffPhase = (typeof BEE_HANDOFF_PHASES)[number];
 /** Closed graph. Terminal phases have no outbound edge. */
 export const BEE_HANDOFF_TRANSITIONS: Readonly<Record<BeeHandoffPhase, readonly BeeHandoffPhase[]>> = {
   stopping: ["summarizing", "failed"],
-  summarizing: ["starting", "failed"],
+  summarizing: ["starting", "complete", "failed"],
   starting: ["complete", "failed"],
   complete: [],
   failed: [],
@@ -1638,6 +1638,14 @@ export interface BeeHandoffFailure {
 /** When the source runtime is quiesced: at its next idle point, or immediately. */
 export const BEE_HANDOFF_STOP_AT = ["idle", "now"] as const;
 export type BeeHandoffStopAt = (typeof BEE_HANDOFF_STOP_AT)[number];
+
+/** Whether the handoff wakes the target runtime immediately or waits for the next message. */
+export const BEE_HANDOFF_WAKES = ["now", "on_mail"] as const;
+export type BeeHandoffWake = (typeof BEE_HANDOFF_WAKES)[number];
+
+/** Whether the handoff enqueues an extractive handoff.seed context row or starts clean. */
+export const BEE_HANDOFF_SEEDS = ["extractive", "none"] as const;
+export type BeeHandoffSeed = (typeof BEE_HANDOFF_SEEDS)[number];
 
 /** One readable transcript turn carried into the context artifact. */
 export interface HandoffContextTurn {
@@ -1723,6 +1731,10 @@ export interface BeeHandoffRow extends BeeHandoffView {
   targetEnv: Record<string, string>;
   /** Session log file the target segment writes to. */
   targetSessionLogPath: string | null;
+  /** Whether the switch revives immediately (`now`) or completes stopped until the next message (`on_mail`). */
+  wake: BeeHandoffWake;
+  /** Whether the switch inserts an extractive `handoff.seed` row (`extractive`) or starts without one (`none`). */
+  seed: BeeHandoffSeed;
 }
 
 // ---------------------------------------------------------------------------

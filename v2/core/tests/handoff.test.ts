@@ -418,3 +418,107 @@ test("handoff.answer-attribution: an answer keeps its prompt priority with rpc a
     h.cleanup();
   }
 });
+
+test("handoff.lazy-on-mail: wake on_mail + seed none switches in place without reviving or seeding, and next mail wakes the new harness", () => {
+  const h = harness();
+  const store = h.open();
+  try {
+    const { bee } = makeBee(store, "lazy-champ");
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 10, pidStartedAt: 10 });
+    store.updateRuntimeState(bee.id, 1, "idle");
+    store.recordProviderSessionId(bee.id, "claude-thread-1", 1);
+    const admitted = store.admitBeeHandoff({
+      beeId: bee.id,
+      idempotencyKey: "lazy-1",
+      requestHash: "lazy-1",
+      expected: { generation: 1, agent: "claude" },
+      target: { agent: "codex", args: ["--model", "gpt-5"], account: null, env: { FOO: "bar" } },
+      instruction: null,
+      stopAt: "idle",
+      wake: "on_mail",
+    });
+    assert.equal(admitted.wake, "on_mail");
+    assert.equal(admitted.seed, "none");
+    store.updateRuntimeState(bee.id, 1, "stopped", { exitCause: "stopped_by_system" });
+    store.setBeeHandoffPhase(admitted.id, "summarizing");
+    const done = store.switchBeeHandoff(admitted.id, null);
+    assert.equal(done.phase, "complete");
+    assert.equal(done.seedMessageId, null);
+    assert.equal(done.context, null);
+    const after = store.getBee(bee.id)!;
+    assert.equal(after.agent, "codex");
+    assert.deepEqual(after.args, ["--model", "gpt-5"]);
+    assert.deepEqual(after.env, { FOO: "bar" });
+    assert.equal(after.providerSessionId, null);
+    assert.equal(after.activeHandoffId, null);
+    assert.equal(store.undeliveredMessages(bee.id).length, 0);
+    assert.equal(store.listCommands({ beeId: bee.id }).some((c) => c.verb === "revive" && c.status === "queued"), false, "no revive enqueued while idle");
+    assert.equal(store.listTranscriptSegments(bee.id).length, 2);
+    assert.equal(store.listTranscriptSegments(bee.id)[1]?.harness, "codex");
+
+    const sent = store.send(bee.id, "hello on codex");
+    assert.ok(sent.wakeCommand, "next message wakes the switched bee on its new harness");
+    assert.deepEqual(replayAudit(store.auditRows()), store.dumpState());
+  } finally {
+    store.close();
+    h.cleanup();
+  }
+});
+
+test("handoff.lazy-on-mail.queued: wake on_mail still wakes when non-held mail was queued during stopping", () => {
+  const h = harness();
+  const store = h.open();
+  try {
+    const { bee } = makeBee(store, "lazy-queued");
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 11, pidStartedAt: 11 });
+    store.updateRuntimeState(bee.id, 1, "idle");
+    const admitted = store.admitBeeHandoff({
+      beeId: bee.id,
+      idempotencyKey: "lazy-q",
+      requestHash: "lazy-q",
+      expected: { generation: 1, agent: "claude" },
+      target: { agent: "codex", args: null, account: null, env: {} },
+      instruction: null,
+      stopAt: "idle",
+      wake: "on_mail",
+      seed: "none",
+    });
+    const mail = store.send(bee.id, "arrived while stopping");
+    assert.equal(mail.wakeCommand, null, "fenced during stopping");
+    store.updateRuntimeState(bee.id, 1, "stopped", { exitCause: "stopped_by_system" });
+    store.setBeeHandoffPhase(admitted.id, "summarizing");
+    const done = store.switchBeeHandoff(admitted.id, null);
+    assert.equal(done.phase, "complete");
+    assert.equal(store.getBee(bee.id)?.activeHandoffId, null);
+    assert.equal(store.listCommands({ beeId: bee.id }).some((c) => c.verb === "send_wake" && c.status === "queued"), true, "queued mail wakes the switched bee");
+    assert.deepEqual(replayAudit(store.auditRows()), store.dumpState());
+  } finally {
+    store.close();
+    h.cleanup();
+  }
+});
+
+test("handoff.options-validation: wake on_mail refuses extractive seed", () => {
+  const h = harness();
+  const store = h.open();
+  try {
+    const { bee } = makeBee(store, "lazy-bad");
+    assert.throws(
+      () => store.admitBeeHandoff({
+        beeId: bee.id,
+        idempotencyKey: "bad-1",
+        requestHash: "bad-1",
+        expected: { generation: 1 },
+        target: { agent: "codex", args: null, account: null, env: {} },
+        instruction: null,
+        stopAt: "idle",
+        wake: "on_mail",
+        seed: "extractive",
+      }),
+      /requires seed 'none'/,
+    );
+  } finally {
+    store.close();
+    h.cleanup();
+  }
+});

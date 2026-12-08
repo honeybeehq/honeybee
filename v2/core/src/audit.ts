@@ -662,8 +662,8 @@ export function replayAudit(rows: AuditRow[]): StateDump {
       case "bee.handoff_context": {
         const handoff = beeHandoffs.get(p.handoffId as string);
         if (!handoff) throw new Error(`audit replay: unknown handoff ${String(p.handoffId)}`);
-        handoff.context = structuredClone(p.context as BeeHandoffRow["context"]);
-        handoff.seedMessageId = p.seedMessageId as number;
+        handoff.context = p.context == null ? null : structuredClone(p.context as BeeHandoffRow["context"]);
+        handoff.seedMessageId = (p.seedMessageId as number | null) ?? null;
         handoff.to = { ...handoff.to, segmentId: p.targetSegmentId as string };
         handoff.targetGeneration = p.targetGeneration as number;
         break;

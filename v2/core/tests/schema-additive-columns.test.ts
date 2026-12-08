@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { harness, makeBee } from "./helpers.ts";
 import {
+  BEE_HANDOFFS_ADDITIVE_COLUMNS,
   BEES_ADDITIVE_COLUMNS,
   CELLS_ADDITIVE_COLUMNS,
   FLAGS_ADDITIVE_COLUMNS,
@@ -14,6 +15,7 @@ import {
 } from "../src/schema.ts";
 
 const ADDITIVE: ReadonlyArray<readonly [table: string, columns: ReadonlyArray<readonly [string, string]>]> = [
+  ["bee_handoffs", BEE_HANDOFFS_ADDITIVE_COLUMNS],
   ["bees", BEES_ADDITIVE_COLUMNS],
   ["cells", CELLS_ADDITIVE_COLUMNS],
   ["flags", FLAGS_ADDITIVE_COLUMNS],
@@ -41,9 +43,12 @@ const V63_COLUMNS = [
   "transcript_segment_cursors.token_tally",
 ];
 
+const V64_COLUMNS = [...V63_COLUMNS, "runtimes.harness_version"];
+
 const SHIPPED_ADDITIVE_COLUMNS: Readonly<Record<number, readonly string[]>> = {
   63: V63_COLUMNS,
-  64: [...V63_COLUMNS, "runtimes.harness_version"],
+  64: V64_COLUMNS,
+  65: [...V64_COLUMNS, "bee_handoffs.seed", "bee_handoffs.wake"],
 };
 
 function columnsOf(db: DatabaseSync, table: string): Set<string> {
@@ -126,7 +131,7 @@ test("a schema-63 store that already has runtimes.harness_version opens idempote
 });
 
 test("an additive column cannot ship without a SCHEMA_VERSION bump, and every older shipped store gains the new columns", () => {
-  assert.equal(SCHEMA_VERSION, 64);
+  assert.equal(SCHEMA_VERSION, 65);
   assert.equal(MIN_READER_SCHEMA, 59);
   assert.deepEqual(
     additiveColumns(),

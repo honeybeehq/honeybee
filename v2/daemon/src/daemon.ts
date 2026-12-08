@@ -91,7 +91,9 @@ import {
   filterMailbox,
   ContinuationUnsupportedError,
   MOVE_CONTINUATION_AGENTS,
+  BEE_HANDOFF_SEEDS,
   BEE_HANDOFF_STOP_AT,
+  BEE_HANDOFF_WAKES,
   HANDOFF_TRANSCRIPT_TAIL_BYTES,
   composeDeveloperInstructions,
   hashBeeHandoffRequest,
@@ -128,7 +130,9 @@ import {
   type AuditRow,
   type BeeHandoffRow,
   type BeeViewRow,
+  type BeeHandoffSeed,
   type BeeHandoffStopAt,
+  type BeeHandoffWake,
   type BeeMoveRow,
   type BeeRow,
   type RuntimeRow,
@@ -2950,8 +2954,11 @@ export class HiveDaemon {
         this.core?.observe();
         return this.withIdempotency(verb, params, () => {
           const beeId = this.requireBee(params);
-          const args = this.argsParam(params, "bee.reconfigure", true);
-          return this.mustStore().reconfigureBee(beeId, args, this.envSetParam(params, "bee.reconfigure", beeId));
+          const force = this.optionalBool(params, "force", "bee.reconfigure");
+          const args = params.args === undefined && force
+            ? this.mustStore().getBee(beeId)!.args
+            : this.argsParam(params, "bee.reconfigure", true);
+          return this.mustStore().reconfigureBee(beeId, args, this.envSetParam(params, "bee.reconfigure", beeId), force ? { force: true } : undefined);
         });
       case "cell.capture":
         return this.withIdempotency(verb, params, () => this.rpcCellCapture(params));
@@ -5340,6 +5347,35 @@ export class HiveDaemon {
       throw new RpcError("invalid_request", `bee.handoff: stopAt must be one of ${BEE_HANDOFF_STOP_AT.join("|")}`);
     }
     const stopAt = stopAtRaw as BeeHandoffStopAt;
+    const wakeRaw = params.wake ?? "now";
+    if (typeof wakeRaw !== "string" || !(BEE_HANDOFF_WAKES as readonly string[]).includes(wakeRaw)) {
+      throw new RpcError("invalid_request", `bee.handoff: wake must be one of ${BEE_HANDOFF_WAKES.join("|")}`);
+    }
+    const wake = wakeRaw as BeeHandoffWake;
+    const seedRaw = params.seed ?? (wake === "on_mail" ? "none" : "extractive");
+    if (typeof seedRaw !== "string" || !(BEE_HANDOFF_SEEDS as readonly string[]).includes(seedRaw)) {
+      throw new RpcError("invalid_request", `bee.handoff: seed must be one of ${BEE_HANDOFF_SEEDS.join("|")}`);
+    }
+    const seed = seedRaw as BeeHandoffSeed;
+    if (wake === "on_mail" && seed !== "none") {
+      throw new RpcError("invalid_request", "bee.handoff: wake 'on_mail' requires seed 'none'");
+    }
+    let envPatch: Record<string, string | null> | undefined;
+    if (targetObj.env !== undefined) {
+      if (targetObj.env === null || typeof targetObj.env !== "object" || Array.isArray(targetObj.env)) {
+        throw new RpcError("invalid_request", "bee.handoff: target.env must be an object of environment variables");
+      }
+      envPatch = {};
+      for (const [name, value] of Object.entries(targetObj.env as Record<string, unknown>)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+          throw new RpcError("invalid_request", `bee.handoff: ${JSON.stringify(name)} is not an environment variable name`);
+        }
+        if (value !== null && typeof value !== "string") {
+          throw new RpcError("invalid_request", `bee.handoff: target.env.${name} must be a string, or null to remove it`);
+        }
+        envPatch[name] = value;
+      }
+    }
     const bee = store.getBee(beeId);
     if (!bee) throw new RpcError("bee_not_found", `bee not found: ${beeId}`);
     const existing = store.getBeeHandoffByKey(key);
@@ -5355,21 +5391,24 @@ export class HiveDaemon {
       ? (targetAgent === source.agent && source.account ? source.account : "auto")
       : this.accountParam(targetObj);
     const allocationClaim = this.allocationClaimParam(params);
+    const hasOptions = wake !== "now" || seed !== "extractive" || envPatch !== undefined;
     const requestShape = {
       beeId,
       expected,
-      target: { agent: targetAgent, args, account: accountRequest },
+      target: { agent: targetAgent, args, account: accountRequest, ...(envPatch === undefined ? {} : { env: envPatch }) },
       instruction,
       stopAt,
+      ...(wake !== "now" ? { wake } : {}),
+      ...(seed !== "extractive" ? { seed } : {}),
       allocationClaimId: allocationClaim?.id ?? null,
     };
     const requestHash = hashBeeHandoffRequest(requestShape);
     if (existing) {
       // v28 added the claim identity to the hash. An old pre-v28 automatic
       // handoff had no such field; keep that exact keyed replay valid.
-      const legacyHash = allocationClaim
+      const legacyHash = allocationClaim || hasOptions
         ? null
-        : hashBeeHandoffRequest({ beeId, expected, target: requestShape.target, instruction, stopAt });
+        : hashBeeHandoffRequest({ beeId, expected, target: { agent: targetAgent, args, account: accountRequest }, instruction, stopAt });
       if (existing.requestHash !== requestHash && existing.requestHash !== legacyHash) {
         throw new RpcError("idempotency_conflict", "idempotency key already bound to a different bee.handoff request");
       }
@@ -5428,6 +5467,12 @@ export class HiveDaemon {
       // env minus the SOURCE harness home key (a Codex home must not leak into
       // a Claude runtime and vice versa).
       const env = { ...bee.env };
+      if (envPatch) {
+        for (const [name, value] of Object.entries(envPatch)) {
+          if (value === null) delete env[name];
+          else env[name] = value;
+        }
+      }
       const sourceHomeKey = homeEnvFor(bee.agent);
       if (sourceHomeKey) delete env[sourceHomeKey];
       const targetHomeKey = homeEnvFor(targetAgent);
@@ -5445,6 +5490,8 @@ export class HiveDaemon {
         target: { agent: targetAgent, args, account: account?.id ?? null, env: targetEnv },
         instruction,
         stopAt,
+        wake,
+        seed,
         targetSessionLogPath,
       });
       if (claim) this.consumeAccountClaim(claim, beeId);

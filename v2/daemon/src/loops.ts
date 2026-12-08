@@ -1628,6 +1628,9 @@ export class DaemonCore {
           }
           const seed = after.seedMessageId == null ? null : this.store.getMessage(after.seedMessageId);
           if (seed && seed.deliveredAt != null) this.store.completeBeeHandoff(handoff.id);
+          else if (after.seedMessageId == null && dest && dest.generation !== handoff.sourceGeneration && (dest.state === "idle" || dest.state === "running")) {
+            this.store.completeBeeHandoff(handoff.id);
+          }
         }
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
@@ -1646,6 +1649,10 @@ export class DaemonCore {
   /** The extractive artifact from durable facts + the (optional) transcript read, then the switch tx. */
   private buildHandoffContext(handoff: BeeHandoffRow, bee: BeeRow): void {
     if (this.summarizing.has(handoff.id)) return;
+    if (handoff.seed === "none") {
+      this.switchHandoff(handoff.id, null);
+      return;
+    }
     const segments = this.store.listTranscriptSegments(bee.id).filter((s) => s.ordinal <= (this.store.currentTranscriptSegment(bee.id)?.ordinal ?? 0));
     let transcript: { turns: HandoffContextTurn[]; truncated: boolean; memory?: string | null; compactSummary?: string | null } = { turns: [], truncated: false };
     if (this.readHandoffTranscript) {
@@ -1694,7 +1701,7 @@ export class DaemonCore {
       });
   }
 
-  private switchHandoff(handoffId: string, context: HandoffContext): void {
+  private switchHandoff(handoffId: string, context: HandoffContext | null): void {
     // Re-read: an operator supersede (or a restart) may have moved on meanwhile.
     const current = this.store.getBeeHandoff(handoffId);
     if (!current || current.phase !== "summarizing") return;

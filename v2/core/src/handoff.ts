@@ -10,8 +10,10 @@ import {
   BEE_HANDOFF_TRANSITIONS,
   type BeeHandoffPhase,
   type BeeHandoffRow,
+  type BeeHandoffSeed,
   type BeeHandoffStopAt,
   type BeeHandoffView,
+  type BeeHandoffWake,
   type HandoffContext,
   type HandoffContextTurn,
   type MessageRow,
@@ -47,9 +49,11 @@ export function beeHandoffReviveKey(handoffId: string): string {
 export interface HandoffRequestShape {
   beeId: string;
   expected: { generation: number; agent?: string };
-  target: { agent: string; args: string[] | null; account: string | null };
+  target: { agent: string; args: string[] | null; account: string | null; env?: Record<string, string | null> | null };
   instruction: string | null;
   stopAt: BeeHandoffStopAt;
+  wake?: BeeHandoffWake;
+  seed?: BeeHandoffSeed;
   allocationClaimId?: string | null;
 }
 

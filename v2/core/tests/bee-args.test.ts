@@ -262,7 +262,7 @@ test("args.2: a v4-shaped store (spawn_failures, no args column) migrates additi
     try {
       const version = check.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string };
       assert.equal(Number(version.value), SCHEMA_VERSION);
-      assert.equal(SCHEMA_VERSION, 64);
+      assert.equal(SCHEMA_VERSION, 65);
       const cols = (check.prepare("SELECT name FROM pragma_table_info('bees')").all() as Array<{ name: string }>).map((c) => c.name);
       assert.ok(cols.includes("args"));
       assert.ok(cols.includes("spawn_failures"));
@@ -273,6 +273,34 @@ test("args.2: a v4-shaped store (spawn_failures, no args column) migrates additi
     }
     h.open().close();
   } finally {
+    h.cleanup();
+  }
+});
+
+test("reconfigure force: restarts a live bee at idle even when args and env are unchanged, and no-ops when stopped", () => {
+  const h = harness();
+  const store = h.open();
+  try {
+    const { bee } = store.createBee({ name: "connector-reload", agent: "claude", substrate: "hsr", cwd: "/tmp", args: ["--model", "opus"] });
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 99, pidStartedAt: 99 });
+    store.updateRuntimeState(bee.id, 1, "idle");
+    assert.equal(store.reconfigureBee(bee.id, ["--model", "opus"]).outcome, "unchanged");
+    const forced = store.reconfigureBee(bee.id, ["--model", "opus"], undefined, { force: true });
+    assert.equal(forced.outcome, "queued");
+    if (forced.outcome !== "queued") throw new Error("expected queued");
+    const cmd = store.getCommand(forced.commandId)!;
+    assert.equal(cmd.verb, "stop");
+    assert.equal(cmd.args.thenRevive, true);
+    assert.equal(cmd.args.reason, "forced_restart");
+    // Re-calling force with identical args deduplicates to the queued command.
+    const again = store.reconfigureBee(bee.id, ["--model", "opus"], undefined, { force: true });
+    assert.deepEqual(again, forced);
+    // Stopped bee with force returns unchanged (next revive already starts fresh).
+    store.updateRuntimeState(bee.id, 1, "stopped", { exitCause: "stopped_by_system" });
+    assert.equal(store.reconfigureBee(bee.id, ["--model", "opus"], undefined, { force: true }).outcome, "unchanged");
+    assert.deepEqual(replayAudit(store.auditRows()), store.dumpState());
+  } finally {
+    store.close();
     h.cleanup();
   }
 });
