@@ -163,7 +163,7 @@ test("contextPolicy.get/set over RPC; a tagged claude bee boots with the workspa
     await assert.rejects(() => client.request("contextPolicy.set", { workspace: "__proto__", policy: { window: "1m" } }), (e: Error & { code?: string }) => e.code === "invalid_request");
 
     const tagged = await client.request<SpawnResult>("spawn", { name: "ctx", agent: "claude", cwd: root, args: ["--model", "opus[1m]"], tags: ["apiary:workspace=w1"], env: { CLAUDE_CONFIG_DIR: claudeHome } });
-    const plain = await client.request<SpawnResult>("spawn", { name: "plain", agent: "claude", cwd: root, tags: ["apiary:workspace=w2"], env: { CLAUDE_CONFIG_DIR: claudeHome } });
+    const plain = await client.request<SpawnResult>("spawn", { name: "plain", agent: "claude", cwd: root, tags: ["apiary:workspace=w2"], env: { CLAUDE_CONFIG_DIR: claudeHome, ENABLE_CLAUDEAI_MCP_SERVERS: "true" } });
     const hellos = new Map<string, number>();
     for (const beeId of [tagged.beeId, plain.beeId]) {
       hellos.set(beeId, (await client.request<SendRpcResult>("send", { beeId, body: "hello" })).messageId);
@@ -178,10 +178,12 @@ test("contextPolicy.get/set over RPC; a tagged claude bee boots with the workspa
     assert.equal(t.env.CLAUDE_CODE_DISABLE_1M_CONTEXT, "1");
     assert.equal(t.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "200000");
     assert.equal(t.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, "50");
+    assert.equal(t.env.ENABLE_CLAUDEAI_MCP_SERVERS, "false", "personal claude.ai connectors are off by default");
     const p = byBee(plain.beeId);
     assert.equal(p.argv.includes("--model"), false);
     assert.equal(p.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, null);
     assert.equal(p.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, null);
+    assert.equal(p.env.ENABLE_CLAUDEAI_MCP_SERVERS, "true", "a bee env opt-in keeps the connectors");
 
     const forBee = await client.request<ContextPolicyResult>("contextPolicy.get", { beeId: tagged.beeId });
     assert.equal(forBee.workspace, "w1");
@@ -207,6 +209,7 @@ test("contextPolicy.get/set over RPC; a tagged claude bee boots with the workspa
     assert.equal(revived.env.CLAUDE_CODE_DISABLE_1M_CONTEXT, null);
     assert.equal(revived.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "300000");
     assert.equal(revived.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, null);
+    assert.equal(revived.env.ENABLE_CLAUDEAI_MCP_SERVERS, "false");
   } finally {
     await daemon?.stop();
     cleanup();

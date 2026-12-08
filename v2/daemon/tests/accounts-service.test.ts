@@ -2345,6 +2345,31 @@ test("activation.2: a populated account waits for the common gateway seeder, pre
   }
 });
 
+test("activation.3: a Claude home is seeded only with the gateways the launching bee can reach; a legacy apiary shim without its env retires", async () => {
+  const r = rig();
+  try {
+    const account = addAccount(r, "claude", "gateway-launch");
+    mkdirSync(account.homePath, { recursive: true });
+    writeFileSync(join(account.homePath, ".credentials.json"), '{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":9999999999999}}');
+    writeFileSync(join(account.homePath, ".claude.json"), '{"numStartups":1}\n');
+    const svc = service(r, {
+      gatewayMcpSeeder: undefined,
+      gateways: () => [
+        { kind: "stdio", name: "apiary", shim: { command: "/opt/node", args: ["/opt/apiaryd.mjs", "gateway-shim"] }, env: {}, envVars: ["APIARY_GATEWAY_URL", "APIARY_SESSION_ID", "APIARY_AGENT_TOKEN"], stateless: true },
+        { kind: "stdio", name: "foundation", shim: { command: "/opt/foundation", args: ["mcp"] }, env: {}, stateless: true },
+      ],
+    });
+    const servers = () => Object.keys((JSON.parse(readFileSync(join(account.homePath, ".claude.json"), "utf8")) as { mcpServers?: Record<string, unknown> }).mcpServers ?? {}).sort();
+
+    await svc.activateForSpawn(account, { cwd: "/tmp/work", launchEnv: { APIARY_GATEWAY_URL: "http://gw", APIARY_SESSION_ID: "s", APIARY_AGENT_TOKEN: "t" } });
+    assert.deepEqual(servers(), ["apiary", "foundation"]);
+    await svc.activateForSpawn(account, { cwd: "/tmp/work", launchEnv: { APIARY_MCP_URL: "http://kernel/mcp" } });
+    assert.deepEqual(servers(), ["foundation"], "the shim would exit at once without APIARY_GATEWAY_URL");
+  } finally {
+    r.cleanup();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // explicit capture (the login FLOW itself is covered in login-flows.test.ts)
 // ---------------------------------------------------------------------------

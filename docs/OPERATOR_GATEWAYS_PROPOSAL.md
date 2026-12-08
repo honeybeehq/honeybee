@@ -265,6 +265,12 @@ Ownership rules:
   whose stamp was lost (a crash between the config write and the stamp
   write, a copied home) outlives its gateway and every Claude start waits
   out the dead shim's 30 s MCP connect timeout.
+- A stdio record that declares `envVars` needs per-bee values (the legacy
+  `apiaryd gateway-shim` exits at once without `APIARY_GATEWAY_URL`). An
+  account activation counts it live only when the launching bee's env
+  supplies at least one of them; otherwise its entry is removed like a gone
+  gateway's. Account config import never copies an MCP entry named for a
+  gateway record or registered gateway: those names belong to the seeder.
 - **Kit boundary**: kit owns files claimed in `<home>/.kit/manifest.json`
   (`src/kit.ts:13-14`). Where kit claims the harness's MCP file, honeybee
   defers entirely and the gateway should instead register as a kit

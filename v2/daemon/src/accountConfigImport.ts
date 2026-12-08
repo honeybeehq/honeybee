@@ -70,6 +70,7 @@ export class AccountConfigImportRefusal extends Error {
 export interface AccountConfigImportServiceOptions {
   env?: Readonly<Record<string, string | undefined>>;
   home?: string;
+  gatewayNames?: () => Iterable<string>;
 }
 
 const MAX_FILES = 512;
@@ -553,10 +554,11 @@ function parseJsonObject(input: string, allowComments: boolean): JsonObject | nu
   return errors.length === 0 && isJsonObject(parsed) ? parsed : null;
 }
 
-function sanitizeMcpServers(value: unknown, dialect: "mcp" | "mcpServers"): JsonObject | null {
+function sanitizeMcpServers(value: unknown, dialect: "mcp" | "mcpServers", gatewayNames: ReadonlySet<string>): JsonObject | null {
   if (!isJsonObject(value)) return null;
   const result: JsonObject = {};
   for (const name of Object.keys(value).sort()) {
+    if (gatewayNames.has(name)) continue;
     const raw = value[name];
     if (!isJsonObject(raw)) continue;
     const server: JsonObject = {};
@@ -589,11 +591,11 @@ function sanitizeMcpServers(value: unknown, dialect: "mcp" | "mcpServers"): Json
   return Object.keys(result).length > 0 ? result : null;
 }
 
-function sanitizeTomlMcpServers(safe: TomlTable): void {
+function sanitizeTomlMcpServers(safe: TomlTable, gatewayNames: ReadonlySet<string>): void {
   const servers = tomlTableAt(safe, ["mcp_servers"]);
   if (!servers) return;
   for (const [name, value] of Object.entries(servers)) {
-    if (!isTomlTable(value)) {
+    if (gatewayNames.has(name) || !isTomlTable(value)) {
       delete servers[name];
       continue;
     }
@@ -608,6 +610,7 @@ function sanitizeTomlMcpServers(safe: TomlTable): void {
 function extractSafeJson(
   source: JsonObject,
   recipe: Extract<AccountConfigImportEntryRecipe, { kind: "file" }> & { merge: { kind: "json" } },
+  gatewayNames: ReadonlySet<string>,
 ): JsonObject {
   const safe: JsonObject = {};
   for (const key of recipe.merge.safeKeys) {
@@ -615,7 +618,7 @@ function extractSafeJson(
     if (Object.hasOwn(source, key) && value !== undefined) defineJsonValue(safe, key, value);
   }
   if (recipe.merge.mcpKey) {
-    const mcp = sanitizeMcpServers(source[recipe.merge.mcpKey], recipe.merge.mcpKey);
+    const mcp = sanitizeMcpServers(source[recipe.merge.mcpKey], recipe.merge.mcpKey, gatewayNames);
     if (mcp) defineJsonValue(safe, recipe.merge.mcpKey, mcp);
   }
   return safe;
@@ -791,6 +794,7 @@ function configPlan(
   source: SourceFile,
   destinationHome: string,
   payload: PayloadBudget,
+  gatewayNames: ReadonlySet<string>,
 ): EntryPlan {
   const destination = join(destinationHome, entry.path);
   const destinationConfig = structuredDestination(destinationHome, destination);
@@ -812,7 +816,7 @@ function configPlan(
     const sourceJson = parseJsonObject(sourceBytes.toString("utf8"), allowComments);
     const formatName = allowComments ? "JSONC" : "JSON";
     if (!sourceJson) return skippedFile(entry.path, `source config is invalid ${formatName}`);
-    const safe = extractSafeJson(sourceJson, { ...entry, merge: entry.merge });
+    const safe = extractSafeJson(sourceJson, { ...entry, merge: entry.merge }, gatewayNames);
     if (Object.keys(safe).length === 0) return skippedFile(entry.path, "source has no safe configuration values");
     const destinationJson = destinationExists
       ? parseJsonObject(destinationConfig.bytes.toString("utf8"), entry.merge.allowComments === true)
@@ -832,7 +836,7 @@ function configPlan(
   const destinationToml = destinationExists ? parseTomlTable(destinationConfig.bytes.toString("utf8")) : {};
   if (!destinationToml) return skippedFile(entry.path, "destination config is invalid TOML");
   const safe = extractRecipeToml(sourceToml, { ...entry, merge: entry.merge });
-  sanitizeTomlMcpServers(safe);
+  sanitizeTomlMcpServers(safe, gatewayNames);
   if (entry.merge.profile === "kimi") sanitizeKimiRelations(sourceToml, destinationToml, safe);
   if (Object.keys(safe).length === 0) return skippedFile(entry.path, "source has no safe configuration values");
   if (!mergeMissingToml(destinationToml, safe)) return skippedFile(entry.path, "destination already contains the safe configuration");
@@ -858,9 +862,11 @@ function unique(values: string[]): string[] {
 export class AccountConfigImportService {
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly home: string;
+  private readonly gatewayNames: () => Iterable<string>;
 
   constructor(options: AccountConfigImportServiceOptions = {}) {
     this.env = options.env ?? process.env;
+    this.gatewayNames = options.gatewayNames ?? (() => []);
     const configuredHome = options.home ?? this.env.HOME?.trim() ?? homedir();
     this.home = resolve(configuredHome || homedir());
   }
@@ -910,6 +916,7 @@ export class AccountConfigImportService {
     const sourceRoot = canonicalExistingOrResolved(sourceHome);
     const resolvedFiles = new Map(vendor.files.map((file) => [file.rel, file.path]));
     const payload: PayloadBudget = { files: 0, bytes: 0, exhausted: false };
+    const gatewayNames = new Set(this.gatewayNames());
     const entries: EntryPlan[] = [];
     for (const entry of recipe.entries) {
       if (!safeRecipePath(entry.path)) {
@@ -928,7 +935,7 @@ export class AccountConfigImportService {
           entries.push(skippedFile(entry.path, "source is not a regular file"));
           continue;
         }
-        entries.push(configPlan(entry, inspected.file, destinationHome, payload));
+        entries.push(configPlan(entry, inspected.file, destinationHome, payload, gatewayNames));
         continue;
       }
       if (inspected.kind !== "directory") {

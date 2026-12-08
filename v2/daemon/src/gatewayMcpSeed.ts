@@ -82,6 +82,15 @@ export function nativeGatewayHome(harness: string, env: NodeJS.ProcessEnv = proc
   return override && override.length > 0 ? override : join(homedir(), ".pi", "agent");
 }
 
+export function gatewaysForLaunch(
+  gateways: GatewayMcpGateway[],
+  launchEnv: Readonly<Record<string, string | undefined>>,
+): GatewayMcpGateway[] {
+  return gateways.filter((gateway) => "url" in gateway
+    || !gateway.envVars?.length
+    || gateway.envVars.some((name) => (launchEnv[name] ?? "").length > 0));
+}
+
 function desiredEntries(gateways: GatewayMcpGateway[], dialect: McpDialect): Record<string, McpEntry> {
   return Object.fromEntries(gateways.map((gateway) => [gateway.name, "url" in gateway ? { url: gateway.url } : {
     command: gateway.shim.command,

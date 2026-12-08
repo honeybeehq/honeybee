@@ -364,3 +364,30 @@ test("account config import: unknown harness and equal source/destination are ty
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("account config import: MCP entries named for a Honeybee gateway stay with the gateway seeder", () => {
+  const root = mkdtempSync(join(tmpdir(), "hb-config-gateway-"));
+  try {
+    const machineHome = join(root, "machine");
+    const claudeDestination = join(root, "claude-account");
+    const codexHome = join(root, "codex-source");
+    const codexDestination = join(root, "codex-account");
+    for (const dir of [machineHome, claudeDestination, codexHome, codexDestination]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(machineHome, ".claude.json"), JSON.stringify({ mcpServers: {
+      apiary: { command: "/opt/node", args: ["/opt/apiaryd.mjs", "gateway-shim"] },
+      docs: { command: "/usr/bin/docs-mcp", args: ["serve"] },
+    } }));
+    writeFileSync(join(codexHome, "config.toml"), '[mcp_servers.apiary]\ncommand = "/opt/node"\nargs = ["gateway-shim"]\n\n[mcp_servers.docs]\ncommand = "/usr/bin/docs-mcp"\nargs = ["serve"]\n');
+
+    const gatewayNames = () => ["apiary"];
+    new AccountConfigImportService({ env: { HOME: machineHome }, home: machineHome, gatewayNames }).import(account("claude", claudeDestination));
+    assert.deepEqual(json(join(claudeDestination, ".claude.json")).mcpServers, { docs: { command: "/usr/bin/docs-mcp", args: ["serve"] } });
+
+    new AccountConfigImportService({ env: { HOME: root, CODEX_HOME: codexHome }, home: root, gatewayNames }).import(account("codex", codexDestination));
+    const codexConfig = readFileSync(join(codexDestination, "config.toml"), "utf8");
+    assert.match(codexConfig, /\[mcp_servers\.docs\]/);
+    assert.doesNotMatch(codexConfig, /apiary|gateway-shim/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

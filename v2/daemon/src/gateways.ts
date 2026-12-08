@@ -149,8 +149,7 @@ function executable(path: string): boolean {
   }
 }
 
-export function liveGateways(storeRoot = process.env.HIVE_STORE_ROOT ?? join(homedir(), ".hive")): LiveGateway[] {
-  if (process.env.HIVE_GATEWAYS_DISABLE === "1") return [];
+function gatewayRecords(storeRoot: string): LiveGateway[] {
   let names: string[];
   try {
     names = readdirSync(join(storeRoot, "gateways"))
@@ -162,14 +161,21 @@ export function liveGateways(storeRoot = process.env.HIVE_STORE_ROOT ?? join(hom
   return names.flatMap((name) => {
     try {
       const record = parseGatewayRecord(readFileSync(join(storeRoot, "gateways", name), "utf8"));
-      if (!record) return [];
-      const live = record.kind === "http"
-        || (record.stateless === true
-          ? executable(record.shim.command)
-          : record.pid !== undefined && processIsLive(record.pid));
-      return live ? [record] : [];
+      return record ? [record] : [];
     } catch {
       return [];
     }
   });
+}
+
+export function gatewayRecordNames(storeRoot = process.env.HIVE_STORE_ROOT ?? join(homedir(), ".hive")): string[] {
+  return gatewayRecords(storeRoot).map((record) => record.name);
+}
+
+export function liveGateways(storeRoot = process.env.HIVE_STORE_ROOT ?? join(homedir(), ".hive")): LiveGateway[] {
+  if (process.env.HIVE_GATEWAYS_DISABLE === "1") return [];
+  return gatewayRecords(storeRoot).filter((record) => record.kind === "http"
+    || (record.stateless === true
+      ? executable(record.shim.command)
+      : record.pid !== undefined && processIsLive(record.pid)));
 }

@@ -32,7 +32,7 @@ import { MuseCredentialAuthority, MUSE_CREDENTIAL_CODEC, MUSE_DEFAULT_KEY_TTL_MS
 import { GrokCredentialAuthority, GROK_CREDENTIAL_CODEC, grokAccessOnly, grokCredentialEntry, defaultGrokRefreshTransport } from "./grokCredentialAuthority.ts";
 import { liveGateways, type LiveGateway } from "./gateways.ts";
 import { withFileLock } from "../../core/src/lock.ts";
-import { seedGatewayMcp, type GatewayMcpGateway, type GatewayMcpSeedResult } from "./gatewayMcpSeed.ts";
+import { gatewaysForLaunch, seedGatewayMcp, type GatewayMcpGateway, type GatewayMcpSeedResult } from "./gatewayMcpSeed.ts";
 import {
   AUTO_PICK_DEBIT_PERCENT,
   DEFAULT_ACCOUNT_ADMISSION_POLICY,
@@ -223,7 +223,7 @@ export interface AccountsServiceOptions {
   /** agy's `/usage` quota probe; injected so tests never run a real agy. Default: the configured agy command. */
   agyUsageProbe?: AgyUsageProbe;
   /** Common native MCP reconciler; injected so activation tests stay hermetic. */
-  gatewayMcpSeeder?: (homePath: string, harness: string) => Promise<GatewayMcpSeedResult>;
+  gatewayMcpSeeder?: (homePath: string, harness: string, launchEnv?: Readonly<Record<string, string | undefined>>) => Promise<GatewayMcpSeedResult>;
   /** The gateways a home is seeded with: registered HTTP endpoints plus the stdio shim files. Default: the files only. */
   gateways?: () => LiveGateway[];
   /** H7: install the node's current skill tree into an owned home at activation; absent = no tree. */
@@ -1063,7 +1063,7 @@ export class AccountsService {
   private readonly agyUsageProbe: AgyUsageProbe;
   /** When agy's usage probe last ran per account, and against which credential bytes (throttle). */
   private readonly agyUsageProbedAt = new Map<string, { at: number; revision: string }>();
-  private readonly gatewayMcpSeeder: (homePath: string, harness: string) => Promise<GatewayMcpSeedResult>;
+  private readonly gatewayMcpSeeder: (homePath: string, harness: string, launchEnv?: Readonly<Record<string, string | undefined>>) => Promise<GatewayMcpSeedResult>;
   private readonly gateways: () => LiveGateway[];
   private readonly skillsSync: (homePath: string, harness: string) => { status: "installed" | "unchanged" | "none"; digest?: string; dir?: string };
   private readonly onCredentialValidated: (accountId: string, by: "refresh" | "limits_probe") => void;
@@ -1341,14 +1341,18 @@ export class AccountsService {
     this.gateways = opts.gateways ?? (() => liveGateways());
     this.skillsSync = opts.skillsSync ?? (() => ({ status: "none" }));
     this.gatewayMcpSeeder = opts.gatewayMcpSeeder
-      ?? ((homePath, harness) => seedGatewayMcp(homePath, harness, { ...this.seedGateways(), failOnError: true }));
+      ?? ((homePath, harness, launchEnv) => seedGatewayMcp(homePath, harness, { ...this.seedGateways(launchEnv), failOnError: true }));
   }
 
-  private seedGateways(): { gateways: GatewayMcpGateway[]; disabled: boolean } {
-    const gateways = this.gateways().map((gateway) => gateway.kind === "http"
+  private seedGateways(launchEnv?: Readonly<Record<string, string | undefined>>): { gateways: GatewayMcpGateway[]; disabled: boolean } {
+    const live = this.gateways();
+    const gateways = live.map((gateway): GatewayMcpGateway => gateway.kind === "http"
       ? { name: gateway.name, url: gateway.url }
       : { name: gateway.name, shim: gateway.shim, env: gateway.env, ...(gateway.envVars ? { envVars: gateway.envVars } : {}) });
-    return { gateways, disabled: process.env.HIVE_GATEWAYS_DISABLE === "1" && !this.gateways().some((gateway) => gateway.kind === "http") };
+    return {
+      gateways: launchEnv ? gatewaysForLaunch(gateways, launchEnv) : gateways,
+      disabled: process.env.HIVE_GATEWAYS_DISABLE === "1" && !live.some((gateway) => gateway.kind === "http"),
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -5087,7 +5091,7 @@ export class AccountsService {
     if (result.status !== "seeded") throw new Error(`Gateway config reconciliation refused: ${result.reason ?? "unknown"}`);
   }
 
-  async activateForSpawn(account: AccountRow, bee: { cwd: string; command?: string; env?: Record<string, string | undefined> }): Promise<ActivationResult> {
+  async activateForSpawn(account: AccountRow, bee: { cwd: string; command?: string; env?: Record<string, string | undefined>; launchEnv?: Readonly<Record<string, string | undefined>> }): Promise<ActivationResult> {
     knownAccountLease(account);
     if (this.isNative(account)) {
       const moved = this.nativeHomeRefusal(account);
@@ -5114,7 +5118,7 @@ export class AccountsService {
       await this.authorityFor(account)!.checkRuntimeCopies(account);
     }
     const result = this.activateHomeForSpawn(account, bee);
-    const gatewaySeed = await this.gatewayMcpSeeder(account.homePath, account.harness);
+    const gatewaySeed = await this.gatewayMcpSeeder(account.homePath, account.harness, bee.launchEnv);
     if (gatewaySeed.written.length > 0) {
       this.log(`account.activate.gateways account=${account.id} written=${gatewaySeed.written.join(",")}`);
     } else if (gatewaySeed.status === "skipped") {

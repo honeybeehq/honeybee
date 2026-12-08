@@ -172,6 +172,7 @@ import {
   describeWeeklyCeilingBreach,
 } from "./accountsService.ts";
 import { AccountConfigImportRefusal, AccountConfigImportService } from "./accountConfigImport.ts";
+import { claudeAiConnectorEnv } from "./claudeConnectors.ts";
 import { dirHasCredentials } from "./activation.ts";
 import { LoginFlowService, type LoginTransports } from "./loginFlows.ts";
 import type { PtySpawner } from "./loginWorker.ts";
@@ -271,7 +272,7 @@ import {
   type HarnessAdapter,
   type GrokMcpServerStdio,
 } from "../../adapters/src/index.ts";
-import { GATEWAY_NAME, MAX_TOKEN_ISSUER_LENGTH, gatewayUrlRefusal, httpGateway, liveGateways, writeGatewayFile, type LiveGateway } from "./gateways.ts";
+import { GATEWAY_NAME, MAX_TOKEN_ISSUER_LENGTH, gatewayRecordNames, gatewayUrlRefusal, httpGateway, liveGateways, writeGatewayFile, type LiveGateway } from "./gateways.ts";
 import { runVersionProbe } from "./versionProbe.ts";
 import { installSkillTreeForHarness, parseSkillTree, readSkillsManifest, skillTreeDir, storeSkillTree } from "./skills.ts";
 import { DaemonCore, type BootReport, type I1ViolationEvent } from "./loops.ts";
@@ -1032,7 +1033,9 @@ export class HiveDaemon {
     this.naming = cfg.naming;
     this.contextPolicy = cfg.contextPolicy;
     this.performance = createPerformanceProfiler({ log: (op) => this.log(op) });
-    this.accountConfigImport = new AccountConfigImportService();
+    this.accountConfigImport = new AccountConfigImportService({
+      gatewayNames: () => [...(this.store?.listGateways().map((gateway) => gateway.name) ?? []), ...gatewayRecordNames()],
+    });
   }
 
   /** The account plane (tests reach the selector / capture / importer through it). */
@@ -1748,7 +1751,11 @@ export class HiveDaemon {
       const task = Promise.resolve().then(() => {
         if (execution) hooks.check(execution,"account_activation");
         const spec = this.cfg.agents[bee.agent];
-        return accounts.activateForSpawn(account, { cwd: bee.cwd, ...(spec?.command ? { command: spec.command, env: { ...process.env, ...(spec.env ?? {}) } } : {}) });
+        return accounts.activateForSpawn(account, {
+          cwd: bee.cwd,
+          ...(spec?.command ? { command: spec.command, env: { ...process.env, ...(spec.env ?? {}) } } : {}),
+          ...(spec ? { launchEnv: this.runtimeEnvOf(bee, spec, "account_activation") } : {}),
+        });
       }).then(
         () => {
           if (execution && lease) { hooks.finish(execution,lease,true); hooks.check(execution,"account_activation_ready"); }
@@ -6339,7 +6346,9 @@ export class HiveDaemon {
       ...beeEnv,
       ...accountEnv,
     };
-    if ((spec.adapter ?? bee.agent) === "agy") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+    const harness = spec.adapter ?? bee.agent;
+    if (harness === "agy") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+    if (harness === "claude") Object.assign(env, claudeAiConnectorEnv([spec.env, beeEnv, accountEnv]));
     return { ...env, ...beeIdentityEnv(bee, this.cfg.dataDir, resolve(this.cfg.socketPath)) };
   }
 
