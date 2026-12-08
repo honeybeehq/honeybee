@@ -318,8 +318,8 @@ export interface CoreStoreOptions {
   connection?: DatabaseSync;
   upgradeBackupTaken?: boolean;
   testMigrationSteps?: () => Steps<void>;
-  /** Optional policy hook returning the routine asleep-mail batch delay in ms for a bee, or null when disabled. */
   asleepMailBatchMsForBee?: (bee: BeeRow) => number | null;
+  asleepMailBatchConfigured?: () => boolean;
 }
 
 export interface CellRetentionHistory {
@@ -1856,6 +1856,7 @@ export class CoreStore {
   private readonly threadWriterLockRetryWindowMs: number;
   private readonly maxRpcIdempotencyRows: number;
   private readonly asleepMailBatchMsForBee: ((bee: BeeRow) => number | null) | null;
+  private readonly asleepMailBatchConfigured: () => boolean;
   private readonly multilineUnsupportedActive = new Map<number, { beeId: string; generation: number }>();
   private readonly stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
   private readonly pendingStartBoundAtCache = new Map<string, {generation: number; at: number | null}>();
@@ -1883,6 +1884,7 @@ export class CoreStore {
     this.threadWriterLockRetryWindowMs = opts.threadWriterLockRetryWindowMs ?? THREAD_WRITER_LOCKED_AUTO_RETRY_WINDOW_MS;
     this.maxRpcIdempotencyRows = opts.maxRpcIdempotencyRows ?? 10_000;
     this.asleepMailBatchMsForBee = opts.asleepMailBatchMsForBee ?? null;
+    this.asleepMailBatchConfigured = opts.asleepMailBatchConfigured ?? (() => true);
     this.db = opts.connection ?? new DatabaseSync(path);
     this.effectLedger = new EffectLedger(this.db, this.now);
     this.executionLedger = new ExecutionLedger(this.db, this.now, () => this.effectCoverage(), (kind, beeId, data) => { this.audit(kind, beeId, data); }, claim => this.executionStarts.assertAdvance(claim));
@@ -3910,44 +3912,50 @@ export class CoreStore {
     return Math.max(current.updatedAt + THREAD_WRITER_LOCKED_RETRY_MIN_MS, bootFailure ?? 0);
   }
 
+  private asleepMailBatchMsOf(bee: BeeRow): number | null {
+    if (!this.asleepMailBatchMsForBee || !this.asleepMailBatchConfigured()) return null;
+    const batchMs = this.asleepMailBatchMsForBee(bee);
+    return batchMs !== null && Number.isFinite(batchMs) && batchMs > 0 ? batchMs : null;
+  }
+
+  private asleepMailNeedsImmediateWake(m: MessageRow, seedId: number | null, handoffSeedId: number | null): boolean {
+    if (m.urgency === "now" || m.humanChat !== undefined || m.phoneInput !== undefined) return true;
+    if (m.id === seedId || m.id === handoffSeedId) return true;
+    if (this.mailBatchControl(m.id) || automationDeliveryClass(m.automationKind) !== "ordinary") return true;
+    if (this.answeredQuestionId(m.id) !== null) return true;
+    const origin = this.mailOrigin(m.id);
+    if (origin === "action.dispatch" || origin === "handoff.seed") return false;
+    const kind = deliveredSenderKind(m);
+    if (kind === "automation") return false;
+    return kind === "human" || m.sender === "operator" || m.sender.startsWith("human:");
+  }
+
   private asleepMailBatchNotBefore(bee: BeeRow, current: RuntimeRow | null): number | undefined {
-    const batchMs = this.asleepMailBatchMsForBee?.(bee) ?? null;
-    if (batchMs === null || !Number.isFinite(batchMs) || batchMs <= 0) return undefined;
+    const batchMs = this.asleepMailBatchMsOf(bee);
+    if (batchMs === null) return undefined;
     if (!current || current.state !== "stopped") return undefined;
     const pending = this.undeliveredMessages(bee.id).filter((m) => m.deliveryHold?.stage !== "held");
     if (pending.length === 0) return undefined;
-    const seed = this.pendingHumanFirstSeedMessageId(bee.id);
-    const handoff = this.pendingHandoffSeedMessageId(bee.id);
-    const hasImmediate = pending.some((m) =>
-      m.humanChat !== undefined
-      || m.sender === "operator"
-      || m.sender.startsWith("human:")
-      || m.urgency === "now"
-      || m.id === seed
-      || m.id === handoff
-      || this.mailBatchControl(m.id)
-      || automationDeliveryClass(m.automationKind) !== "ordinary"
-      || this.answeredQuestionId(m.id) !== null,
-    );
-    if (hasImmediate) return undefined;
+    const seedId = this.pendingHumanFirstSeedMessageId(bee.id);
+    const handoffSeedId = this.pendingHandoffSeedMessageId(bee.id);
+    if (pending.some((m) => this.asleepMailNeedsImmediateWake(m, seedId, handoffSeedId))) return undefined;
     const now = this.now();
     const lastActiveAt = bee.lastOutputAt ?? current.updatedAt;
     const idleFor = now - lastActiveAt;
     const cacheWarmSafeMs = 55 * 60_000;
     const cacheColdMs = 60 * 60_000;
     if (idleFor >= 0 && idleFor < cacheColdMs && idleFor + batchMs >= cacheWarmSafeMs) return undefined;
-    const oldest = pending[0]!.enqueuedAt;
-    const dueAt = oldest + batchMs;
+    const dueAt = pending[0]!.enqueuedAt + batchMs;
     return dueAt > now ? dueAt : undefined;
   }
 
   private expediteAsleepMailBatch(bee: BeeRow, current: RuntimeRow | null, pending: CommandRow): CommandRow {
     if (pending.verb !== "send_wake" || pending.status !== "queued" || pending.args.reason !== "asleep_mail_batch") return pending;
     const desired = this.asleepMailBatchNotBefore(bee, current);
+    if (desired !== undefined && (pending.attempts > 0 || desired >= pending.nextAttemptAt)) return pending;
     const base = this.freshMailWakeNotBefore(bee, current);
     const nextAttemptAt = Math.max(this.now(), desired ?? 0, base ?? 0);
-    if (desired !== undefined && nextAttemptAt >= pending.nextAttemptAt) return pending;
-    const nextArgs = desired === undefined ? {} : pending.args;
+    const nextArgs = desired === undefined ? {} : { reason: "asleep_mail_batch", batchDueAt: nextAttemptAt };
     this.stmt("UPDATE commands SET next_attempt_at = ?, args = ? WHERE id = ?").run(nextAttemptAt, JSON.stringify(nextArgs), pending.id);
     this.audit("command.requeued", bee.id, { commandId: pending.id, attempts: pending.attempts, nextAttemptAt, cause: "asleep_mail_batch_bypass", detail: null });
     return { ...pending, nextAttemptAt, args: nextArgs };
@@ -3963,19 +3971,22 @@ export class CoreStore {
         const cmd = mapCommand(row);
         const bee = this.getBee(cmd.beeId);
         if (!bee) continue;
-        const current = this.currentRuntime(bee.id);
-        const after = this.expediteAsleepMailBatch(bee, current, cmd);
+        const after = this.expediteAsleepMailBatch(bee, this.currentRuntime(bee.id), cmd);
         if (after.nextAttemptAt !== cmd.nextAttemptAt || after.args.reason !== cmd.args.reason) updated += 1;
       }
       return updated;
     });
   }
 
-  asleepMailBatchWakeAt(beeId: string, enqueuedAt: number): number | null {
+  asleepMailBatchDueAt(beeId: string): number | null {
+    if (!this.asleepMailBatchMsForBee || !this.asleepMailBatchConfigured()) return null;
+    const bee = this.getBee(beeId);
+    if (!bee || this.asleepMailBatchMsOf(bee) === null) return null;
     const row = this.stmt(
-      "SELECT next_attempt_at FROM commands WHERE bee_id = ? AND verb = 'send_wake' AND json_extract(args, '$.reason') = 'asleep_mail_batch' AND next_attempt_at >= ? ORDER BY id DESC LIMIT 1",
-    ).get(beeId, enqueuedAt) as Row | undefined;
-    return row ? Number(row.next_attempt_at) : null;
+      `SELECT json_extract(args, '$.reason') AS reason, json_extract(args, '$.batchDueAt') AS due_at
+       FROM commands INDEXED BY commands_by_bee WHERE bee_id = ? AND verb = 'send_wake' ORDER BY id DESC LIMIT 1`,
+    ).get(beeId) as Row | undefined;
+    return row && row.reason === "asleep_mail_batch" && row.due_at !== null ? Number(row.due_at) : null;
   }
 
   private expediteLockRetryForFreshMail(bee: BeeRow, current: RuntimeRow | null, pending: CommandRow): CommandRow {
@@ -4142,7 +4153,7 @@ export class CoreStore {
     const baseNotBefore = opts.freshMail === true ? this.freshMailWakeNotBefore(bee, current) : this.wakeNotBefore(bee, current);
     const asleepBatch = this.asleepMailBatchNotBefore(bee, current);
     const notBefore = asleepBatch === undefined ? baseNotBefore : Math.max(asleepBatch, baseNotBefore ?? 0);
-    const wakeArgs = asleepBatch !== undefined && (baseNotBefore === undefined || asleepBatch >= baseNotBefore) ? { reason: "asleep_mail_batch" } : {};
+    const wakeArgs = asleepBatch !== undefined && (baseNotBefore === undefined || asleepBatch >= baseNotBefore) ? { reason: "asleep_mail_batch", batchDueAt: notBefore } : {};
     const command = this.applyEnqueue("send_wake", beeId, wakeArgs, targetGeneration, null, notBefore);
     return { command, outcome: "enqueued" };
   }

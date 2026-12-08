@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { DEFAULT_TRIM_PATTERNS } from "../../driver-cell/src/trimPatterns.ts";
 import { DEFAULT_LEFTOVER_PATTERNS, validLeftoverPattern } from "../../driver-cell/src/leftovers.ts";
-import { contextPolicyConfigOf, ContextPolicyError, type ContextPolicyConfig } from "./contextPolicy.ts";
+import { contextPolicyConfigOf, ContextPolicyError, type ContextPolicyConfig, type UnknownContextPolicyKey } from "./contextPolicy.ts";
 import { NAMING_HEM_SECRET_PREFIX, parseNamingHemSecretRef } from "./hemSecret.ts";
 
 /** How to spawn one agent CLI (keyed by the bee's `agent` field). */
@@ -537,6 +537,7 @@ export interface ResolvedNodeConfig {
   };
   naming: ResolvedNamingConfig;
   contextPolicy: ContextPolicyConfig;
+  contextPolicyWarnings?: string[];
   beeTmpRoot?: string | null;
   beeTmpRootInvalid?: string;
   transcriptSegments: ResolvedTranscriptSegments;
@@ -1411,7 +1412,7 @@ export function loadNodeConfig(dataDir: string, configPath?: string): ResolvedNo
     accounts: accountsOf(raw),
     naming: namingOrDisabled(raw, dataDir),
     rpcLocalTrust: localTrustOf(raw, dataDir),
-    contextPolicy: resolvedContextPolicyOf(raw),
+    ...resolvedContextPolicyWithWarningsOf(raw),
     ...beeTmpRootOf(raw),
     ...beeSandboxTmpBytesOf(raw),
   };
@@ -1425,9 +1426,15 @@ export function validateNodeStatePaths(cfg: ResolvedNodeConfig): void {
   for (const field of ["socketPath", "logPath", "storePath", "telemetryPath"] as const) stateFile(cfg[field], field);
 }
 
-export function resolvedContextPolicyOf(raw: Record<string, unknown>): ContextPolicyConfig {
+function resolvedContextPolicyWithWarningsOf(raw: Record<string, unknown>): { contextPolicy: ContextPolicyConfig; contextPolicyWarnings: string[] } {
+  const contextPolicyWarnings: string[] = [];
+  const contextPolicy = resolvedContextPolicyOf(raw, (path) => contextPolicyWarnings.push(`${path} is not a context policy field this build knows; ignored`));
+  return { contextPolicy, contextPolicyWarnings };
+}
+
+export function resolvedContextPolicyOf(raw: Record<string, unknown>, onUnknownKey?: UnknownContextPolicyKey): ContextPolicyConfig {
   try {
-    return contextPolicyConfigOf(raw);
+    return contextPolicyConfigOf(raw, onUnknownKey ?? (() => undefined));
   } catch (err) {
     if (err instanceof ContextPolicyError) throw new ConfigError(err.message);
     throw err;

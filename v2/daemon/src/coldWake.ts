@@ -5,19 +5,28 @@ const CONTEXT_TOKENS_TAIL_BYTES = 256 * 1024;
 const COMPACT_SUMMARY_TAIL_BYTES = 2 * 1024 * 1024;
 const COMPACT_SUMMARY_PREFIX = "This session is being continued from a previous conversation";
 
+export function readFileRange(path: string, start: number, length: number): Buffer {
+  const buf = Buffer.alloc(length);
+  let filled = 0;
+  const fd = openSync(path, "r");
+  try {
+    while (filled < length) {
+      const read = readSync(fd, buf, filled, length - filled, start + filled);
+      if (read === 0) break;
+      filled += read;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return buf.subarray(0, filled);
+}
+
 function readTailLines(path: string, maxBytes: number): string[] {
   if (!existsSync(path)) return [];
   const size = statSync(path).size;
   if (size <= 0) return [];
   const start = Math.max(0, size - maxBytes);
-  const buf = Buffer.alloc(size - start);
-  const fd = openSync(path, "r");
-  try {
-    readSync(fd, buf, 0, buf.length, start);
-  } finally {
-    closeSync(fd);
-  }
-  let text = buf.toString("utf8");
+  let text = readFileRange(path, start, size - start).toString("utf8");
   if (start > 0) {
     const nl = text.indexOf("\n");
     text = nl < 0 ? "" : text.slice(nl + 1);
@@ -122,6 +131,12 @@ export function readLatestCompactSummary(logPath: string | null, maxTailBytes = 
     }
   }
   return null;
+}
+
+export function newestSegmentCompactSummary(segments: ReadonlyArray<{ ordinal: number; path: string | null }>): string | null {
+  let newest: { ordinal: number; path: string | null } | null = null;
+  for (const segment of segments) if (newest === null || segment.ordinal > newest.ordinal) newest = segment;
+  return newest?.path ? readLatestCompactSummary(newest.path) : null;
 }
 
 export function readChampionMemory(cwd: string, maxChars = 8_000): string | null {

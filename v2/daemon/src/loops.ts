@@ -2633,6 +2633,7 @@ export class DaemonCore {
           }
         }
       }
+      const batchDueAt = pending.length > 0 ? this.store.asleepMailBatchDueAt(beeId) : null;
       pending.forEach((m, pos) => {
         // v8 (Q2 amendment): an `idle` message's deadline clock starts when it
         // becomes ELIGIBLE (the runtime not `running`), not at enqueue — a
@@ -2640,10 +2641,9 @@ export class DaemonCore {
         // I1 violation. While the runtime is running the clock is suspended;
         // once out of `running`, the base is that transition (rt.updatedAt).
         let base = Math.max(m.enqueuedAt, resumedAt);
-        const batchWakeAt = this.store.asleepMailBatchWakeAt(beeId, m.enqueuedAt);
-        if (batchWakeAt !== null) {
-          if (batchWakeAt > now) { wakeAt(batchWakeAt + 1); return; }
-          base = Math.max(base, batchWakeAt);
+        if (batchDueAt !== null && m.enqueuedAt <= batchDueAt) {
+          if (batchDueAt > now) { wakeAt(batchDueAt + 1); return; }
+          base = Math.max(base, batchDueAt);
         }
         if (humanState.enabled) {
           seenPolicyMessages.add(m.id);

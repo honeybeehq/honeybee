@@ -112,19 +112,20 @@ export interface ContextPolicyFacts {
   thresholdTokens: number | null;
 }
 
-export function contextPolicyOf(raw: unknown, where: string): ContextPolicy {
+export const CONTEXT_POLICY_BASE_KEYS = ["window", "autoCompactWindow", "autoCompactPercent"] as const;
+export const CONTEXT_POLICY_LABS_KEYS = ["coldWakeHandoff", "asleepMailBatchMs"] as const;
+export const CONTEXT_POLICY_LABS_CONFIG_KEY = "contextPolicyLabs";
+const CONTEXT_POLICY_KEYS: readonly string[] = [...CONTEXT_POLICY_BASE_KEYS, ...CONTEXT_POLICY_LABS_KEYS];
+
+export type UnknownContextPolicyKey = (path: string) => void;
+
+export function contextPolicyOf(raw: unknown, where: string, onUnknownKey?: UnknownContextPolicyKey): ContextPolicy {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new ContextPolicyError(`${where} must be an object`);
   const value = raw as Record<string, unknown>;
   for (const key of Object.keys(value)) {
-    if (
-      key !== "window"
-      && key !== "autoCompactWindow"
-      && key !== "autoCompactPercent"
-      && key !== "coldWakeHandoff"
-      && key !== "asleepMailBatchMs"
-    ) {
-      throw new ContextPolicyError(`${where}.${key} is not a context policy field (window, autoCompactWindow, autoCompactPercent, coldWakeHandoff, asleepMailBatchMs)`);
-    }
+    if (CONTEXT_POLICY_KEYS.includes(key)) continue;
+    if (onUnknownKey) onUnknownKey(`${where}.${key}`);
+    else throw new ContextPolicyError(`${where}.${key} is not a context policy field (${CONTEXT_POLICY_KEYS.join(", ")})`);
   }
   const policy: ContextPolicy = {};
   if (value.window !== undefined) {
@@ -176,36 +177,109 @@ export function contextPolicyOf(raw: unknown, where: string): ContextPolicy {
   return policy;
 }
 
-export function contextPolicyConfigOf(raw: Record<string, unknown>): ContextPolicyConfig {
-  const v = raw.contextPolicy;
+export interface ContextPolicyParts {
+  base: ContextPolicy;
+  labs: ContextPolicy;
+}
+
+export function splitContextPolicy(policy: ContextPolicy | null | undefined): ContextPolicyParts {
+  const base: ContextPolicy = {};
+  const labs: ContextPolicy = {};
+  if (!policy) return { base, labs };
+  if (policy.window !== undefined) base.window = policy.window;
+  if (policy.autoCompactWindow !== undefined) base.autoCompactWindow = policy.autoCompactWindow;
+  if (policy.autoCompactPercent !== undefined) base.autoCompactPercent = policy.autoCompactPercent;
+  if (policy.coldWakeHandoff !== undefined) labs.coldWakeHandoff = { ...policy.coldWakeHandoff };
+  if (policy.asleepMailBatchMs !== undefined) labs.asleepMailBatchMs = policy.asleepMailBatchMs;
+  return { base, labs };
+}
+
+function policyBlockOf(
+  v: unknown,
+  where: string,
+  parsePolicy: (raw: unknown, where: string) => ContextPolicy,
+): ContextPolicyConfig {
   if (v === undefined) return {};
-  if (v === null || typeof v !== "object" || Array.isArray(v)) throw new ContextPolicyError("config: contextPolicy must be an object");
+  if (v === null || typeof v !== "object" || Array.isArray(v)) throw new ContextPolicyError(`${where} must be an object`);
   const value = v as Record<string, unknown>;
   const config: ContextPolicyConfig = {};
-  if (value.default !== undefined) config.default = contextPolicyOf(value.default, "config: contextPolicy.default");
+  if (value.default !== undefined) config.default = parsePolicy(value.default, `${where}.default`);
   if (value.roles !== undefined) {
     if (value.roles === null || typeof value.roles !== "object" || Array.isArray(value.roles)) {
-      throw new ContextPolicyError("config: contextPolicy.roles must be an object");
+      throw new ContextPolicyError(`${where}.roles must be an object`);
     }
     const roles: Partial<Record<ContextRole, ContextPolicy>> = {};
     for (const [role, policy] of Object.entries(value.roles as Record<string, unknown>)) {
-      if (!isContextRole(role)) throw new ContextPolicyError(`config: contextPolicy.roles.${role} is not a role (${CONTEXT_ROLES.join("|")})`);
-      roles[role] = contextPolicyOf(policy, `config: contextPolicy.roles.${role}`);
+      if (!isContextRole(role)) throw new ContextPolicyError(`${where}.roles.${role} is not a role (${CONTEXT_ROLES.join("|")})`);
+      roles[role] = parsePolicy(policy, `${where}.roles.${role}`);
     }
     config.roles = roles;
   }
   if (value.workspaces !== undefined) {
     if (value.workspaces === null || typeof value.workspaces !== "object" || Array.isArray(value.workspaces)) {
-      throw new ContextPolicyError("config: contextPolicy.workspaces must be an object");
+      throw new ContextPolicyError(`${where}.workspaces must be an object`);
     }
     const workspaces: Record<string, ContextPolicy> = {};
     for (const [id, policy] of Object.entries(value.workspaces as Record<string, unknown>)) {
-      if (!validWorkspaceId(id)) throw new ContextPolicyError(`config: contextPolicy.workspaces.${id} is not a valid workspace id`);
-      workspaces[id] = contextPolicyOf(policy, `config: contextPolicy.workspaces.${id}`);
+      if (!validWorkspaceId(id)) throw new ContextPolicyError(`${where}.workspaces.${id} is not a valid workspace id`);
+      workspaces[id] = parsePolicy(policy, `${where}.workspaces.${id}`);
     }
     config.workspaces = workspaces;
   }
   return config;
+}
+
+function mergePolicy(a: ContextPolicy | undefined, b: ContextPolicy | undefined): ContextPolicy | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return { ...a, ...b };
+}
+
+function mergeConfigs(base: ContextPolicyConfig, labs: ContextPolicyConfig): ContextPolicyConfig {
+  const config: ContextPolicyConfig = {};
+  const defaults = mergePolicy(base.default, labs.default);
+  if (defaults !== undefined) config.default = defaults;
+  if (base.roles !== undefined || labs.roles !== undefined) {
+    const roles: Partial<Record<ContextRole, ContextPolicy>> = {};
+    for (const role of CONTEXT_ROLES) {
+      const merged = mergePolicy(base.roles?.[role], labs.roles?.[role]);
+      if (merged !== undefined) roles[role] = merged;
+    }
+    config.roles = roles;
+  }
+  if (base.workspaces !== undefined || labs.workspaces !== undefined) {
+    const workspaces: Record<string, ContextPolicy> = {};
+    for (const id of new Set([...Object.keys(base.workspaces ?? {}), ...Object.keys(labs.workspaces ?? {})])) {
+      const merged = mergePolicy(
+        base.workspaces && Object.hasOwn(base.workspaces, id) ? base.workspaces[id] : undefined,
+        labs.workspaces && Object.hasOwn(labs.workspaces, id) ? labs.workspaces[id] : undefined,
+      );
+      if (merged !== undefined) workspaces[id] = merged;
+    }
+    config.workspaces = workspaces;
+  }
+  return config;
+}
+
+export function contextPolicyConfigOf(raw: Record<string, unknown>, onUnknownKey?: UnknownContextPolicyKey): ContextPolicyConfig {
+  const base = policyBlockOf(raw.contextPolicy, "config: contextPolicy", (policy, where) => contextPolicyOf(policy, where, onUnknownKey));
+  const labsWhere = `config: ${CONTEXT_POLICY_LABS_CONFIG_KEY}`;
+  const labs = policyBlockOf(raw[CONTEXT_POLICY_LABS_CONFIG_KEY], labsWhere, (policy, where) => {
+    const parts = splitContextPolicy(contextPolicyOf(policy, where, onUnknownKey));
+    for (const key of Object.keys(parts.base)) {
+      const path = `${where}.${key}`;
+      if (onUnknownKey) onUnknownKey(path);
+      else throw new ContextPolicyError(`${path} belongs in contextPolicy, not ${CONTEXT_POLICY_LABS_CONFIG_KEY}`);
+    }
+    return parts.labs;
+  });
+  return mergeConfigs(base, labs);
+}
+
+export function asleepMailBatchConfigured(config: ContextPolicyConfig): boolean {
+  if (config.default?.asleepMailBatchMs !== undefined) return true;
+  if (Object.values(config.roles ?? {}).some((policy) => policy?.asleepMailBatchMs !== undefined)) return true;
+  return Object.values(config.workspaces ?? {}).some((policy) => policy.asleepMailBatchMs !== undefined);
 }
 
 function isEmpty(policy: ContextPolicy | null | undefined): boolean {
@@ -230,11 +304,15 @@ export function storedContextPolicy(config: ContextPolicyConfig, scope: ContextP
   return isEmpty(policy) ? null : clonePolicy(policy!);
 }
 
+export function roleUsesBuiltinPolicy(config: ContextPolicyConfig, role: ContextRole): boolean {
+  return isEmpty(splitContextPolicy(config.roles?.[role]).base);
+}
+
 export function roleContextPolicy(config: ContextPolicyConfig, role: ContextRole, launch: ClaudeLaunchFacts = NO_LAUNCH_FACTS): ContextPolicy {
-  const stored = storedContextPolicy(config, { role });
-  if (stored) return stored;
+  const { base, labs } = splitContextPolicy(config.roles?.[role]);
+  if (!isEmpty(base)) return { ...base, ...labs };
   const lower = [config.default?.autoCompactWindow, launch.homeAutoCompactWindow ?? undefined, launch.envAutoCompactWindow ?? undefined].filter((n): n is number => typeof n === "number");
-  return { autoCompactWindow: Math.min(builtinRoleContextPolicy(role, launch).autoCompactWindow!, ...lower) };
+  return { autoCompactWindow: Math.min(builtinRoleContextPolicy(role, launch).autoCompactWindow!, ...lower), ...labs };
 }
 
 export function effectiveContextPolicy(config: ContextPolicyConfig, workspace: string | null, role: ContextRole | null = null, launch: ClaudeLaunchFacts = NO_LAUNCH_FACTS): ContextPolicy {
@@ -254,6 +332,34 @@ export function sameContextPolicy(a: ContextPolicy | null, b: ContextPolicy | nu
     && (a?.asleepMailBatchMs ?? null) === (b?.asleepMailBatchMs ?? null);
 }
 
+function projectConfig(config: ContextPolicyConfig, pick: (policy: ContextPolicy) => ContextPolicy): ContextPolicyConfig {
+  const out: ContextPolicyConfig = {};
+  if (config.default) {
+    const picked = pick(config.default);
+    if (!isEmpty(picked)) out.default = picked;
+  }
+  const roles: Partial<Record<ContextRole, ContextPolicy>> = {};
+  for (const role of CONTEXT_ROLES) {
+    const policy = config.roles?.[role];
+    if (!policy) continue;
+    const picked = pick(policy);
+    if (!isEmpty(picked)) roles[role] = picked;
+  }
+  if (Object.keys(roles).length > 0) out.roles = roles;
+  const workspaces: Record<string, ContextPolicy> = {};
+  for (const [id, policy] of Object.entries(config.workspaces ?? {})) {
+    const picked = pick(policy);
+    if (!isEmpty(picked)) workspaces[id] = picked;
+  }
+  if (Object.keys(workspaces).length > 0) out.workspaces = workspaces;
+  return out;
+}
+
+function writeConfigBlock(raw: Record<string, unknown>, key: string, block: ContextPolicyConfig): void {
+  if (Object.keys(block).length === 0) delete raw[key];
+  else raw[key] = block;
+}
+
 export function writeContextPolicy(configPath: string, scope: ContextPolicyScope, policy: ContextPolicy | null): ContextPolicyConfig {
   if (scope !== null && "workspace" in scope && !validWorkspaceId(scope.workspace)) throw new ContextPolicyError(`contextPolicy: '${scope.workspace}' is not a valid workspace id`);
   if (scope !== null && "role" in scope && !isContextRole(scope.role)) throw new ContextPolicyError(`contextPolicy: '${String(scope.role)}' is not a role`);
@@ -270,7 +376,7 @@ export function writeContextPolicy(configPath: string, scope: ContextPolicyScope
     }
     raw = parsed as Record<string, unknown>;
   }
-  const current = contextPolicyConfigOf(raw);
+  const current = contextPolicyConfigOf(raw, () => undefined);
   const next: ContextPolicyConfig = { ...current, roles: { ...(current.roles ?? {}) }, workspaces: { ...(current.workspaces ?? {}) } };
   if (scope === null) {
     if (isEmpty(policy)) delete next.default;
@@ -285,8 +391,8 @@ export function writeContextPolicy(configPath: string, scope: ContextPolicyScope
   }
   if (Object.keys(next.roles!).length === 0) delete next.roles;
   if (Object.keys(next.workspaces!).length === 0) delete next.workspaces;
-  if (Object.keys(next).length === 0) delete raw.contextPolicy;
-  else raw.contextPolicy = next;
+  writeConfigBlock(raw, "contextPolicy", projectConfig(next, (policy) => splitContextPolicy(policy).base));
+  writeConfigBlock(raw, CONTEXT_POLICY_LABS_CONFIG_KEY, projectConfig(next, (policy) => splitContextPolicy(policy).labs));
   const tmp = `${configPath}.${process.pid}.tmp`;
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });

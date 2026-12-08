@@ -297,11 +297,13 @@ import {
   contextPolicyFacts,
   contextPolicyOf,
   ContextPolicyError,
+  asleepMailBatchConfigured,
   CONTEXT_ROLES,
   effectiveContextPolicy,
   isContextRole,
   roleContextPolicy,
   roleOfTags,
+  roleUsesBuiltinPolicy,
   ROLE_TAG_PREFIX,
   sameContextPolicy,
   storedContextPolicy,
@@ -317,8 +319,9 @@ import {
 import {
   coldWakeHandoffKey,
   readChampionMemory,
+  readFileRange,
+  newestSegmentCompactSummary,
   readLastContextTokens,
-  readLatestCompactSummary,
 } from "./coldWake.ts";
 import { createStoreAutoTitleDispatcher, type AutoTitleDispatcher } from "./autoTitle.ts";
 import { TitleGeneratorService } from "./namingService.ts";
@@ -1157,7 +1160,8 @@ export class HiveDaemon {
       maxAttempts: this.cfg.maxAttempts,
       backoffBaseMs: this.cfg.backoffBaseMs,
       threadWriterLockRetryWindowMs: this.cfg.threadLockWindowMs,
-      asleepMailBatchMsForBee: (bee) => effectiveContextPolicy(this.contextPolicy, workspaceOfTags(bee.tags), roleOfTags(bee.tags)).asleepMailBatchMs ?? null,
+      asleepMailBatchMsForBee: (bee) => this.championTokenPolicy(bee)?.asleepMailBatchMs ?? null,
+      asleepMailBatchConfigured: () => asleepMailBatchConfigured(this.contextPolicy),
       ...(this.deps.storeMigrateSteps ? { testMigrationSteps: this.deps.storeMigrateSteps } : {}),
     }, {
       pacer,
@@ -1362,6 +1366,7 @@ export class HiveDaemon {
       }
     }
     for (const warning of this.cfg.durability.warnings) this.log(`config.durability.invalid ${warning}`);
+    for (const warning of this.cfg.contextPolicyWarnings ?? []) this.log(`config.context_policy.ignored ${warning}`);
     if (this.cfg.durability.resumeBundle.enabled) {
       const keyFile = this.cfg.durability.resumeBundle.keyFile;
       if (!existsSync(keyFile)) {
@@ -1480,6 +1485,8 @@ export class HiveDaemon {
     for (const row of unresolved) this.identityRecovery.retain({...row, since: store.runtimeIdentityUnresolvedSince(row.beeId, row.generation)});
     const reconciled = this.core.reconcileBoot(unresolved);
     this.recordHandoverAtBoot(store, driver);
+    const expeditedBatches = store.expediteAsleepMailBatches();
+    if (expeditedBatches > 0) this.log(`boot.asleep_mail_batch.expedited count=${expeditedBatches}`);
     this.lastBoot = await pacer.run(this.core.wakeSweepAtBoot(reconciled));
     for (const bee of store.eachBee()) {
       await pacer.pace();
@@ -5755,16 +5762,24 @@ export class HiveDaemon {
    * harness that WROTE it (never the target's). Runs after the source is
    * quiesced (its host has closed the file), off the RPC path.
    */
+  private championTokenPolicy(bee: BeeRow): ContextPolicy | null {
+    const role = roleOfTags(bee.tags);
+    if (role !== "champion") return null;
+    return effectiveContextPolicy(this.contextPolicy, workspaceOfTags(bee.tags), role);
+  }
+
   private tryColdWakeHandoff(bee: BeeRow, rt: RuntimeRow, now: number): boolean {
     const store = this.store;
     if (!store) return false;
-    const policy = effectiveContextPolicy(this.contextPolicy, workspaceOfTags(bee.tags), roleOfTags(bee.tags));
-    const cw = policy.coldWakeHandoff;
+    const cw = this.championTokenPolicy(bee)?.coldWakeHandoff;
     if (!cw) return false;
     if (bee.lifecycle !== "active" || bee.activeHandoffId || bee.activeMoveId) return false;
     if (rt.state !== "stopped") return false;
     const key = coldWakeHandoffKey(bee.id, rt.generation);
     if (store.getBeeHandoffByKey(key)) return false;
+    const latest = store.latestHandoffOf(bee.id);
+    if (latest && latest.phase !== "complete" && latest.phase !== "failed") return false;
+    if (store.pendingHandoffSeedMessageId(bee.id) !== null) return false;
     const lastActiveAt = bee.lastOutputAt ?? rt.updatedAt;
     const idleFor = now - lastActiveAt;
     if (idleFor < cw.minIdleMs) return false;
@@ -5808,11 +5823,8 @@ export class HiveDaemon {
     // Newest segment first so the tail budget favors recent history.
     const ordered = [...segments].sort((a, b) => b.ordinal - a.ordinal);
     const rendered: Array<{ ordinal: number; turns: HandoffContextTurn[] }> = [];
-    let compactSummary: string | null = null;
+    const compactSummary = newestSegmentCompactSummary(segments);
     for (const segment of ordered) {
-      if (compactSummary === null && segment.path && existsSync(segment.path)) {
-        compactSummary = readLatestCompactSummary(segment.path);
-      }
       if (!segment.path || !existsSync(segment.path) || budget <= 0) {
         if (segment.path && budget <= 0) truncated = true;
         continue;
@@ -5820,13 +5832,7 @@ export class HiveDaemon {
       const size = statSync(segment.path).size;
       const start = Math.max(0, size - budget);
       if (start > 0) truncated = true;
-      const buf = Buffer.alloc(size - start);
-      const fd = openSync(segment.path, "r");
-      try {
-        readSync(fd, buf, 0, buf.length, start);
-      } finally {
-        closeSync(fd);
-      }
+      const buf = readFileRange(segment.path, start, size - start);
       budget -= buf.length;
       let text = buf.toString("utf8");
       if (start > 0) {
@@ -6371,14 +6377,13 @@ export class HiveDaemon {
     }
     const launch = launchEnv ? claudeLaunchFacts(launchEnv) : NO_LAUNCH_FACTS;
     const effective = effectiveContextPolicy(this.contextPolicy, workspace, role, launch);
-    const storedRole = role === null ? null : storedContextPolicy(this.contextPolicy, { role });
     const result: ContextPolicyResult = {
       workspace,
       stored: storedContextPolicy(this.contextPolicy, workspace !== null ? { workspace } : role !== null ? { role } : null),
       default: storedContextPolicy(this.contextPolicy, null),
       role,
       rolePolicy: role === null ? null : roleContextPolicy(this.contextPolicy, role, launch),
-      rolePolicyBuiltin: role !== null && storedRole === null,
+      rolePolicyBuiltin: role !== null && roleUsesBuiltinPolicy(this.contextPolicy, role),
       effective,
       facts: contextPolicyFacts(effective, launch),
       configPath: this.cfg.configPath,
