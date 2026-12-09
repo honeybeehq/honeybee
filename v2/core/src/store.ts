@@ -238,7 +238,7 @@ import {
 import { deliveredSenderKind } from "./automation.ts";
 import { lastMessageExcerpt } from "./lastMessage.ts";
 import { beeTokenTotals, parseBeeTokenTotals, parseTokenTally } from "./tokenTally.ts";
-import { ACCOUNT_CREDENTIAL_ATTENTION_TABLE_SQL, QUESTIONS_TABLE_SQL, ACTIONS_TABLE_SQL, AUTH_INTERRUPTIONS_TABLE_SQL, ACCOUNT_ADMISSIONS_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_V27_COLUMNS, ACCOUNT_LIMITS_TABLE_SQL, ACCOUNTS_NATIVE_INDEX_SQL, BEES_ADDITIVE_COLUMNS, BEES_ACTIVE_MOVE_INDEX_SQL, BEES_ACTIVE_HANDOFF_INDEX_SQL, BEE_HANDOFFS_ADDITIVE_COLUMNS, BEE_HANDOFFS_TABLE_SQL, TRANSCRIPT_SEGMENTS_TABLE_SQL, TRANSCRIPT_SEGMENT_OBJECTS_SQL, TRANSCRIPT_SEGMENT_CURSOR_ADDITIVE_COLUMNS, CHAMPIONS_SQL, GATEWAYS_SQL, BEE_RESUME_BUNDLES_SQL, MAILBOX_PENDING_METADATA_INDEX_SQL, BEE_MOVES_TABLE_SQL, CELLS_TABLE_SQL, CELLS_V22_COLUMNS, CELLS_ADDITIVE_COLUMNS, CELL_OPS_TABLE_SQL, FLAGS_ADDITIVE_COLUMNS, FLAGS_EXPIRY_INDEX_SQL, HANDLE_INDEX_SQL, IDEMPOTENCY_INDEX_SQL, MAILBOX_ADDITIVE_COLUMNS, MAIL_HISTORY_BEE_INDEX_SQL, MAIL_HISTORY_INDEX_SQL, MAIL_HISTORY_PROJECTION_SQL, RUNTIMES_ADDITIVE_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION, MIN_READER_SCHEMA } from "./schema.ts";
+import { ACCOUNT_CREDENTIAL_ATTENTION_TABLE_SQL, QUESTIONS_TABLE_SQL, ACTIONS_TABLE_SQL, AUTH_INTERRUPTIONS_TABLE_SQL, ACCOUNT_ADMISSIONS_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_V27_COLUMNS, ACCOUNT_LIMITS_TABLE_SQL, ACCOUNTS_NATIVE_INDEX_SQL, BEES_ADDITIVE_COLUMNS, BEES_ACTIVE_MOVE_INDEX_SQL, BEES_ACTIVE_HANDOFF_INDEX_SQL, BEE_HANDOFFS_ADDITIVE_COLUMNS, BEE_HANDOFFS_TABLE_SQL, TRANSCRIPT_SEGMENTS_TABLE_SQL, TRANSCRIPT_SEGMENT_OBJECTS_SQL, TRANSCRIPT_SEGMENT_CURSOR_ADDITIVE_COLUMNS, CHAMPIONS_SQL, GATEWAYS_SQL, BEE_RESUME_BUNDLES_SQL, MAILBOX_PENDING_METADATA_INDEX_SQL, BEE_MOVES_TABLE_SQL, CELLS_TABLE_SQL, CELLS_V22_COLUMNS, CELLS_ADDITIVE_COLUMNS, CELL_OPS_TABLE_SQL, FLAGS_ADDITIVE_COLUMNS, FLAGS_EXPIRY_INDEX_SQL, HANDLE_INDEX_SQL, IDEMPOTENCY_INDEX_SQL, MAILBOX_ADDITIVE_COLUMNS, MAIL_HISTORY_BEE_INDEX_SQL, MAIL_HISTORY_INDEX_SQL, MAIL_HISTORY_PROJECTION_SQL, RUNTIMES_ADDITIVE_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION, MIN_READER_SCHEMA, HANDOFF_OPTIONS_READER_SCHEMA } from "./schema.ts";
 import { beeMoveReviveKey, beeMoveStopKey, beeMoveTransitionLegal, toBeeMoveView } from "./cellMove.ts";
 import {
   ACTION_DISPATCH_SENDER,
@@ -2585,6 +2585,17 @@ export class CoreStore {
     const upsertMeta = this.db.prepare("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value");
     if (stored < SCHEMA_VERSION) upsertMeta.run("schema_version", String(SCHEMA_VERSION));
     if (minReader === null || minReader < MIN_READER_SCHEMA) upsertMeta.run("min_reader_schema", String(MIN_READER_SCHEMA));
+    this.syncHandoffReaderGate();
+  }
+
+  private syncHandoffReaderGate(): void {
+    const current = Number((this.stmt("SELECT value FROM meta WHERE key = 'min_reader_schema'").get() as Row | undefined)?.value ?? MIN_READER_SCHEMA);
+    const gated = this.stmt(
+      `SELECT 1 FROM bees b JOIN bee_handoffs h ON h.id = b.active_handoff_id
+        WHERE h.phase IN ('stopping','summarizing') AND (h.seed_prompt IS NOT NULL OR h.to_tags IS NOT NULL) LIMIT 1`,
+    ).get() !== undefined;
+    const next = gated ? Math.max(current, HANDOFF_OPTIONS_READER_SCHEMA) : current === HANDOFF_OPTIONS_READER_SCHEMA ? MIN_READER_SCHEMA : current;
+    if (next !== current) this.stmt("INSERT INTO meta(key, value) VALUES('min_reader_schema', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(next));
   }
 
   private readableStoredSchema(): { stored: number; minReader: number | null } {
@@ -11176,6 +11187,7 @@ export class CoreStore {
         sourceGeneration,
         stopKey,
       );
+      if (seedPrompt !== null || targetTags !== null) this.syncHandoffReaderGate();
       const handoff = this.mustBeeHandoff(id);
       this.audit("bee.handoff_admitted", input.beeId, { handoff });
       return handoff;
@@ -11375,6 +11387,7 @@ export class CoreStore {
     }
     const at = this.now();
     this.stmt("UPDATE bee_handoffs SET phase = ?, updated_at = ? WHERE id = ?").run(phase, at, handoffId);
+    if (previous.seedPrompt !== null || previous.targetTags !== null) this.syncHandoffReaderGate();
     const handoff = this.mustBeeHandoff(handoffId);
     this.audit("bee.handoff_phase", previous.beeId, {
       handoffId,

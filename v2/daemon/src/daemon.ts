@@ -7719,10 +7719,6 @@ export class HiveDaemon {
     if (champion.archivedAt != null) throw new RpcError("invalid_request", `champion.start: ${champion.id} is archived; champion.put {archived:false} first`);
     const prompt = params.prompt === undefined || params.prompt === null ? null : this.param(params, "prompt");
     const key = this.idempotencyKeyOf(params);
-    const priorHandoff = key == null ? null : store.getBeeHandoffByKey(`${key}:handoff`);
-    if (priorHandoff && priorHandoff.beeId === champion.currentBeeId) {
-      return { champion, beeId: priorHandoff.beeId, commandId: null, messageId: null, started: "handed_off", homeRestored: false, restoreSkipped: null, epoch: champion.epoch, replacedBeeId: null, handoffId: priorHandoff.id, deduped: true };
-    }
     const handoverEpoch = params.epoch === undefined || params.epoch === null ? null : params.epoch;
     if (handoverEpoch !== null && (typeof handoverEpoch !== "number" || !Number.isInteger(handoverEpoch) || handoverEpoch < 0)) throw new RpcError("invalid_request", "champion.start: epoch must be a non-negative integer when given");
     if (handoverEpoch !== null && handoverEpoch < champion.epoch) throw new RpcError("champion_fenced", `champion.start: handover epoch ${handoverEpoch} is older than this node's epoch ${champion.epoch} for ${champion.id}`);
@@ -7747,6 +7743,7 @@ export class HiveDaemon {
       this.log(`champion.home.adopted id=${champion.id} ref=${homeRef} bytes=${homeBytes.length} created=${adopted.created}`);
     }
     if (homeRef != null && !homes.describe(homeRef)) throw new RpcError("invalid_request", `champion.start: home object ${homeRef} is not in the object store ${homes.root}; hand it over as homeBytes`);
+    let replacedBeeId: string | null = null;
     if (current && current.lifecycle !== "deleted" && !handover) {
       const runtime = store.currentRuntime(current.id);
       const live = runtime != null && runtime.state !== "stopped";
@@ -7757,45 +7754,27 @@ export class HiveDaemon {
       this.log(`champion.start id=${champion.id} bee=${current.id} ${live ? "running" : "revived"}`);
       return { champion, beeId: current.id, commandId, messageId: sent?.message.id ?? null, started: live ? "running" : "revived", homeRestored: false, restoreSkipped: null, epoch: champion.epoch, replacedBeeId: null };
     }
-    const briefing = template?.prompt?.trim() ?? "";
-    const firstPrompt = [briefing, prompt?.trim() ?? ""].filter((p) => p.length > 0).join("\n\n");
-    const tags = [...new Set([...(template?.tags ?? []), `apiary:champion=${champion.id}`, "apiary:role=champion"])];
-    const env = { ...(template?.env ?? {}), HIVE_CHAMPION_ID: champion.id, HIVE_CHAMPION_HOME: champion.home };
-    const args = this.championSpawnArgs(champion, template);
     if (current && current.lifecycle !== "deleted" && handover) {
-      const handoffKey = key == null ? `champion-start:${champion.id}:${handoverEpoch}:${randomUUID()}` : `${key}:handoff`;
-      if (current.activeHandoffId) throw new RpcError("handoff_in_progress", `champion.start: incarnation ${current.id} already has an in-flight handoff ${current.activeHandoffId}`);
-      if (current.activeMoveId) throw new RpcError("move_in_progress", `champion.start: incarnation ${current.id} has an in-flight move ${current.activeMoveId}`);
-      const owned = store.takeoverChampion(champion.id, handoverEpoch);
-      const restore = await this.restoreChampionHome(owned, homeRef, handoverEpoch, handover);
-      this.core?.observe();
-      const handoff = store.transact(() => {
-        const incarnation = store.getBee(current.id);
-        if (incarnation?.lifecycle === "archived") store.unarchiveBee(current.id);
-        return this.rpcBeeHandoff({
-          beeId: current.id,
-          idempotencyKey: handoffKey,
-          expected: { generation: store.currentRuntime(current.id)?.generation ?? 0 },
-          target: { agent: champion.agent, args, ...(template?.account ? { account: template.account } : {}), env, tags: { add: tags } },
-          stopAt: "now",
-          ...(firstPrompt.length > 0 ? { seed: { prompt: firstPrompt } } : {}),
-        });
-      });
-      const bound = store.getChampion(champion.id) ?? owned;
-      this.log(`champion.start id=${champion.id} bee=${current.id} handed_off handoff=${handoff.id} epoch=${bound.epoch} home_restored=${restore.restored}${restore.skipped ? ` restore_skipped=${restore.skipped}` : ""}`);
-      return { champion: bound, beeId: current.id, commandId: null, messageId: null, started: "handed_off", homeRestored: restore.restored, restoreSkipped: restore.skipped, epoch: bound.epoch, replacedBeeId: null, handoffId: handoff.id };
+      const runtime = store.currentRuntime(current.id);
+      if (runtime != null && runtime.state !== "stopped") this.rpcEnqueue("stop", current.id, { cause: "stopped_by_user" }, {});
+      if (current.lifecycle === "active") this.rpcEnqueue("archive", current.id, {}, {});
+      store.bindChampionBee(champion.id, null);
+      replacedBeeId = current.id;
+      this.log(`champion.start id=${champion.id} handover epoch=${handoverEpoch} replaces=${current.id}`);
     }
     const owned = handoverEpoch !== null ? store.takeoverChampion(champion.id, handoverEpoch) : champion;
     const restore = await this.restoreChampionHome(owned, homeRef, handoverEpoch, handover);
     const homeRestored = restore.restored;
+    const briefing = template?.prompt?.trim() ?? "";
+    const firstPrompt = [briefing, prompt?.trim() ?? ""].filter((p) => p.length > 0).join("\n\n");
     const spawnParams: Record<string, unknown> = {
       name: champion.name,
       agent: champion.agent,
       cwd: champion.home,
       kind: "champion",
-      tags,
-      env,
-      args,
+      tags: [...new Set([...(template?.tags ?? []), `apiary:champion=${champion.id}`, "apiary:role=champion"])],
+      env: { ...(template?.env ?? {}), HIVE_CHAMPION_ID: champion.id, HIVE_CHAMPION_HOME: champion.home },
+      args: this.championSpawnArgs(champion, template),
       ...(template?.substrate ? { substrate: template.substrate } : {}),
       ...(template?.account ? { account: template.account } : {}),
       ...(firstPrompt.length > 0 ? { prompt: firstPrompt } : {}),
@@ -7803,8 +7782,8 @@ export class HiveDaemon {
     };
     const spawned = await this.rpcSpawnWithAccount(spawnParams);
     const bound = store.bindChampionBee(champion.id, spawned.beeId);
-    this.log(`champion.start id=${champion.id} bee=${spawned.beeId} spawned home=${champion.home} home_restored=${homeRestored}${restore.skipped ? ` restore_skipped=${restore.skipped}` : ""} epoch=${bound.epoch}`);
-    return { champion: bound, beeId: spawned.beeId, commandId: spawned.commandId, messageId: spawned.messageId ?? null, started: "spawned", homeRestored, restoreSkipped: restore.skipped, epoch: bound.epoch, replacedBeeId: null, ...(spawned.deduped ? { deduped: true } : {}) };
+    this.log(`champion.start id=${champion.id} bee=${spawned.beeId} spawned home=${champion.home} home_restored=${homeRestored}${restore.skipped ? ` restore_skipped=${restore.skipped}` : ""} epoch=${bound.epoch}${replacedBeeId ? ` replaced=${replacedBeeId}` : ""}`);
+    return { champion: bound, beeId: spawned.beeId, commandId: spawned.commandId, messageId: spawned.messageId ?? null, started: "spawned", homeRestored, restoreSkipped: restore.skipped, epoch: bound.epoch, replacedBeeId, ...(spawned.deduped ? { deduped: true } : {}) };
   }
 
   private rpcChampionFence(params: Record<string, unknown>): ChampionFenceResult {

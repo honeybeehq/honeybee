@@ -265,8 +265,6 @@ export const DAEMON_CAPABILITIES = [
   "bee.handoff.seedPrompt.v1",
   /** v66: `bee.handoff` accepts `target.tags: {add?, remove?}`, applied in the switch transaction. */
   "bee.handoff.targetTags.v1",
-  /** v66: a `champion.start` handover hands the current incarnation off in place and keeps its bee id. */
-  "champion.start.sameId.v1",
   /**
    * v24 (2026-09-16): durable per-bee action queue — `action.*` verbs, the
    * `actions` + `actionQueues` snapshot tables and their `action.put` /
@@ -2375,14 +2373,11 @@ export interface ChampionStartResult extends DedupMarkers {
   beeId: string;
   commandId: number | null;
   messageId: number | null;
-  /** `handed_off` (capability `champion.start.sameId.v1`): a handover started a `bee.handoff` on the current incarnation; `beeId` is unchanged. */
-  started: "spawned" | "revived" | "running" | "handed_off";
+  started: "spawned" | "revived" | "running";
   homeRestored: boolean;
   restoreSkipped: "home_not_empty" | "no_bundle" | "stale_epoch" | "restore_failed" | null;
   epoch: number;
   replacedBeeId: string | null;
-  /** The handoff a `handed_off` start admitted. */
-  handoffId?: string;
 }
 
 export interface ChampionArchiveResult extends DedupMarkers {

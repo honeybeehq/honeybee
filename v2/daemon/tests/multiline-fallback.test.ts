@@ -491,3 +491,28 @@ process.stdout.write(JSON.stringify({messageId:message.id,beeId:bee.id,id:prepar
   if (corrupt) assert.ok(driver.deliveredBodies[driver.deliveredIds.indexOf(later.id)]?.includes("state unknown, may have been delivered"));
   assert.equal(existsSync(join(data, "delivery-content")), !corrupt || boundary === "published");
 });
+for (const missingHelper of [false, true]) test(`a held handoff seed goes first on the fallback path and queued mail never overtakes it; missingHelper=${missingHelper}`, t => {
+  const r = rig(missingHelper); t.after(r.close);
+  const generation = r.store.currentRuntime(r.bee.id)!.generation;
+  const handoff = r.store.admitBeeHandoff({
+    beeId: r.bee.id, idempotencyKey: "fallback-seed", requestHash: "fallback-seed", expected: {generation},
+    target: {agent: "stub", args: null, account: null, env: {}}, instruction: null, stopAt: "now", seedPrompt: "You are restarted.\nRead MEMORY.md first.",
+  });
+  const queued = r.store.send(r.bee.id, "queued during the handoff").message;
+  for (let i = 0; i < 12 && r.store.getBeeHandoff(handoff.id)?.seedMessageId == null; i++) r.step();
+  const seedId = r.store.getBeeHandoff(handoff.id)!.seedMessageId!;
+  r.hold(seedId);
+  for (let i = 0; i < 8; i++) r.step();
+  if (missingHelper) {
+    assert.equal(r.store.getMessage(seedId)?.deliveredAt, null);
+    assert.equal(r.store.getMessage(queued.id)?.deliveredAt, null, "queued mail waits behind the held seed");
+    assert.deepEqual(r.driver.pointers, []);
+    return;
+  }
+  const seed = r.store.getMessage(seedId)!;
+  assert.equal(seed.deliveryFallback?.state, "delivered");
+  assert.ok(seed.deliveredAt != null && r.store.getMessage(queued.id)!.deliveredAt != null);
+  assert.deepEqual(r.driver.pointers.map(p => p.id), [seedId]);
+  assert.ok(r.driver.deliveredIds.indexOf(seedId) < r.driver.deliveredIds.indexOf(queued.id), JSON.stringify(r.driver.deliveredIds));
+  assert.equal(readFileSync(seed.deliveryFallback!.path!, "utf8").endsWith("You are restarted.\nRead MEMORY.md first."), true);
+});

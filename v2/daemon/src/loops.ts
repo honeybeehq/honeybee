@@ -2310,6 +2310,7 @@ export class DaemonCore {
         const handoff = this.store.activeHandoffOf(rt.beeId);
         if (handoff && handoffFencesSource(handoff.phase)) continue;
         const handoffSeedId = this.store.pendingHandoffSeedMessageId(rt.beeId);
+        if (handoffSeedId !== null && !allPending.some((m) => m.id === handoffSeedId)) continue;
         const seedId = handoffSeedId ?? humanState.seed;
         const seedCandidate = seedId == null ? null : pending.find((m) => m.id === seedId) ?? null;
         const seed = seedCandidate && (handoffSeedId !== null || this.humanFirstEligible(seedCandidate, trulyMidTurn, humanState)) ? seedCandidate : null;

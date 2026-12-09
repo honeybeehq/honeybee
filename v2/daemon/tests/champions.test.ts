@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DAEMON_CAPABILITIES, RPC_VERBS, RpcError, type BeeHandoffGetResult, type MailboxResult, type ChampionFenceResult, type ChampionGetResult, type ChampionListResult, type ChampionPutResult, type ChampionStartResult, type SendRpcResult, type SnapshotResult, type TemplatePutResult, type ViewResult } from "../src/protocol.ts";
+import { DAEMON_CAPABILITIES, RPC_VERBS, RpcError, type ChampionFenceResult, type ChampionGetResult, type ChampionListResult, type ChampionPutResult, type ChampionStartResult, type SendRpcResult, type SnapshotResult, type TemplatePutResult, type ViewResult } from "../src/protocol.ts";
 import type { RpcClient } from "../../cli/src/client.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 
@@ -177,42 +177,21 @@ test("champions.1: put prepares the home, start spawns in it with the Apiary tag
     await assert.rejects(clientA.request("champion.start", { id: "vera-lund", idempotencyKey: "start-a-fenced" }), (err: unknown) => err instanceof RpcError && err.code === "champion_fenced");
     await assert.rejects(clientA.request("champion.start", { id: "vera-lund", epoch: 0, idempotencyKey: "start-a-old" }), (err: unknown) => err instanceof RpcError && err.code === "champion_fenced", "an older handover epoch cannot take the incarnation back");
     await assert.rejects(clientA.request("champion.fence", { id: "vera-lund", epoch: 0, idempotencyKey: "fence-old" }), (err: unknown) => err instanceof RpcError && err.code === "champion_fenced");
-    assert.ok(DAEMON_CAPABILITIES.includes("champion.start.sameId.v1"));
-    const staleGeneration = (await clientA.request<ViewResult>("view", { beeId: started.beeId })).runtime!.generation;
-    const backHome = await clientA.request<ChampionStartResult>("champion.start", { id: "vera-lund", prompt: "Welcome back to A.", homeRef: epochBundle!.ref, epoch: epochBundle!.epoch, idempotencyKey: "start-a-takeover" });
-    assert.equal(backHome.started, "handed_off", "a handover on a node that still binds a stale incarnation hands it off in place");
-    assert.equal(backHome.beeId, started.beeId, "the Champion keeps its bee id across the restart");
-    assert.equal(backHome.replacedBeeId, null);
+    const backHome = await clientA.request<ChampionStartResult>("champion.start", { id: "vera-lund", homeRef: epochBundle!.ref, epoch: epochBundle!.epoch, idempotencyKey: "start-a-takeover" });
+    assert.equal(backHome.started, "spawned", "a handover on a node that still binds a stale incarnation takes over instead of reviving it");
     assert.equal(backHome.epoch, 2);
     assert.equal(backHome.homeRestored, true);
     assert.equal(backHome.restoreSkipped, null);
-    assert.ok(backHome.handoffId);
-    const replayed = await clientA.request<ChampionStartResult>("champion.start", { id: "vera-lund", prompt: "Welcome back to A.", homeRef: epochBundle!.ref, epoch: epochBundle!.epoch, idempotencyKey: "start-a-takeover" });
-    assert.equal(replayed.beeId, started.beeId);
-    assert.equal(replayed.handoffId, backHome.handoffId);
-    assert.equal(replayed.deduped, true);
+    assert.equal(backHome.replacedBeeId, started.beeId, "the stale incarnation is replaced");
+    assert.notEqual(backHome.beeId, started.beeId);
     const rowA = await clientA.request<ChampionGetResult>("champion.get", { id: "vera-lund" });
     assert.equal(rowA.champion.fencedAt, null, "the takeover clears the fence");
-    assert.equal(rowA.champion.currentBeeId, started.beeId);
+    assert.equal(rowA.champion.currentBeeId, backHome.beeId);
     assert.equal(readFileSync(join(put.champion.home, "seen.txt"), "utf8"), "# Memory\nVera remembers the lab.\n", "B's home came back to A with the handover");
     const { readdirSync } = await import("node:fs");
     assert.ok(readdirSync(join(root, "homes-a")).some((d) => d.startsWith("vera-lund.stale-")), "the pre-move home is set aside, not deleted");
-    const handedOff = await waitFor(async () => {
-      const h = await clientA.request<BeeHandoffGetResult>("bee.handoff.get", { handoffId: backHome.handoffId });
-      if (h.phase === "failed") assert.fail(`champion handoff failed ${JSON.stringify(h.failure)}`);
-      return h.phase === "complete" ? h : null;
-    }, "champion handoff complete", 60_000);
-    const resumed = await idle(clientA, started.beeId);
-    assert.equal(resumed.bee?.lifecycle, "active");
-    assert.equal(resumed.bee?.kind, "champion");
-    assert.equal(resumed.runtime!.generation, staleGeneration + 1);
-    assert.deepEqual(resumed.bee?.args, ["--model", "stub-1"]);
-    assert.ok(resumed.bee?.tags.includes("apiary:champion=vera-lund") && resumed.bee?.tags.includes("apiary:role=champion"));
-    assert.ok(resumed.bee?.envKeys.includes("HIVE_CHAMPION_ID") && resumed.bee?.envKeys.includes("HIVE_CHAMPION_HOME"));
-    const seedRow = (await clientA.request<MailboxResult>("mailbox", { beeId: started.beeId })).messages.find((m) => m.id === handedOff.seedMessageId);
-    assert.equal(seedRow?.body, "Welcome back to A.", "the start prompt is the incarnation's first message");
-    assert.equal(seedRow?.deliveredGeneration, resumed.runtime!.generation);
-    assert.equal((await clientA.request<ChampionListResult>("champion.list", {})).champions.length, 1);
+    await waitFor(async () => (await clientA.request<ViewResult>("view", { beeId: started.beeId })).view.lifecycle === "archived" ? true : null, "stale incarnation archived");
+    await idle(clientA, backHome.beeId);
     await a.stop();
     a = null;
 

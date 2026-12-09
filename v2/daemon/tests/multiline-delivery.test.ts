@@ -148,3 +148,27 @@ for (const skipped of ["no_process","ineligible"] as const) test(`unsupported ti
   r.core.step();assert.equal(r.store.multilineDelivery(m.id)?.stage,"held");
  }finally{r.cleanup();}
 });
+
+for (const seed of ["prompt", "extractive"] as const) test(`a held multiline handoff seed keeps queued mail behind it; seed=${seed}`, () => {
+  const r = rig(false);
+  try {
+    const before = r.store.send(r.bee.id, "queued before").message;
+    r.core.step();
+    assert.deepEqual(r.driver.deliveredIds, [before.id]);
+    const generation = r.store.currentRuntime(r.bee.id)!.generation;
+    const handoff = r.store.admitBeeHandoff({
+      beeId: r.bee.id, idempotencyKey: `held-seed-${seed}`, requestHash: `held-seed-${seed}`, expected: { generation },
+      target: { agent: "stub", args: null, account: null, env: {} }, instruction: null, stopAt: "now",
+      ...(seed === "prompt" ? { seedPrompt: "You are restarted.\nRead MEMORY.md first." } : {}),
+    });
+    const queued = r.store.send(r.bee.id, "queued during the handoff").message;
+    r.driver.refusal = "multiline_type_mode";
+    for (let index = 0; index < 12 && r.store.getBeeHandoff(handoff.id)?.seedMessageId == null; index++) r.core.step();
+    const seedId = r.store.getBeeHandoff(handoff.id)!.seedMessageId!;
+    assert.ok(seedId > queued.id);
+    for (let index = 0; index < 6; index++) { r.clock.now += 10_000; r.core.step(); }
+    assert.equal(r.store.multilineDelivery(seedId)?.stage, "held");
+    assert.equal(r.store.getMessage(queued.id)?.deliveredAt, null, "queued mail never overtakes the held seed");
+    assert.deepEqual(r.driver.deliveredIds, [before.id]);
+  } finally { r.cleanup(); }
+});

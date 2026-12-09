@@ -81,7 +81,9 @@ tags through `target.tags` is `tag_reserved`, as for `bee.tag`.
 
 Canonical request hash: stable JSON of `{ beeId, expected, target: {agent, args, account, env?, tags?}, instruction, stopAt, wake?, seed? }`
 (after the daemon resolves `args`/`account` defaults; `env`, `tags`, `wake` and `seed` are included only when given or set to a non-default,
-so a request without them hashes as it did before v66). Same key + same hash → the
+so a request without them hashes as it did before v66). While a handoff carrying `seed.prompt` or `target.tags`
+is `stopping` or `summarizing`, the store's `min_reader_schema` is 66, so an older writer refuses to open it
+instead of switching it with the rendered summary and without the tags; it returns to 59 once none is pending. Same key + same hash → the
 original receipt (`deduped: true`), also after a daemon restart or a lost response.
 Same key + different hash → `idempotency_conflict`.
 
@@ -163,7 +165,10 @@ RPC path.
 - The seed is one durable mailbox row: `origin: "handoff.seed"`, sender
   `hive:handoff`, urgency `next`, delivered **first** on the target regardless of
   enqueue order (it is Honeybee-owned context, not user mail; FIFO among user mail
-  is untouched). Its body is `HANDOFF_SEED_MARKER` + the rendered artifact.
+  is untouched). Its body is `HANDOFF_SEED_MARKER` + the rendered artifact, or the
+  caller's `seed.prompt` verbatim. While the seed is undelivered and held (multiline
+  hold, with or without the delivery-file fallback), no other mail is delivered to the
+  bee; on the fallback path the seed's pointer goes first.
 - No message is duplicated or lost across the boundary; deliveries record the
   consuming generation as usual.
 

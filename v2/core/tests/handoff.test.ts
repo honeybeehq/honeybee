@@ -28,6 +28,7 @@ import {
   type HandoffContext,
 } from "../src/index.ts";
 import { harness, makeBee } from "./helpers.ts";
+import { HANDOFF_OPTIONS_READER_SCHEMA, MIN_READER_SCHEMA } from "../src/schema.ts";
 
 function admit(store: CoreStore, beeId: string, opts: { key?: string; agent?: string; stopAt?: "idle" | "now"; instruction?: string | null } = {}) {
   const bee = store.getBee(beeId)!;
@@ -615,4 +616,61 @@ test("handoff.request-hash: shapes without seed prompt or target tags hash exact
   const withOtherPrompt = hashBeeHandoffRequest({ ...legacy, seed: { prompt: "resume later" } });
   const withTags = hashBeeHandoffRequest({ ...legacy, target: { ...legacy.target, tags: { add: ["x"] } } });
   assert.equal(new Set([hashBeeHandoffRequest(legacy), withPrompt, withOtherPrompt, withTags]).size, 4);
+});
+
+test("handoff.reader-gate: a pre-switch handoff carrying a seed prompt or tags keeps older writers out until it switches or fails", () => {
+  const h = harness();
+  const store = h.open();
+  try {
+    const live = (name: string) => {
+      const { bee } = store.createBee({ name, agent: "claude", substrate: "hsr", cwd: `/tmp/${name}`, sessionLogPath: `/tmp/logs/${name}.jsonl` });
+      store.updateRuntimeState(bee.id, 1, "running", { pid: 1, pidStartedAt: 1 });
+      store.updateRuntimeState(bee.id, 1, "idle", { recordOutput: true });
+      return bee;
+    };
+    const request = (beeId: string) => ({ beeId, expected: { generation: 1 }, target: { agent: "claude", args: null, account: null, env: {} }, instruction: null, stopAt: "now" as const });
+    const stopSource = (beeId: string) => {
+      const stop = store.claimNextCommand();
+      store.updateRuntimeState(beeId, 1, "stopped", { exitCause: "stopped_by_system" });
+      store.completeCommand(stop!.id);
+    };
+    assert.equal(store.schemaInfo().minReaderSchema, MIN_READER_SCHEMA);
+    const plain = live("plain");
+    const legacy = store.admitBeeHandoff({ ...request(plain.id), idempotencyKey: "gate-plain", requestHash: "gate-plain" });
+    assert.equal(store.schemaInfo().minReaderSchema, MIN_READER_SCHEMA, "a handoff without the new fields keeps the floor");
+    stopSource(plain.id);
+    store.setBeeHandoffPhase(legacy.id, "summarizing");
+    store.switchBeeHandoff(legacy.id, contextFor(store, plain.id, legacy.id));
+
+    const seeded = live("seeded");
+    const tagged = live("tagged");
+    const a = store.admitBeeHandoff({ ...request(seeded.id), idempotencyKey: "gate-seed", requestHash: "gate-seed", seedPrompt: "resume" });
+    assert.equal(store.schemaInfo().minReaderSchema, HANDOFF_OPTIONS_READER_SCHEMA);
+    const b = store.admitBeeHandoff({ ...request(tagged.id), idempotencyKey: "gate-tags", requestHash: "gate-tags", targetTags: { add: ["x"], remove: [] } });
+    store.close();
+    const reopened = h.open();
+    try {
+      assert.equal(reopened.schemaInfo().minReaderSchema, HANDOFF_OPTIONS_READER_SCHEMA, "the gate survives a restart");
+      reopened.updateRuntimeState(seeded.id, 1, "stopped", { exitCause: "stopped_by_system" });
+      reopened.setBeeHandoffPhase(a.id, "summarizing");
+      reopened.switchBeeHandoff(a.id, contextFor(reopened, seeded.id, a.id));
+      assert.equal(reopened.schemaInfo().minReaderSchema, HANDOFF_OPTIONS_READER_SCHEMA, "one gated handoff is still pre-switch");
+      reopened.failBeeHandoff(b.id, { stage: "context", code: "handoff_failed", detail: "test" });
+      assert.equal(reopened.schemaInfo().minReaderSchema, MIN_READER_SCHEMA, "no gated handoff left: older writers may open the store again");
+      assert.deepEqual(replayAudit(reopened.auditRows()), reopened.dumpState());
+    } finally {
+      reopened.close();
+    }
+    const raw = new DatabaseSync(h.path);
+    raw.prepare("UPDATE meta SET value = ? WHERE key = 'min_reader_schema'").run(String(HANDOFF_OPTIONS_READER_SCHEMA));
+    raw.close();
+    const healed = h.open();
+    try {
+      assert.equal(healed.schemaInfo().minReaderSchema, MIN_READER_SCHEMA, "open lowers a stale gate");
+    } finally {
+      healed.close();
+    }
+  } finally {
+    h.cleanup();
+  }
 });

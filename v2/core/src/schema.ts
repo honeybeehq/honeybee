@@ -191,9 +191,12 @@
  * v65 — `bee_handoffs.wake` and `bee_handoffs.seed`: lazy (`on_mail`) and seedless (`none`) handoffs;
  * additive; migration = ALTER TABLE ADD COLUMN ×2.
  * v66 — `bee_handoffs.seed_prompt` and `bee_handoffs.to_tags`: a caller's exact seed text in place of the
- * rendered context, and the tag edit the switch applies; additive; migration = ALTER TABLE ADD COLUMN ×2. */
+ * rendered context, and the tag edit the switch applies; additive; migration = ALTER TABLE ADD COLUMN ×2. While a pre-switch
+ * handoff carries either, min_reader_schema is HANDOFF_OPTIONS_READER_SCHEMA (66); it returns to MIN_READER_SCHEMA once none does. */
 export const SCHEMA_VERSION = 66;
 export const MIN_READER_SCHEMA = 59;
+/** min_reader_schema while a pre-switch handoff carries `seed_prompt` or `to_tags`: an older writer would switch it with the rendered summary and drop the tags. */
+export const HANDOFF_OPTIONS_READER_SCHEMA = 66;
 
 export const QUESTIONS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS questions (
