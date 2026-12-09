@@ -78,14 +78,17 @@ Description=Honeybee v2 hive daemon (dev.honeybee.hive.v2.test)
 Type=simple
 ExecStart="/usr/local/bin/node" "/opt/hive/dist/cli.js" "v2" "daemon" "run" "--data-dir" "/data/v2"
 Environment="HIVE_V2_DATA_DIR=/data/v2"
+Environment="HIVE_V2_HELD_EXIT_STATUS=78"
 # Honeybee owns detached runner process groups; daemon stop/restart preserves them for re-adoption.
 # Ephemeral workers are stopped during clean daemon shutdown, and explicit bee stop/delete reaps its runner group.
 KillMode=process
 UnsetEnvironment=ELECTRON_RUN_AS_NODE NODE_OPTIONS
 Nice=0
 IOSchedulingClass=best-effort
+# Transient startup failures exit non-zero and restart; a persisted Node-pin hold exits 78 and waits for repair.
 Restart=on-failure
 RestartSec=2
+RestartPreventExitStatus=78
 StandardOutput=append:/data/v2/hived.log
 StandardError=append:/data/v2/hived.log
 

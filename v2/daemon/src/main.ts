@@ -1,4 +1,4 @@
-import { validateDaemonNode } from "../../core/src/nodeRuntime.ts";
+import { checkDaemonNode, nodeProbeFailureFile, writeNodeRuntimeState, type DaemonNodeCheck, type NodeProbeOptions } from "../../core/src/nodeRuntime.ts";
 import { ForegroundScheduling } from "../../core/src/processScheduling.ts";
 /**
  * Foreground daemon entry: `hive v2 daemon run [--data-dir d] [--config p]
@@ -12,6 +12,7 @@ import { dirname, parse, resolve } from "node:path";
 import { measureDirectoryBytes } from "../../driver-cell/src/index.ts";
 import { ConfigError, defaultDataDir, loadNodeConfig, type ResolvedNodeConfig } from "./config.ts";
 import { HiveDaemon } from "./daemon.ts";
+import { HELD_EXIT_STATUS, HELD_EXIT_STATUS_ENV } from "./service.ts";
 
 const SCHEDULING_RECHECK_MS = 60_000;
 
@@ -60,13 +61,97 @@ function simulatedCellVolume(cellsRoot: string, totalBytes: number): (path: stri
   return () => ({ totalBytes, freeBytes: Math.max(0, totalBytes - (existsSync(cellsRoot) ? measureDirectoryBytes(cellsRoot) : 0)) });
 }
 
+/**
+ * Startup Node-pin exit contract (see docs/design/daemon-node-hold-contract.md):
+ * - transient probe failure (resource errno, timeout, kill/abort signal) is
+ *   retried in-process with bounded backoff; if it persists the daemon exits
+ *   EX_TEMPFAIL without persisting a hold, so `Restart=on-failure` /
+ *   `KeepAlive.SuccessfulExit=false` restart it once pressure subsides. The
+ *   in-process backoff keeps each failed start longer than systemd's default
+ *   start-limit window, so that loop self-heals instead of tripping
+ *   `start-limit-hit`.
+ * - permanent hold persists `node-runtime-held.json` and exits with the code
+ *   the supervising unit declares it will not restart (`HIVE_V2_HELD_EXIT_STATUS`
+ *   paired with `RestartPreventExitStatus`), or 0 for launchd and legacy units,
+ *   whose only non-restart exit is success.
+ */
+export const DAEMON_EXIT_TEMPFAIL = 75;
+/** Delays between identity-probe attempts: 5 attempts over ≈20s plus probe time. */
+export const NODE_PROBE_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000, 6_000, 10_000];
+
+export interface RunDaemonDeps {
+  checkNode?: (dataDir: string, options: NodeProbeOptions) => DaemonNodeCheck;
+  nodeProbeTimeoutMs?: number;
+  nodeRetryDelaysMs?: readonly number[];
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => Date;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Exit status for a permanent hold: only a unit that declared RestartPreventExitStatus gets a non-zero one. */
+export function heldExitStatus(env: NodeJS.ProcessEnv = process.env): number {
+  return env[HELD_EXIT_STATUS_ENV] === String(HELD_EXIT_STATUS) ? HELD_EXIT_STATUS : 0;
+}
+
+/** Never let diagnostics I/O (itself under pressure) change the exit contract. */
+function recordProbeFailure(dataDir: string, value: unknown): void {
+  try { writeNodeRuntimeState(nodeProbeFailureFile(dataDir), value); }
+  catch (error) { process.stderr.write(`hived could not record Node probe failure: ${error instanceof Error ? error.message : String(error)}\n`); }
+}
+
+/**
+ * Validate the native Node pin before any store/socket effect. Returns null
+ * when the daemon may start, otherwise the process exit status.
+ */
+export async function gateDaemonNode(dataDir: string, deps: RunDaemonDeps = {}): Promise<number | null> {
+  const check = deps.checkNode ?? ((dir: string, options: NodeProbeOptions) => checkDaemonNode(dir, true, options));
+  const delays = deps.nodeRetryDelaysMs ?? NODE_PROBE_RETRY_DELAYS_MS;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolveSleep) => setTimeout(resolveSleep, ms)));
+  const now = deps.now ?? (() => new Date());
+  const options: NodeProbeOptions = deps.nodeProbeTimeoutMs !== undefined ? { timeoutMs: deps.nodeProbeTimeoutMs } : {};
+  const attempts = delays.length + 1;
+  const firstAt = now().toISOString();
+  for (let attempt = 1; ; attempt += 1) {
+    const result = check(dataDir, options);
+    if (result.state === "ready") {
+      if (attempt > 1) process.stderr.write(`hived Node probe recovered on attempt ${attempt}/${attempts}\n`);
+      return null;
+    }
+    if (result.state === "held") {
+      const status = heldExitStatus(deps.env);
+      process.stderr.write(`hived held, needs repair: ${result.detail}\nhived held failure: ${JSON.stringify(result.failure)}\nhived held: exiting ${status}; the service manager does not restart a held daemon\n`);
+      return status;
+    }
+    const last = attempt >= attempts;
+    process.stderr.write(`hived Node probe attempt ${attempt}/${attempts} failed transiently: ${result.detail}\nhived Node probe failure: ${JSON.stringify(result.failure)}\n`);
+    recordProbeFailure(dataDir, {
+      state: last ? "exited" : "retrying",
+      reason: "node_probe_transient",
+      detail: result.detail,
+      failure: result.failure,
+      attempt,
+      attempts,
+      firstAt,
+      at: now().toISOString(),
+      ...(last ? { exitStatus: DAEMON_EXIT_TEMPFAIL } : {}),
+    });
+    if (last) {
+      process.stderr.write(`hived Node probe still failing transiently after ${attempts} attempts; exiting ${DAEMON_EXIT_TEMPFAIL} without a hold so the service manager restarts it\n`);
+      return DAEMON_EXIT_TEMPFAIL;
+    }
+    const delay = delays[attempt - 1]!;
+    process.stderr.write(`hived Node probe retrying in ${delay}ms\n`);
+    await sleep(delay);
+  }
+}
+
 /** Run the daemon in the foreground until a termination signal. */
-export async function runDaemon(argv: string[]): Promise<number> {
+export async function runDaemon(argv: string[], deps: RunDaemonDeps = {}): Promise<number> {
   if (isTestDaemonEnv()) refuseNonLoopbackFetch((op) => process.stderr.write(`${op}\n`));
   const args = parseDaemonRunArgs(argv);
   const dataDir = resolveDaemonDataDir(args);
-  const held = validateDaemonNode(dataDir, true);
-  if (held) { process.stderr.write(`hived held, needs repair: ${held}\n`); return 0; }
+  const gated = await gateDaemonNode(dataDir, deps);
+  if (gated !== null) return gated;
   const cfg = loadDaemonConfig(args, dataDir);
   // Test daemons shorten the delay before the first automatic Cell retention pass.
   const retentionDelay = Number(process.env.HIVE_TEST_RETENTION_INITIAL_DELAY_MS);

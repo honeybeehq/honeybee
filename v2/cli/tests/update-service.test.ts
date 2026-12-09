@@ -8,7 +8,7 @@ import os, { tmpdir } from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createServiceManager, renderLaunchdPlist, renderSystemdUnit } from "../../daemon/src/service.ts";
-import { nodePinEnv, probeNativeNode, persistNodePin } from "../../core/src/nodeRuntime.ts";
+import { nodePinEnv, nodeProbeFailureFile, nodeRepairFile, probeNativeNode, persistNodePin, writeNodeRuntimeState } from "../../core/src/nodeRuntime.ts";
 import { runV2Cli, serviceEnv, serviceExecArgs } from "../src/main.ts";
 import { SCHEMA_VERSION } from "../../core/src/schema.ts";
 
@@ -38,6 +38,28 @@ test("daemon start, restart and status expose a held pin without opening the sto
       assert.equal(JSON.parse(out[0] ?? "{}").repair.state, "held");
     }
     assert.equal((await import("node:fs")).existsSync(join(data, "core.sqlite3")), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("daemon status surfaces the preserved hold cause and a transient startup probe failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hb-held-cause-")), data = join(root, "v2");
+  const run = async (json: boolean): Promise<string[]> => {
+    const out: string[] = [];
+    assert.equal(await runV2Cli(["daemon", "status", "--data-dir", data, ...(json ? ["--json"] : [])], { out: line => out.push(line), err: () => {} }), 0);
+    return out;
+  };
+  try {
+    const failure = { classification: "transient", message: "HIVE_NODE_PATH identity probe failed for /n (signal SIGKILL)", signal: "SIGKILL", exitStatus: null };
+    writeNodeRuntimeState(nodeProbeFailureFile(data), { state: "exited", reason: "node_probe_transient", detail: failure.message, failure, attempt: 5, attempts: 5, firstAt: "2026-11-25T18:00:01.000Z", at: "2026-11-25T18:00:30.000Z", exitStatus: 75 });
+    const transient = JSON.parse((await run(true))[0] ?? "{}");
+    assert.equal(transient.running, false);
+    assert.equal(transient.repair, undefined, "a transient failure is not a hold");
+    assert.equal(transient.nodeProbeFailure.failure.signal, "SIGKILL");
+    assert.match((await run(false)).join("\n"), /last Node probe failed transiently at 2026-11-25T18:00:30.000Z \(attempt 5\/5\); daemon exited for a service-manager restart: .*signal SIGKILL/);
+
+    writeNodeRuntimeState(nodeRepairFile(data), { state: "held", reason: "node_pin_invalid", detail: "HIVE_NODE_PATH identity probe failed for /n (exit status 126; stderr \"wrong ABI\")", at: "2026-11-25T18:00:00.000Z" });
+    assert.equal(JSON.parse((await run(true))[0] ?? "{}").repair.state, "held");
+    assert.match((await run(false)).join("\n"), /daemon held, needs repair: .*exit status 126; stderr "wrong ABI"/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

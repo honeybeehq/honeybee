@@ -1,5 +1,5 @@
 import { serviceDirectory } from "../../core/src/servicePaths.ts";
-import { resolveNodePin, persistNodePin, nodePinEnv, validateDaemonNode, readNodeRepair } from "../../core/src/nodeRuntime.ts";
+import { resolveNodePin, persistNodePin, nodePinEnv, checkDaemonNode, readNodeRepair, readNodeProbeFailure } from "../../core/src/nodeRuntime.ts";
 import { BUILD_IDENTITY, ROSTER_READ_CAPABILITY, ROSTER_REFS_LIMIT_CAPABILITY, TRANSCRIPT_SEGMENTS_MAX_ROWS } from "../../daemon/src/protocol.ts";
 import { pidAlive, readLiveEndpointRecord, samePath } from "../../daemon/src/endpointRecord.ts";
 import { assertServiceOwned, isNodeDataDir, refuseNodeDaemon, resolveServiceScope, ServiceScopeError, type ServiceScope } from "./serviceScope.ts";
@@ -5204,6 +5204,24 @@ async function stopScratchDaemon(ctx: CliContext, scope: ServiceScope): Promise<
   return 0;
 }
 
+function recordField(value: unknown, key: string): unknown {
+  return value !== null && typeof value === "object" && key in value ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+/** The preserved cause in a persisted hold (older holds carry only `detail`). */
+function heldDetail(repair: unknown): string {
+  const detail = recordField(repair, "detail");
+  return typeof detail === "string" && detail ? detail : "invalid Node pin";
+}
+
+function probeFailureText(record: unknown): string {
+  const detail = recordField(record, "detail"), at = recordField(record, "at"), state = recordField(record, "state");
+  const attempt = recordField(record, "attempt"), attempts = recordField(record, "attempts");
+  const tries = typeof attempt === "number" && typeof attempts === "number" ? ` (attempt ${attempt}/${attempts})` : "";
+  const outcome = state === "exited" ? "; daemon exited for a service-manager restart" : "; daemon retrying";
+  return `last Node probe failed transiently${typeof at === "string" ? ` at ${at}` : ""}${tries}${outcome}: ${typeof detail === "string" ? detail : "unknown"}`;
+}
+
 async function cmdDaemon(ctx: CliContext, parsed: Parsed): Promise<number> {
   const sub = parsed.positional[1];
   switch (sub) {
@@ -5231,8 +5249,9 @@ async function cmdDaemon(ctx: CliContext, parsed: Parsed): Promise<number> {
       return 0;
     }
     case "start": {
-      const held = validateDaemonNode(ctx.cfg.dataDir);
-      if (held) { emit(ctx, [`daemon held, needs repair: ${held}`], { running: false, repair: readNodeRepair(ctx.cfg.dataDir) }, false); return 0; }
+      // Only a permanent hold refuses; a transient probe failure is the daemon's to retry.
+      const node = checkDaemonNode(ctx.cfg.dataDir);
+      if (node.state === "held") { emit(ctx, [`daemon held, needs repair: ${node.detail}`], { running: false, repair: readNodeRepair(ctx.cfg.dataDir) }, false); return 0; }
       const mgr = ownedServiceManager(ctx, "start");
       await mgr.start();
       emit(ctx, [confirm("ok", "started", serviceLabel())], { label: serviceLabel() }, false);
@@ -5250,8 +5269,8 @@ async function cmdDaemon(ctx: CliContext, parsed: Parsed): Promise<number> {
     case "restart": {
       // Compatibility alias at the CLI edge (v1 `hive daemon restart`).
       // Stop may fail when nothing is loaded; start still bootstraps.
-      const held = validateDaemonNode(ctx.cfg.dataDir);
-      if (held) { emit(ctx, [`daemon held, needs repair: ${held}`], { running: false, repair: readNodeRepair(ctx.cfg.dataDir) }, false); return 0; }
+      const node = checkDaemonNode(ctx.cfg.dataDir);
+      if (node.state === "held") { emit(ctx, [`daemon held, needs repair: ${node.detail}`], { running: false, repair: readNodeRepair(ctx.cfg.dataDir) }, false); return 0; }
       const mgr = ownedServiceManager(ctx, "restart");
       try {
         await mgr.stop();
@@ -5286,22 +5305,25 @@ async function cmdDaemon(ctx: CliContext, parsed: Parsed): Promise<number> {
         if (!(err instanceof DaemonDownError)) throw err;
       }
       const repair = readNodeRepair(ctx.cfg.dataDir);
-      if (repair) { emit(ctx, ["daemon held, needs repair: invalid Node pin"], { running: false, repair }, false); return 0; }
+      if (repair) { emit(ctx, [`daemon held, needs repair: ${heldDetail(repair)}`], { running: false, repair }, false); return 0; }
+      const probeFailure = readNodeProbeFailure(ctx.cfg.dataDir);
+      const probeLines = probeFailure ? [confirm("warn", "startup:", probeFailureText(probeFailure))] : [];
+      const probeData = probeFailure ? { nodeProbeFailure: probeFailure } : {};
       const scope = serviceScopeOf(ctx);
       if (scope.installed && serviceOwned(scope) && !scope.inCell && !scope.homeRedirected && !scope.labelUnpaired) {
         const status = await buildServiceManager(ctx).status();
         emit(
           ctx,
-          [confirm("warn", "daemon:", `not reachable at ${ctx.cfg.socketPath}; service ${status.detail}`)],
-          { running: false, service: status },
+          [confirm("warn", "daemon:", `not reachable at ${ctx.cfg.socketPath}; service ${status.detail}`), ...probeLines],
+          { running: false, service: status, ...probeData },
           false,
         );
       } else {
         const why = scope.inCell ? "the background service is not consulted inside a Cell" : scope.homeRedirected ? "the background service is not consulted under a redirected HOME" : scope.labelUnpaired ? "HIVE_V2_SERVICE_DIR is set without HIVE_V2_SERVICE_LABEL, so the background service is not consulted" : !scope.installed ? "no service installed" : `the background service runs data dir ${scope.unitDataDir ?? "(unknown)"}, not this one`;
         emit(
           ctx,
-          [confirm("warn", "daemon:", `not running (socket ${ctx.cfg.socketPath}; ${why})`)],
-          { running: false, service: null },
+          [confirm("warn", "daemon:", `not running (socket ${ctx.cfg.socketPath}; ${why})`), ...probeLines],
+          { running: false, service: null, ...probeData },
           false,
         );
       }

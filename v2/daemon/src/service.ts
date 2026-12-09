@@ -120,6 +120,15 @@ ${args}
 `;
 }
 
+/**
+ * EX_CONFIG: the daemon persisted a Node-pin hold that only an operator can
+ * repair. The systemd unit pairs `RestartPreventExitStatus` with this env so
+ * the daemon uses it only under a unit that will not restart-spin on it; the
+ * unit then shows `failed (status=78/CONFIG)` instead of a clean exit.
+ */
+export const HELD_EXIT_STATUS = 78;
+export const HELD_EXIT_STATUS_ENV = "HIVE_V2_HELD_EXIT_STATUS";
+
 function unitEscape(s: string): string {
   // systemd exec args: quote every arg; escape backslashes and quotes.
   return `"${s.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
@@ -128,11 +137,10 @@ function unitEscape(s: string): string {
 /** Pure renderer: the systemd user unit. */
 export function renderSystemdUnit(spec: ServiceSpec): string {
   const exec = spec.execArgs.map(unitEscape).join(" ");
-  const envLines = spec.env
-    ? Object.entries(nativeNodeEnv(spec.env))
-        .map(([k, v]) => `Environment=${unitEscape(`${k}=${v}`)}\n`)
-        .join("")
-    : "";
+  const env = { ...(spec.env ? nativeNodeEnv(spec.env) : {}), [HELD_EXIT_STATUS_ENV]: String(HELD_EXIT_STATUS) };
+  const envLines = Object.entries(env)
+    .map(([k, v]) => `Environment=${unitEscape(`${k}=${v}`)}\n`)
+    .join("");
   const cwdLine = spec.workingDir ? `WorkingDirectory=${spec.workingDir}\n` : "";
   return `[Unit]
 Description=Honeybee v2 hive daemon (${spec.label})
@@ -146,8 +154,10 @@ KillMode=process
 UnsetEnvironment=ELECTRON_RUN_AS_NODE NODE_OPTIONS
 Nice=0
 IOSchedulingClass=best-effort
+# Transient startup failures exit non-zero and restart; a persisted Node-pin hold exits ${HELD_EXIT_STATUS} and waits for repair.
 Restart=on-failure
 RestartSec=2
+RestartPreventExitStatus=${HELD_EXIT_STATUS}
 StandardOutput=append:${spec.logPath}
 StandardError=append:${spec.logPath}
 
