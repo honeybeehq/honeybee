@@ -248,6 +248,13 @@ the daemon's memory: after a daemon restart in the middle of a steered turn the
 bee may show idle for a moment at agy's early reply, and a steer refused just
 before the restart is not written again.
 
+When agy's model asks with its `ask_question` tool, agy ends the turn and waits
+for the answer as the next message; it sends Honeybee no request to answer. The
+transcript shows the question as an `ask_question` tool call with its options
+(a recommended option is flagged), followed by agy's own text version of it.
+Reply with an ordinary message, for example `2: Blue`, or the question on one
+line and the choice on the next when several were asked.
+
 agy loads MCP tools on demand for servers listed in its own
 `config/mcp_config.json`: the model reads a tool's definition from a file and
 runs it with agy's `call_mcp_tool`. Servers passed in ACP `session/new` do not

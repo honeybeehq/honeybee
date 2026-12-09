@@ -59,6 +59,7 @@ export type TranscriptProjectedEvent =
       deliveryId?: string;
       answerPhase?: "final" | "intermediate";
       isCompactSummary?: boolean;
+      fallbackForCallId?: string;
     })
   | (Base & { kind: "thinking"; redacted: boolean; text?: string })
   | (Base & { kind: "tool_call"; callId: string; name: string; input?: unknown })

@@ -549,6 +549,58 @@ interface AgyAcpCheckpointState {
   permissions: Array<[string, AgyAcpPermission]>;
   turnPrompts?: number[];
   refusedPrompts?: number[];
+  question?: AgyAcpQuestion;
+}
+
+interface AgyAcpQuestion {
+  callId: string;
+  text: string;
+  held: string;
+}
+
+export const AGY_QUESTION_TOOL = "ask_question";
+const AGY_RECOMMENDED_MARK = /^\(recommended\)\s*|\s*\(recommended\)$/i;
+
+export interface AgyQuestionOption {
+  label: string;
+  recommended?: true;
+}
+
+export interface AgyQuestionInput {
+  questions: Array<{ question: string; multiSelect: boolean; options: AgyQuestionOption[] }>;
+}
+
+export function agyQuestionFallbackText(value: unknown): string | undefined {
+  const raw = asObject(value)?.questions;
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const blocks: string[] = [];
+  for (const entry of raw) {
+    const asked = asObject(entry);
+    const options = asked?.options ?? [];
+    if (typeof asked?.question !== "string" || asked.question.trim().length === 0) return undefined;
+    if (!Array.isArray(options) || !options.every((option) => typeof option === "string" && option.trim().length > 0)) return undefined;
+    blocks.push(`${asked.question}\n${options.map((option, index) => `- [${index + 1}] ${option}\n`).join("")}`);
+  }
+  return `\n${blocks.join("\n")}`;
+}
+
+export function agyQuestionInput(value: unknown): AgyQuestionInput | undefined {
+  if (agyQuestionFallbackText(value) === undefined) return undefined;
+  const raw = asObject(value)!.questions as Array<{ question: string; is_multi_select?: unknown; options?: string[] }>;
+  return {
+    questions: raw.map((asked) => ({
+      question: asked.question,
+      multiSelect: asked.is_multi_select === true,
+      options: (asked.options ?? []).map((option): AgyQuestionOption => {
+        const label = option.replace(AGY_RECOMMENDED_MARK, "").trim();
+        return label.length > 0 && label !== option.trim() ? { label, recommended: true } : { label: option };
+      }),
+    })),
+  };
+}
+
+function isAgyAcpQuestion(value: unknown): boolean {
+  return checkpointRecord(value, { callId: checkpointString, text: checkpointString, held: checkpointString });
 }
 
 export const AGY_ACP_PERMISSION_LIMIT = 64;
@@ -578,6 +630,7 @@ function isAgyAcpCheckpointState(value: unknown): boolean {
     permissions: (entries) => Array.isArray(entries) && entries.length <= AGY_ACP_PERMISSION_LIMIT && checkpointEntries(isAgyAcpPermission)(entries),
     ...(Object.hasOwn(v, "turnPrompts") ? { turnPrompts: isAgyAcpPromptIds } : {}),
     ...(Object.hasOwn(v, "refusedPrompts") ? { refusedPrompts: isAgyAcpPromptIds } : {}),
+    ...(Object.hasOwn(v, "question") ? { question: isAgyAcpQuestion } : {}),
   });
 }
 
@@ -619,6 +672,46 @@ function createAgyAcpProjection(restored?: AgyAcpCheckpointState): AgyAcpProject
   const permissions = new Map<string, AgyAcpPermission>(restored?.permissions);
   const turnPrompts: number[] = [...(restored?.turnPrompts ?? [])];
   const refusedPrompts: number[] = [...(restored?.refusedPrompts ?? [])];
+  let question: AgyAcpQuestion | undefined = restored?.question ? { ...restored.question } : undefined;
+
+  function chunkLine(text: string): string {
+    return JSON.stringify({ method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+  }
+
+  function releaseQuestion(): TranscriptProjectedEvent[] {
+    const held = question?.held;
+    question = undefined;
+    return held ? stream.pushLine(chunkLine(held)) : [];
+  }
+
+  function questionAsked(row: JsonObject, update: JsonObject, line: string): TranscriptProjectedEvent[] {
+    const released = question && update.toolCallId === question.callId ? [] : releaseQuestion();
+    const raw = update.rawInput ?? update.args;
+    const input = agyQuestionInput(raw);
+    if (!input) return [...released, ...stream.pushLine(line)];
+    const events = stream.pushLine(JSON.stringify({ ...row, params: { ...asObject(row.params), update: { ...update, title: AGY_QUESTION_TOOL, rawInput: input } } }));
+    const call = events.find((event) => event.kind === "tool_call");
+    if (call?.kind === "tool_call") question = { callId: call.callId, text: agyQuestionFallbackText(raw)!, held: "" };
+    return [...released, ...events];
+  }
+
+  function questionChunk(pending: AgyAcpQuestion, update: JsonObject, line: string): TranscriptProjectedEvent[] {
+    const content = asObject(update.content);
+    if (content?.type !== "text" || typeof content.text !== "string") return [...releaseQuestion(), ...stream.pushLine(line)];
+    const seen = pending.held + content.text;
+    if (seen.length < pending.text.length && pending.text.startsWith(seen)) {
+      pending.held = seen;
+      return [];
+    }
+    question = undefined;
+    if (!seen.startsWith(pending.text)) return stream.pushLine(chunkLine(seen));
+    const rest = seen.slice(pending.text.length);
+    return [
+      ...stream.flush(),
+      { kind: "message", ts: null, role: "assistant", text: pending.text, fallbackForCallId: pending.callId },
+      ...(rest.length > 0 ? stream.pushLine(chunkLine(rest)) : []),
+    ];
+  }
 
   function forgetPrompt(ids: number[], id: number): boolean {
     const at = ids.indexOf(id);
@@ -750,41 +843,50 @@ function createAgyAcpProjection(restored?: AgyAcpCheckpointState): AgyAcpProject
     return events;
   }
 
+  function pushRow(row: JsonObject, line: string): TranscriptProjectedEvent[] {
+    const method = typeof row.method === "string" ? row.method : undefined;
+    if (method === "session/update") {
+      const update = asObject(asObject(row.params)?.update);
+      const kind = update?.sessionUpdate;
+      if (update && question && kind === "agent_message_chunk") return questionChunk(question, update, line);
+      if (update && (kind === "tool_call" || kind === "tool_call_update") && update.name === AGY_QUESTION_TOOL) return questionAsked(row, update, line);
+      if (update?.sessionUpdate === "config_option_update") {
+        trackOptions(update.configOptions);
+        return [];
+      }
+      if (update?.sessionUpdate === "usage_update") {
+        const size = finiteNumber(update.size);
+        if (size !== undefined && size > 0) contextWindow = size;
+        return [];
+      }
+      return [...releaseQuestion(), ...stream.pushLine(line)];
+    }
+    return [...releaseQuestion(), ...pushOther(row, line, method)];
+  }
+
+  function pushOther(row: JsonObject, line: string, method: string | undefined): TranscriptProjectedEvent[] {
+    if (method === "session/request_permission" && row.id !== undefined && row.id !== null) return permissionRequested(row);
+    if (method === "session/prompt" && typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE) return promptWritten(row.id, line);
+    if (method === "initialize") {
+      turnPrompts.length = 0;
+      refusedPrompts.length = 0;
+    }
+    if (method !== undefined) return stream.pushLine(line);
+    if (row.id === undefined || row.id === null) return [];
+    const key = JSON.stringify(row.id);
+    const permission = permissions.get(key);
+    if (permission && ("result" in row || "error" in row) && asObject(row.result)?.outcome !== undefined) {
+      permissions.delete(key);
+      return permissionAnswered(row, permission);
+    }
+    if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE && ("result" in row || "error" in row)) return promptAnswered(row, row.id);
+    trackResult(asObject(row.result));
+    return [];
+  }
+
   return {
-    push(row, line) {
-      const method = typeof row.method === "string" ? row.method : undefined;
-      if (method === "session/update") {
-        const update = asObject(asObject(row.params)?.update);
-        if (update?.sessionUpdate === "config_option_update") {
-          trackOptions(update.configOptions);
-          return [];
-        }
-        if (update?.sessionUpdate === "usage_update") {
-          const size = finiteNumber(update.size);
-          if (size !== undefined && size > 0) contextWindow = size;
-          return [];
-        }
-        return stream.pushLine(line);
-      }
-      if (method === "session/request_permission" && row.id !== undefined && row.id !== null) return permissionRequested(row);
-      if (method === "session/prompt" && typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE) return promptWritten(row.id, line);
-      if (method === "initialize") {
-        turnPrompts.length = 0;
-        refusedPrompts.length = 0;
-      }
-      if (method !== undefined) return stream.pushLine(line);
-      if (row.id === undefined || row.id === null) return [];
-      const key = JSON.stringify(row.id);
-      const permission = permissions.get(key);
-      if (permission && ("result" in row || "error" in row) && asObject(row.result)?.outcome !== undefined) {
-        permissions.delete(key);
-        return permissionAnswered(row, permission);
-      }
-      if (typeof row.id === "number" && row.id >= AGY_ACP_PROMPT_ID_BASE && ("result" in row || "error" in row)) return promptAnswered(row, row.id);
-      trackResult(asObject(row.result));
-      return [];
-    },
-    flush: () => stream.flush(),
+    push: pushRow,
+    flush: () => [...(question?.held ? releaseQuestion() : []), ...stream.flush()],
     state: () => ({
       stream: stream.checkpoint().state as GrokCheckpointState,
       model,
@@ -793,6 +895,7 @@ function createAgyAcpProjection(restored?: AgyAcpCheckpointState): AgyAcpProject
       permissions: [...permissions].map(([key, value]) => [key, { title: value.title, options: value.options.map(([id, kind]) => [id, kind] as [string, string]) }]),
       ...(turnPrompts.length > 0 ? { turnPrompts: [...turnPrompts] } : {}),
       ...(refusedPrompts.length > 0 ? { refusedPrompts: [...refusedPrompts] } : {}),
+      ...(question ? { question: { ...question } } : {}),
     }),
   };
 }

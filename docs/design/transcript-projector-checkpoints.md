@@ -131,3 +131,22 @@ optional and written only while they hold an id. This change did not bump either
 version: a log written before it never has two prompts open at once, so it
 projects exactly as before, and a checkpoint without the fields restores. An
 older build rejects a checkpoint that carries them and replays the log prefix.
+
+agy's `ask_question` tool is a `tool_call` update, then one assistant text that
+repeats the questions as numbered lists, then `end_turn`: agy asks the client
+nothing and waits for the answer as the next prompt, which closes the call
+(`completed`, no output). The call projects as `tool_call` named `ask_question`
+with input `{questions: [{question, multiSelect, options: [{label, recommended?}]}]}`;
+a `(Recommended)` mark at either end of an option becomes `recommended: true`
+and leaves the label. The assistant text that follows projects unchanged as a
+message carrying `fallbackForCallId` when it is exactly agy's rendering of those
+questions, so a consumer that shows the structured call can hide the text and a
+text reader keeps the question. Any other text is an ordinary message. While the
+rendering may still arrive the projection keeps `acp.question` (`callId`, the
+expected text, the matching start held so far); the field is optional and written
+only then. An `ask_question` whose arguments are not that shape projects as the
+plain tool call it was. This change did not bump either version: a checkpoint
+without the field restores, and an older build rejects one that carries it and
+replays the log prefix. A stored projection made before it keeps the earlier
+shape (a call named `Run ask_question` with string options and an untagged
+message), which stays valid; only a rebuild or a new line yields the new shape.
