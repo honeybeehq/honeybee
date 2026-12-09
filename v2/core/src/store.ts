@@ -26,6 +26,12 @@ import type { QuestionDismissedEvent } from "./mirror.ts";
 import type { AccountObservationMetadata, LimitsObserverProvenance } from "./types.ts";
 import { homeEnvFor, isAccountId } from "./accountRecipes.ts";
 import { resolve as resolvePath } from "node:path";
+import { realpathSync } from "node:fs";
+
+/** A credential home as compared across launch and removal: symlinks resolved where the path exists. */
+function credentialHomeKey(path: string): string {
+  try { return realpathSync(resolvePath(path)); } catch { return resolvePath(path); }
+}
 import type { ReconnectToolsReceipt, ReconnectToolsError } from "./reconnectTools.ts";
 import { beeFlagDetail } from "./startFloor.ts";
 import type { BeeFlagDetail } from "./types.ts";
@@ -8267,26 +8273,69 @@ export class CoreStore {
     const account = this.getAccount(id);
     const homeKey = account ? homeEnvFor(account.harness) : undefined;
     if (account && homeKey) {
-      const home = resolvePath(account.homePath);
+      const home = credentialHomeKey(account.homePath);
       for (const row of this.stmt("SELECT id, env FROM bees WHERE account IS NULL AND agent = ?").all(account.harness) as Row[]) {
         let env: Record<string, unknown> = {};
         try { env = JSON.parse(String(row.env ?? "{}")) as Record<string, unknown>; } catch { /* unreadable env: no home claim */ }
         const value = env[homeKey];
-        if (typeof value === "string" && value.length > 0 && resolvePath(value) === home) beeIds.add(String(row.id));
+        if (typeof value === "string" && value.length > 0 && credentialHomeKey(value) === home) beeIds.add(String(row.id));
       }
     }
-    const live = this.stmt(`SELECT DISTINCT r.bee_id AS bee_id FROM runtimes r
-      WHERE r.state != 'stopped' AND (
-        json_extract(r.credential_stamp, '$.account') = ?
-        OR EXISTS (SELECT 1 FROM commands c WHERE c.bee_id = r.bee_id AND c.verb = 'stop'
-          AND c.target_generation = r.generation AND json_extract(c.args, '$.retiringAccount') = ?))`).all(id, id) as Row[];
-    for (const row of live) beeIds.add(String(row.bee_id));
+    for (const beeId of this.liveAccountRuntimes(id)) beeIds.add(beeId);
     const handoffs = this.stmt(`SELECT DISTINCT bee_id FROM bee_handoffs
       WHERE (to_account = ? AND phase IN ('stopping','summarizing','starting'))
          OR (from_account = ? AND phase = 'stopping')`).all(id, id) as Row[];
     for (const row of handoffs) beeIds.add(String(row.bee_id));
     const claimIds = this.listUnreconciledAccountAdmissions(this.now(), { account: id }).map(claim => claim.id);
     return { beeIds: [...beeIds].sort(), claimIds };
+  }
+
+  /**
+   * Bees whose live (not yet stopped) runtime generation still uses the
+   * account's credential: bound to it, credential-stamped on it at admission,
+   * retiring from it after a swap (`retiringAccount` on the swap's stop), or
+   * launched with its home as the effective credential home (recorded at
+   * launch from the resolved spawn env, so an agent alias, a symlinked or
+   * agent-configured home, or a later bee.setEnv does not hide it). Each
+   * holds until the generation's exit is observed.
+   */
+  liveAccountRuntimes(id: string): string[] {
+    const beeIds = new Set<string>();
+    const live = this.stmt(`SELECT DISTINCT r.bee_id AS bee_id FROM runtimes r
+      WHERE r.state != 'stopped' AND (
+        EXISTS (SELECT 1 FROM bees b WHERE b.id = r.bee_id AND b.account = ?)
+        OR json_extract(r.credential_stamp, '$.account') = ?
+        OR EXISTS (SELECT 1 FROM commands c WHERE c.bee_id = r.bee_id AND c.verb = 'stop'
+          AND c.target_generation = r.generation AND json_extract(c.args, '$.retiringAccount') = ?))`).all(id, id, id) as Row[];
+    for (const row of live) beeIds.add(String(row.bee_id));
+    const account = this.getAccount(id);
+    if (account) {
+      const home = credentialHomeKey(account.homePath);
+      for (const row of this.stmt("SELECT key, value FROM meta WHERE key LIKE 'runtime_credential_home:%'").all() as Row[]) {
+        let record: { generation?: unknown; home?: unknown } = {};
+        try { record = JSON.parse(String(row.value)) as typeof record; } catch { continue; }
+        if (record.home !== home || typeof record.generation !== "number") continue;
+        const beeId = String(row.key).slice("runtime_credential_home:".length);
+        const runtime = this.currentRuntime(beeId);
+        if (runtime && runtime.generation === record.generation && runtime.state !== "stopped") beeIds.add(beeId);
+      }
+    }
+    return [...beeIds].sort();
+  }
+
+  /**
+   * Record the credential home a launching generation actually runs with
+   * (the resolved home env of its spawn, symlinks resolved). Kept per bee
+   * until the next launch replaces it; it counts only while that generation
+   * is not stopped (liveAccountRuntimes).
+   */
+  recordRuntimeCredentialHome(beeId: string, generation: number, home: string | null): void {
+    this.tx(() => {
+      const key = `runtime_credential_home:${beeId}`;
+      if (home === null) { this.stmt("DELETE FROM meta WHERE key = ?").run(key); return; }
+      this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(key, JSON.stringify({ generation, home: credentialHomeKey(home) }));
+    });
   }
 
   /**

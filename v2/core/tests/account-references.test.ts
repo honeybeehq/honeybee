@@ -15,6 +15,9 @@ import {
   hashBeeHandoffRequest,
   type CoreStore,
 } from "../src/index.ts";
+import { mkdtempSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { harness } from "./helpers.ts";
 
 const FAR = 4_102_444_800_000;
@@ -226,5 +229,27 @@ test("import creation commits with its claim: an expired claim leaves no bee", (
       store.consumeAccountAdmissionClaim(claim, bee.id);
     }), /expire/);
     assert.equal(store.getBee("imported-bee"), null, "no half-created bee");
+  } finally { h.cleanup(); }
+});
+
+test("live account runtimes: a generation retiring after a swap and one launched on the account home hold it until their exit", () => {
+  const h = harness();
+  const home = mkdtempSync(join(tmpdir(), "hb-effective-home-"));
+  try {
+    const store = h.open();
+    store.createAccount({ id: "claude-src", harness: "claude", homePath: home, label: "src" });
+    store.createAccount({ id: "claude-dst", harness: "claude", homePath: "/tmp/homes/claude-dst", label: "dst" });
+    const swapped = store.createBee({ name: "swapped", agent: "claude", substrate: "hsr", cwd: "/tmp", account: "claude-dst" }).bee;
+    store.updateRuntimeState(swapped.id, 1, "running", { pid: 1, pidStartedAt: 1 });
+    store.enqueueCommand("stop", swapped.id, { cause: "stopped_by_system", thenRevive: true, retiringAccount: "claude-src" });
+    const link = join(mkdtempSync(join(tmpdir(), "hb-effective-link-")), "home");
+    symlinkSync(home, link);
+    const legacy = store.createBee({ name: "aliased", agent: "claude-fast", substrate: "hsr", cwd: "/tmp" }).bee;
+    store.updateRuntimeState(legacy.id, 1, "running", { pid: 2, pidStartedAt: 2 });
+    store.recordRuntimeCredentialHome(legacy.id, 1, link);
+    assert.deepEqual(store.liveAccountRuntimes("claude-src"), [swapped.id, legacy.id].sort());
+    store.updateRuntimeState(swapped.id, 1, "stopped", { exitCause: "stopped_by_system" });
+    store.updateRuntimeState(legacy.id, 1, "stopped", { exitCause: "stopped_by_user" });
+    assert.deepEqual(store.liveAccountRuntimes("claude-src"), [], "released once each exit is observed");
   } finally { h.cleanup(); }
 });

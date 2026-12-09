@@ -1012,6 +1012,7 @@ export class AccountsService {
   readonly leaseMaterialCodecs: ReadonlyMap<string, LeaseMaterialCodec>;
   private readonly leaseWrites = new Map<string, Promise<unknown>>();
   private readonly leaseResolutions = new Map<string, Promise<unknown>>();
+  private readonly leaseShares = new Map<string, Promise<unknown>>();
   private readonly keychainStateReader: KeychainStateReader;
   private readonly cursorAuthReader: CursorAuthReader;
   private readonly fetchers: Required<LimitsFetchers>;
@@ -1385,6 +1386,19 @@ export class AccountsService {
     if (state.status !== "unavailable" && !written) throw new CredentialAuthorityError("Could not replace the account Keychain entry; runtime starts remain blocked until publication succeeds.");
     atomicWriteFileSync(join(account.homePath, ".credentials.json"), raw, 0o600);
     return written;
+  }
+
+  /**
+   * One lease operation per share at a time, across local rows: an install's
+   * retirement-floor check and its publication, and a guarded removal's
+   * retirement, never interleave. Taken inside the row's lease write lock.
+   */
+  private async withLeaseShare<T>(shareId: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.leaseShares.get(shareId);
+    const pending = (async () => { await previous?.catch(() => {}); return run(); })();
+    this.leaseShares.set(shareId, pending);
+    try { return await pending; }
+    finally { if (this.leaseShares.get(shareId) === pending) this.leaseShares.delete(shareId); }
   }
 
   private async withLeaseWrite<T>(id: string, run: () => Promise<T>): Promise<T> {
@@ -1770,7 +1784,10 @@ export class AccountsService {
       const companion = this.store.getAccount(`${input.id}@${input.shareId.slice(0, 8)}`);
       if (input.enrol && !retainedEnrolment && companion?.source === "leased" && knownAccountLease(companion)?.shareId === input.shareId) throw new RpcError("account_lease_conflict", "A companion lease already exists for this share; remove its account row with account.remove before enrolling the original row. lease.remove only revokes its material.");
       assertKnownTarget(id);
-      return this.withLeaseWrite(id, async () => {
+      // Retirement and publication are serialized per share: a guarded removal
+      // of another local row of this share cannot retire it between this
+      // install's floor check and its publication (withLeaseShare).
+      return this.withLeaseWrite(id, () => this.withLeaseShare(input.shareId, async () => {
         assertKnownTarget(id);
         let account = this.store.getAccount(id);
         if (account && (this.store.activeCredentialHandoff(id) || ["handing_off", "adopting"].includes(this.authorityFor(account)?.status(account)?.phase ?? ""))) throw new RpcError("credential_handoff_fenced", "Credential ownership is changing; lease installation cannot overwrite an authority.");
@@ -1924,7 +1941,7 @@ export class AccountsService {
         codec.keychain?.assertHome(target.homePath);
         return codec.keychain ? codec.keychain.withLock(target.homePath, write) : write();
 
-      });
+      }));
     });
   }
 
@@ -2131,7 +2148,9 @@ export class AccountsService {
         return { ...result("revoked", false, nativeDiscarded, nativeDiscarded ? `Native credentials for ${id} were discarded. The provider session behind the discarded chain for ${id} stays valid until signed out at the provider.` : `Lease material for ${id} was revoked.`), revokedAt: knownAccountLease(revoked)!.revokedAt, keychainRemoved };
       };
       codec.keychain?.assertHome(account.homePath);
-      try { return codec.keychain ? await codec.keychain.withLock(account.homePath, remove) : await remove(); }
+      const run = () => codec.keychain ? codec.keychain.withLock(account.homePath, remove) : remove();
+      const shareId = knownAccountLease(account)?.shareId;
+      try { return await (shareId ? this.withLeaseShare(shareId, run) : run()); }
       catch (error) { if (error instanceof RpcError) throw error; return unavailable("storage_unreadable"); }
     });
   }

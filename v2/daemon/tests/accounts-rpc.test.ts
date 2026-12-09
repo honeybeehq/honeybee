@@ -21,7 +21,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -1898,6 +1898,97 @@ test("rpc.accounts.ifAddedAt: account.remove and credentials enable/disable pinn
     assert.ok((await c.request<AccountGetResult>("account.get", { id: "claude-pin" })).account, "the new incarnation is kept");
     c.close();
   } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.effectiveHome: a live generation holds the credential home it launched with (symlinked home, later bee.setEnv) against guarded lease removal and credential ownership changes until its exit", async () => {
+  const { dir, cleanup } = makeDaemonDir({
+    agents: { claude: { command: process.execPath, args: [FAKE_CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], adapter: "claude" } },
+  });
+  let daemon: DaemonHandle | null = null;
+  try {
+    seedVault(dir, "claude", "claude-local", ".credentials.json", '{"claudeAiOauth":{"accessToken":"l","refreshToken":"LOCAL_REFRESH_FIXTURE","expiresAt":4102444800000}}');
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    await c.request("account.add", { harness: "claude", label: "local", importExisting: true });
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const raw = JSON.stringify({ claudeAiOauth: { accessToken: "FAKE-EFFECTIVE-ACCESS", refreshToken: "", expiresAt: expiresAt * 1000 } });
+    const installed = await c.request<any>("account.lease.install", { id: "claude-lent", harness: "claude", label: "lent", shareId: "share-effective", authorityNodeId: "dummy-authority", epoch: 1, expiresAt,
+      files: [{ homeRelPath: ".credentials.json", contentB64: Buffer.from(raw).toString("base64"), mode: 0o600 }] });
+    const lentId = installed.account.id as string;
+    const material = join(installed.account.homePath, ".credentials.json");
+    const launch = async (name: string, home: string) => {
+      const link = join(dir, `${name}-home-link`);
+      mkdirSync(home, { recursive: true });
+      symlinkSync(home, link);
+      const spawned = await c.request<SpawnResult>("spawn", { name, agent: "claude", cwd: dir, account: null, env: { CLAUDE_CONFIG_DIR: link } });
+      await waitState(c, spawned.beeId, "idle", `${name} idle`);
+      // The env no longer names the home the live process uses.
+      await c.request("bee.setEnv", { beeId: spawned.beeId, set: { CLAUDE_CONFIG_DIR: join(dir, "elsewhere") } });
+      return spawned.beeId;
+    };
+    const borrower = await launch("borrower", installed.account.homePath);
+    await assert.rejects(c.request("account.lease.remove", { id: lentId, ifUnreferenced: true }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced" && JSON.stringify((error.details as { beeIds: string[] }).beeIds) === JSON.stringify([borrower]));
+    assert.equal(readFileSync(material, "utf8"), raw, "the live credential is kept");
+    const user = await launch("user", join(dir, "homes", "claude-local"));
+    await assert.rejects(c.request("account.credentials.enable", { id: "claude-local", exactId: true, idempotencyKey: "enable-live" }), (error: unknown) => error instanceof RpcError
+      && error.message.includes("Stop this account's local Claude"), "ownership does not change under a live generation");
+    // Held until the generation's exit is observed.
+    await c.request("stop", { beeId: borrower });
+    await waitState(c, borrower, "stopped", "borrower stopped");
+    assert.equal((await c.request<any>("account.lease.remove", { id: lentId, ifUnreferenced: true })).disposition, "revoked");
+    await c.request("stop", { beeId: user });
+    await waitState(c, user, "stopped", "user stopped");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.shareSerialized: an install of a share under another local id waiting on its home lock never publishes past a guarded removal that retires the share", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  const lock = { path: "" };
+  try {
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    const c2 = await daemon.client();
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const raw = JSON.stringify({ claudeAiOauth: { accessToken: "FAKE-SHARE-ACCESS", refreshToken: "", expiresAt: expiresAt * 1000 } });
+    const grant = (id: string) => ({ id, harness: "claude", label: id, shareId: "share-serial", authorityNodeId: "dummy-authority", epoch: 1, expiresAt,
+      files: [{ homeRelPath: ".credentials.json", contentB64: Buffer.from(raw).toString("base64"), mode: 0o600 }] });
+    const first = await c.request<any>("account.lease.install", grant("claude-one"));
+    // Another holder of the second row's credential lock (a harness refresh).
+    const secondHome = join(dir, "homes", `claude-two@${"share-serial".slice(0, 8)}`);
+    mkdirSync(secondHome, { recursive: true });
+    lock.path = join(secondHome, ".oauth_refresh.lock");
+    mkdirSync(lock.path);
+    const settled: string[] = [];
+    const install = c2.request<any>("account.lease.install", grant("claude-two")).then(
+      result => { settled.push("install"); return { ok: true as const, result }; },
+      error => { settled.push("install"); return { ok: false as const, error }; });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const removal = c.request<any>("account.lease.remove", { id: first.account.id, ifUnreferenced: true }).then(
+      result => { settled.push("remove"); return result; });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    rmSync(lock.path, { recursive: true, force: true });
+    const [installed, removed] = await Promise.all([install, removal]);
+    assert.equal(removed.disposition, "revoked");
+    if (settled[0] === "remove") {
+      assert.ok(!installed.ok && installed.error instanceof RpcError && installed.error.code === "account_lease_conflict"
+        && installed.error.details?.reason === "lease_retired", "an install that finishes after the retirement must be refused");
+    } else {
+      assert.ok(installed.ok, "the install published before the retirement");
+    }
+    assert.deepEqual(settled, ["install", "remove"], "the removal waits for the in-flight install of its share");
+    c.close();
+    c2.close();
+  } finally {
+    if (lock.path) rmSync(lock.path, { recursive: true, force: true });
     if (daemon) await daemon.stop();
     cleanup();
   }

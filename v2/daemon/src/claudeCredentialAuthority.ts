@@ -352,10 +352,9 @@ export class CredentialAuthority {
   }
   private assertQuiescent(account: AccountRow): void {
     if (this.options.store.activeCredentialHandoff(account.id)) throw new CredentialAuthorityError("Credential handoff or stand-down cleanup holds this account; retry its signed operation before changing ownership.");
-    if (this.options.store.beesOnAccount(account.id).some(bee => {
-      const runtime = this.options.store.currentRuntime(bee.id);
-      return runtime !== null && runtime.state !== "stopped";
-    })) throw new CredentialAuthorityError(`Stop this account's local ${this.codec.label} sessions before changing credential ownership; idle sessions still hold credentials.`);
+    // Every live generation still using this credential: bound, stamped,
+    // retiring after a swap, or launched on this home (liveAccountRuntimes).
+    if (this.options.store.liveAccountRuntimes(account.id).length > 0) throw new CredentialAuthorityError(`Stop this account's local ${this.codec.label} sessions before changing credential ownership; idle sessions still hold credentials.`);
     const flow = this.options.store.activeLoginFlow(account.id);
     if (flow) {
       throw new CredentialAuthorityError("Finish or cancel the account's login before changing credential ownership.");

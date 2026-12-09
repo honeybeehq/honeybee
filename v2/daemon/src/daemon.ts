@@ -2277,6 +2277,14 @@ export class HiveDaemon {
       env,
       commandResolution: resolution,
     };
+    // The credential home this generation actually runs with (after agent
+    // aliasing and every env layer): removal and ownership guards count it
+    // until the generation's exit is observed, whatever bee.env says later.
+    if (generation !== undefined) {
+      const homeKey = homeEnvFor(adapterName);
+      const home = homeKey ? env[homeKey] ?? process.env[homeKey] : undefined;
+      store.recordRuntimeCredentialHome(beeId, generation, home && home.length > 0 ? home : null);
+    }
     if (bee.substrate !== "cell") return harness;
     const cells = this.cells;
     if (!cells) throw new Error(`resolve: bee ${beeId} is a Cell bee but the daemon has no Cell service`);

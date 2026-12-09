@@ -467,6 +467,21 @@ export const DAEMON_CAPABILITIES = [
    * `account.addedAt`.
    */
   "account.ifAddedAt.v1",
+  /**
+   * A launching generation records the credential home it actually runs with
+   * (resolved spawn env after agent aliasing, symlinks resolved). Until its
+   * exit is observed it references that account for `account.remove` and
+   * `account.lease.remove {ifUnreferenced}`, whatever bee.env says later; the
+   * same live-generation set (bound, stamped, retiring after a swap, or
+   * launched on the home) refuses central credential enable/disable.
+   */
+  "account.references.effectiveHome.v1",
+  /**
+   * Lease installs and removals of one share run one at a time across local
+   * rows: an install's retirement-floor check and its publication never
+   * straddle a guarded removal's retirement of that share.
+   */
+  "account.lease.shareSerialized.v1",
 ] as const;
 export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number];
 

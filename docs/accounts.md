@@ -614,7 +614,10 @@ hive account lease export <id> --json
   not the satellite's. Capability `account.lease.remove.retiresGrant.v1`.
   The retired floor is kept per share id, so reinstalling the share under
   another local id is refused too, and retiring a second share never moves
-  the first one's floor. The floor only rises.
+  the first one's floor. The floor only rises. Installs and removals of one
+  share run one at a time across local rows, so an install that checked the
+  floor never publishes after a removal retired the share in the meantime
+  (capability `account.lease.shareSerialized.v1`).
 - The guarded removal records the cleanup it owes (Keychain item and files)
   in the same transaction that revokes the lease. If the cleanup fails or a
   crash cuts it off, the daemon retries it at the next boot. Until it is
@@ -641,7 +644,12 @@ depends on the account. The error's `details` are
 - unbound older bees whose harness home is the account home (the bees
   `account.backfill` would bind);
 - bees whose live runtime generation still runs on the account: one admitted
-  on its credential, or one that a swap moved away and that has not exited yet;
+  on its credential, one that a swap moved away and that has not exited yet,
+  or one launched with the account home as its credential home. The home is
+  recorded at launch from the resolved spawn env, so an agent alias, a
+  symlinked or agent-configured home, or a later `bee.setEnv` does not hide it
+  (capability `account.references.effectiveHome.v1`). Central credential
+  `enable` and `disable` refuse while any such generation is live;
 - bees with a handoff in flight to the account, or from it while the source
   stops (a handoff also checks, when it switches, that its destination still
   exists and its lease is not revoked);
@@ -753,6 +761,21 @@ that was never bound but uses an account home (a legacy bee) has that
 account captured before the rebind and recorded as the retiring account,
 so it stays referenced until the old generation exits (in any swap). Capability
 `bee.swapAccount.whenIdle.fencedTurns.v1`.
+
+### Follow-ups
+
+Known gaps, none of them blocking:
+
+- A lease cleanup or credential forget cut off by SIGKILL needs a second boot
+  to finish.
+- A shadow import can race a removal that is waiting; the import is refused
+  safely.
+- A reverted model change can leave a stale `stopping` state.
+- `account.remove {ifNeverSignedIn}` leaves the Antigravity (agy) token file
+  behind.
+- Two incarnations added in the same millisecond share an `addedAt`, so
+  `ifAddedAt` cannot tell them apart.
+- Runtime generations are kept for 30 days.
 
 ## Credential status and central ownership
 
