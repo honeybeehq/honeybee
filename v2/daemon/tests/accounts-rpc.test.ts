@@ -1681,3 +1681,61 @@ test("rpc.accounts.whenIdle: bee.swapAccount {whenIdle} refuses bee_busy mid-tur
     cleanup();
   }
 });
+
+test("rpc.accounts.exactId: destructive account verbs with exactId never resolve a label or alias, and refuse a missing id", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const client = await daemon.client();
+    assert.ok(client.capabilities.includes("account.exactId.v1"));
+    await client.request("account.add", { harness: "stub", label: "gmail", id: "stub-personal" });
+    await client.request("account.add", { harness: "stub", label: "doomed", id: "stub-doomed" });
+    // "gmail" resolves to stub-personal as a selector, but is not an account id.
+    assert.equal((await client.request<AccountGetResult>("account.get", { id: "gmail" })).account.id, "stub-personal");
+    for (const verb of ["account.remove", "account.credentials.enable", "account.credentials.disable", "account.credentials.refresh"] as const) {
+      await rejects(() => client.request(verb, { id: "gmail", exactId: true, idempotencyKey: `exact-${verb}` }), "account_not_found");
+    }
+    await rejects(() => client.request("account.remove", { id: "stub-personal", exactId: "yes" }), "invalid_request");
+    assert.equal((await client.request<AccountGetResult>("account.get", { id: "stub-personal" })).account.label, "gmail", "nothing was resolved by label");
+    // lease.remove: a missing id is a refusal with exactId, not `absent`.
+    assert.equal((await client.request<any>("account.lease.remove", { id: "stub-gone" })).disposition, "absent");
+    await rejects(() => client.request("account.lease.remove", { id: "stub-gone", exactId: true }), "account_not_found");
+    // The exact id itself still works.
+    assert.equal((await client.request<AccountRemoveResult>("account.remove", { id: "stub-doomed", exactId: true })).account.id, "stub-doomed");
+    await rejects(() => client.request("account.remove", { id: "stub-doomed", exactId: true }), "account_not_found");
+    client.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.ifAccount: bee.swapAccount {ifAccount} refuses account_changed with the bee untouched unless the bee is still on that account", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const client = await daemon.client();
+    assert.ok(client.capabilities.includes("bee.swapAccount.ifAccount.v1"));
+    for (const id of ["stub-from", "stub-to", "stub-batch"]) await client.request("account.add", { harness: "stub", label: id, id });
+    const spawned = await client.request<SpawnResult>("spawn", { name: "moved", agent: "stub", cwd: dir, account: "stub-from" });
+    await waitState(client, spawned.beeId, "idle", "idle after boot");
+    await rejects(() => client.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", ifAccount: 7 }), "invalid_request");
+    // A single-session switch lands first...
+    const single = await client.request<SwapAccountResult>("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", ifAccount: "stub-from" });
+    assert.equal(single.to, "stub-to");
+    // ...so a batch move that read the bee on stub-from must not overwrite it.
+    await assert.rejects(client.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-batch", ifAccount: "stub-from", idempotencyKey: "batch-1" }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_changed" && error.details?.beeId === spawned.beeId && error.details?.account === "stub-to");
+    await rejects(() => client.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-batch", ifAccount: null }), "account_changed");
+    const untouched = await client.request<ViewResult>("view", { beeId: spawned.beeId });
+    assert.equal(untouched.bee?.account, "stub-to", "the refused batch move rebound nothing");
+    const batch = await client.request<SwapAccountResult>("bee.swapAccount", { beeId: spawned.beeId, account: "stub-batch", ifAccount: "stub-to", idempotencyKey: "batch-2" });
+    assert.equal(batch.to, "stub-batch");
+    client.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});

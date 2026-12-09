@@ -411,6 +411,19 @@ export const DAEMON_CAPABILITIES = [
    * (`details.reason`); its stop waits for the turn to end (`waitForTurnEnd`).
    */
   "bee.swapAccount.whenIdle.fencedStop.v1",
+  /**
+   * `exactId: true` on `account.credentials.enable|disable|refresh`,
+   * `account.remove` and `account.lease.remove`: `id` must equal an existing
+   * account id exactly (never a label or alias), else `account_not_found`;
+   * `account.remove` also refuses if the row was replaced mid-call.
+   */
+  "account.exactId.v1",
+  /**
+   * `bee.swapAccount {ifAccount: <id> | null}`: unless the bee is bound to
+   * exactly that account when the rebind transaction runs, refuse
+   * `account_changed` (`details: {beeId, account}`) with the bee untouched.
+   */
+  "bee.swapAccount.ifAccount.v1",
 ] as const;
 export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number];
 
@@ -538,6 +551,8 @@ export const RPC_ERROR_CODES = [
   "account_referenced",
   /** `bee.swapAccount {whenIdle: true}` while the bee's current runtime is mid-turn (booting/running); the bee is untouched. */
   "bee_busy",
+  /** `bee.swapAccount {ifAccount}` when the bee is no longer bound to that account; the bee is untouched (`details: {beeId, account}`). */
+  "account_changed",
   /** `auto` found no usable account (none registered/credentialed, all paused, or none untried). */
   "account_unavailable",
   "agy_account_required",
@@ -1613,6 +1628,8 @@ export interface AccountLeaseRemoveParams {
   confirm?: boolean;
   /** Refuse `account_referenced` (`details: {beeIds, claimIds: []}`), deleting nothing, while any bee (any lifecycle) is bound to this account. */
   ifUnreferenced?: boolean;
+  /** account.exactId.v1: a missing row refuses `account_not_found` instead of `disposition: "absent"`. */
+  exactId?: boolean;
 }
 
 export interface AccountLeaseRemoveResult {
@@ -1822,6 +1839,8 @@ export interface SwapAccountParams {
    * runtime idle/stopped, no open turn, no unconfirmed delivery, no pending lifecycle command.
    */
   whenIdle?: boolean;
+  /** Expected current account (null = unbound); otherwise `account_changed` (`details: {beeId, account}`), bee untouched. */
+  ifAccount?: string | null;
 }
 
 export interface AccountPinListResult {

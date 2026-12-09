@@ -649,6 +649,28 @@ next boot, unless an account added later under the same id has its own
 credential authority (capabilities `account.remove.keepsBackupOnRefusal.v1`
 and `account.remove.journaledBackupForget.v1`).
 
+### Exact ids for cleanup
+
+`account.credentials.enable`, `account.credentials.disable`,
+`account.credentials.refresh`, `account.remove` and `account.lease.remove`
+take `exactId: true`. With it, `id` must equal an existing account id
+exactly; a label or alias never matches, and anything else is
+`account_not_found`. `account.remove` also refuses if the row was removed
+and added again during the call. `account.lease.remove` with `exactId`
+refuses a missing id instead of reporting `disposition: "absent"`. Use it
+for automated cleanup and rollback (including `enable` as a rollback), so a
+job never acts on a different account that now answers to the same
+selector. Capability `account.exactId.v1`.
+
+### Expected source
+
+`bee.swapAccount {ifAccount: <id> | null}` refuses with `account_changed`
+(`details: {beeId, account}`, the account the bee is actually on) unless the
+bee is bound to exactly that account (`null`: unbound). The check runs up front
+and again inside the rebind transaction; the bee is left untouched. A batch
+move therefore never overwrites a single-session switch or automatic recovery
+that landed after it read the bee. Capability `bee.swapAccount.ifAccount.v1`.
+
 ### Swapping only between turns
 
 `bee.swapAccount {beeId, account, whenIdle: true}` refuses with `bee_busy`
