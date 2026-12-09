@@ -372,6 +372,14 @@ export const DAEMON_CAPABILITIES = [
   "bee.setEnv.v1",
   /** `account.rename {id, label}` — trimmed, 1..200 characters; changes only the label (emits `account.put`). */
   "account.rename.v1",
+  /** `account.lease.remove {ifUnreferenced: true}` — under the lease write lock, refuses `account_referenced` (`details: {beeIds, claimIds: []}`) while any bee of any lifecycle is bound to the leased copy, deleting nothing. */
+  "account.lease.remove.ifUnreferenced.v1",
+  /** `account.remove` forgets the disabled credential backup only after the account row is removed; an `account_referenced` refusal keeps it. */
+  "account.remove.keepsBackupOnRefusal.v1",
+  /** `account_referenced` errors carry `details: {beeIds: string[], claimIds: string[]}`. */
+  "account.referenced.data.v1",
+  /** `bee.swapAccount {whenIdle: true}` — refuses `bee_busy` (`details: {beeId, runtimeState}`), bee untouched, while the current runtime is booting/running (the view's `working`), checked synchronously with the rebind. */
+  "bee.swapAccount.whenIdle.v1",
 ] as const;
 export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number];
 
@@ -495,8 +503,10 @@ export const RPC_ERROR_CODES = [
   "account_pause_owned",
   /** The account's harness differs from the bee's agent (spawn / swap). */
   "harness_mismatch",
-  /** `account.remove` while bees still reference the account. */
+  /** `account.remove` (or `account.lease.remove {ifUnreferenced}`) while bees or admission claims still reference the account; `details: {beeIds, claimIds}`. */
   "account_referenced",
+  /** `bee.swapAccount {whenIdle: true}` while the bee's current runtime is mid-turn (booting/running); the bee is untouched. */
+  "bee_busy",
   /** `auto` found no usable account (none registered/credentialed, all paused, or none untried). */
   "account_unavailable",
   "agy_account_required",
@@ -1568,6 +1578,8 @@ export interface AccountLeaseRemoveParams {
   checkOnly?: boolean;
   discardNative?: boolean;
   confirm?: boolean;
+  /** Refuse `account_referenced` (`details: {beeIds, claimIds: []}`), deleting nothing, while any bee (any lifecycle) is bound to this account. */
+  ifUnreferenced?: boolean;
 }
 
 export interface AccountLeaseRemoveResult {
@@ -1772,6 +1784,8 @@ export interface SwapAccountParams {
   onlyAccountIds?: string[];
   allocationClaim?: AccountAdmissionClaim;
   quotaRecoveryId?: string;
+  /** Refuse `bee_busy` (`details: {beeId, runtimeState}`), nothing rebound, while the bee's current runtime is booting/running. */
+  whenIdle?: boolean;
 }
 
 export interface AccountPinListResult {

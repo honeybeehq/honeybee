@@ -83,6 +83,7 @@ import {
   type AccountAdmissionReservationRow,
   type AccountLimitsRow,
   type AccountLimitsUnreadableReason,
+  AccountReferencedError,
   type AccountRow,
   type BeeRow,
   type AccountStatus,
@@ -2020,6 +2021,13 @@ export class AccountsService {
       const base = { id, removed: false, revokedAt: knownAccountLease(account)?.revokedAt ?? null, keychainRemoved: false, nativeBackupKept: existsSync(join(this.cfg.accounts.vaultDir, ".native-backup", id)) };
       if (!account) return { ...base, disposition: "absent", nativeChain: { account: id, present: false, discarded: false }, message: `Account ${id} is absent.` };
       if (account.source !== "leased") throw new RpcError("account_lease_conflict", "Only leased accounts may be removed through lease.remove.");
+      // Under the lease write lock: binding a bee to this account needs its
+      // readiness, which refuses while this write holds the id, so the answer
+      // stays true until the lease is revoked.
+      if (options.ifUnreferenced) {
+        const beeIds = this.store.beesOnAccount(id).map(bee => bee.id);
+        if (beeIds.length > 0) throw new RpcError("account_referenced", new AccountReferencedError(id, beeIds).message, { beeIds, claimIds: [] });
+      }
       const codec = this.leaseMaterialCodecs.get(account.harness);
       if (!codec) throw new RpcError("account_lease_remove_unavailable", `Cannot inspect credential copies for ${id}.`, { account: id, reason: "unsupported" });
       const unavailable = (reason: string): never => { throw new RpcError("account_lease_remove_unavailable", `Cannot establish credential ownership for ${id}; sign the account out or back it up first.`, { account: id, reason }); };

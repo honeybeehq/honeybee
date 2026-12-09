@@ -8256,12 +8256,19 @@ export class HiveDaemon {
       assertRemovalIngress();
       this.mustAccounts().assertLeaseWriteIdle(account.id);
       const store = this.mustStore();
-      // A referenced-account refusal must not remove its credential backup.
-      try {
-        this.mustAccounts().authorityFor(account)?.assertDisabled(account);
-        if (store.beesOnAccount(account.id).length === 0) this.mustAccounts().authorityFor(account)?.forgetDisabled(account);
-      } catch (error) { throw new RpcError("account_unavailable", error instanceof Error ? error.message : "Credential cleanup failed"); }
-      return { account: this.mirrorAccount(store.removeAccount(account.id)) } satisfies AccountRemoveResult;
+      const authority = this.mustAccounts().authorityFor(account);
+      const credentialCleanup = <T>(run: () => T): T => {
+        try { return run(); } catch (error) { throw new RpcError("account_unavailable", error instanceof Error ? error.message : "Credential cleanup failed"); }
+      };
+      credentialCleanup(() => authority?.assertDisabled(account));
+      // The credential backup is forgotten only once the row is really gone:
+      // any `account_referenced` refusal (bees or admission claims) keeps it,
+      // and a failed forget rolls the removal back.
+      return store.transact(() => {
+        const removed = store.removeAccount(account.id);
+        credentialCleanup(() => authority?.forgetDisabled(account));
+        return { account: this.mirrorAccount(removed) } satisfies AccountRemoveResult;
+      });
     });
   }
 
@@ -8792,8 +8799,8 @@ export class HiveDaemon {
 
   private rpcAccountLeaseRemove(params: Record<string, unknown>): Promise<AccountLeaseRemoveResult> {
     const id = this.accountIdParam(params);
-    for (const key of ["checkOnly", "discardNative", "confirm"]) if (params[key] !== undefined && typeof params[key] !== "boolean") throw new RpcError("invalid_request", `${key} must be a boolean.`);
-    return this.mustAccounts().removeLease(id, { checkOnly: params.checkOnly === true, discardNative: params.discardNative === true, confirm: params.confirm === true });
+    for (const key of ["checkOnly", "discardNative", "confirm", "ifUnreferenced"]) if (params[key] !== undefined && typeof params[key] !== "boolean") throw new RpcError("invalid_request", `${key} must be a boolean.`);
+    return this.mustAccounts().removeLease(id, { checkOnly: params.checkOnly === true, discardNative: params.discardNative === true, confirm: params.confirm === true, ifUnreferenced: params.ifUnreferenced === true });
   }
 
   /** The node ids this daemon answers to: its durable store id and, when the local Apiary service registered with one, that id. */
@@ -9066,6 +9073,13 @@ export class HiveDaemon {
     const store = this.mustStore();
     const beeId = this.requireBee(params);
     const bee = store.getBee(beeId) as BeeRow;
+    if (params.whenIdle !== undefined && typeof params.whenIdle !== "boolean") throw new RpcError("invalid_request", "bee.swapAccount: whenIdle must be a boolean");
+    // whenIdle: the view's `working` fact. This path is synchronous through
+    // the rebind's transaction, so no turn can start between check and rebind.
+    const runtimeState = store.currentRuntime(bee.id)?.state;
+    if (params.whenIdle === true && (runtimeState === "booting" || runtimeState === "running")) {
+      throw new RpcError("bee_busy", `bee.swapAccount: bee ${bee.name} is mid-turn (${runtimeState}); retry when it is idle`, { beeId: bee.id, runtimeState });
+    }
     const selector = this.param(params, "account");
     const onlyAccountIds = this.admissionAccountIdsParam(params, "onlyAccountIds");
     if (this.isAgyAgent(bee.agent) && (selector === "auto" || selector === "rr")) {

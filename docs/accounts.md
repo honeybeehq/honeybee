@@ -598,6 +598,31 @@ hive account lease export <id> --json
   the account home outside the daemon, such as a leased credential on a
   satellite. It checks that the credential is present and unexpired, then
   resumes the account's interrupted bees (see below).
+- `account.lease.remove {id, ifUnreferenced: true}` refuses with
+  `account_referenced` while any bee, in any lifecycle, is bound to the leased
+  copy, and deletes nothing. The check runs under the lease write lock, which
+  also keeps new bees off the account until the removal ends. The error's
+  `details` are `{beeIds, claimIds: []}`. Without the flag, removal works as
+  before. Daemons that have it advertise
+  `account.lease.remove.ifUnreferenced.v1`.
+
+## Removing an account and moving a session
+
+`account.remove {id}` refuses with `account_referenced` while bees or live
+admission claims carry the account. The error's `details` are
+`{beeIds: string[], claimIds: string[]}`, so callers never parse the message
+(capability `account.referenced.data.v1`). A disabled central credential
+backup is forgotten only in the same transaction that removes the row, so a
+refusal keeps it (capability `account.remove.keepsBackupOnRefusal.v1`).
+
+`bee.swapAccount {beeId, account, whenIdle: true}` refuses with `bee_busy`
+(`details: {beeId, runtimeState}`) while the bee's current runtime is booting
+or running, the same fact the bee view reports as `working`. The bee is left
+untouched and nothing is rebound. The check and the rebind run in one
+synchronous daemon step, so no turn can start between them. A caller that
+waits for a turn to end and then swaps never interrupts a newly started turn.
+Without the flag, a swap works as before. Daemons that have it advertise
+`bee.swapAccount.whenIdle.v1`.
 
 ## Credential status and central ownership
 

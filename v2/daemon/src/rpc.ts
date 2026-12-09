@@ -245,7 +245,7 @@ export function toRpcError(err: unknown): { code: RpcErrorCode; message: string;
   if (err instanceof SealNotFoundError) return { code: "seal_not_found", message: err.message };
   if (err instanceof TaskNotFoundError) return { code: "task_not_found", message: err.message };
   if (err instanceof AccountNotFoundError) return { code: "account_not_found", message: err.message };
-  if (err instanceof AccountReferencedError) return { code: "account_referenced", message: err.message };
+  if (err instanceof AccountReferencedError) return { code: "account_referenced", message: err.message, details: { beeIds: err.beeIds, claimIds: err.claimIds } };
   if (err instanceof CellNotFoundError) return { code: "cell_not_found", message: err.message };
   if (err instanceof StalePlacementError) return { code: "stale_placement", message: err.message };
   if (err instanceof MoveInProgressError) return { code: "move_in_progress", message: err.message };
