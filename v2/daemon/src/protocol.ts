@@ -452,6 +452,21 @@ export const DAEMON_CAPABILITIES = [
    * {ifUnreferenced}` refuse `account_referenced` meanwhile.
    */
   "bee.import.accountHold.v1",
+  /**
+   * `account.remove {ifNeverSignedIn: true}`: inside the delete transaction,
+   * refuse `account_signed_in` (`details: {id, reason: "last_login" |
+   * "credential" | "referenced", beeIds?, claimIds?}`) unless the account has
+   * no lastLoginAt, no credential and no references. Nothing is removed.
+   */
+  "account.remove.ifNeverSignedIn.v1",
+  /**
+   * `ifAddedAt: <addedAt>` on `account.remove`, `account.credentials.enable`
+   * and `account.credentials.disable`: unless the row is that incarnation,
+   * refuse `account_not_found` (`details: {id, addedAt}`, the row's actual
+   * addedAt or null). Checked with the mutation. `account.get` returns
+   * `account.addedAt`.
+   */
+  "account.ifAddedAt.v1",
 ] as const;
 export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number];
 
@@ -581,6 +596,7 @@ export const RPC_ERROR_CODES = [
   "bee_busy",
   /** `bee.swapAccount {ifAccount}` when the bee is no longer bound to that account; the bee is untouched (`details: {beeId, account}`). */
   "account_changed",
+  "account_signed_in",
   /** `auto` found no usable account (none registered/credentialed, all paused, or none untried). */
   "account_unavailable",
   "agy_account_required",

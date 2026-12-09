@@ -1831,3 +1831,74 @@ test("rpc.accounts.leaseCleanup: a guarded lease removal whose cleanup fails sta
     cleanup();
   }
 });
+
+test("rpc.accounts.ifNeverSignedIn: account.remove {ifNeverSignedIn} removes only a slot that was never signed in, holds no credential and nothing references", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    seedVault(dir, "claude", "claude-cred", ".credentials.json", '{"claudeAiOauth":{"accessToken":"c","expiresAt":4102444800000}}');
+    daemon = await startDaemon(dir);
+    let c = await daemon.client();
+    assert.ok(c.capabilities.includes("account.remove.ifNeverSignedIn.v1"));
+    await c.request("account.add", { harness: "claude", label: "cred", importExisting: true });
+    for (const label of ["clean", "login", "claimed"]) await c.request("account.add", { harness: "claude", label });
+    c.close();
+    await daemon.stop();
+    daemon = null;
+    const offline = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    try {
+      offline.recordAccountLogin("claude-login");
+      offline.reserveAccountAdmission({ id: "claim-slot", requestKey: "claim-slot-key", scope: "claude:provider-accounts", account: "claude-claimed",
+        operation: "spawn", units: 1, expiresAt: Date.now() + 3_600_000, reconcileAfterGeneration: 0, receipt: { version: 1 } });
+    } finally { offline.close(); }
+    daemon = await startDaemon(dir);
+    c = await daemon.client();
+    const signedIn = (reason: string, extra: Record<string, unknown> = {}) => (error: unknown) => error instanceof RpcError && error.code === "account_signed_in"
+      && JSON.stringify(error.details) === JSON.stringify({ id: (error.details as { id: string }).id, reason, ...extra });
+    await rejects(() => c.request("account.remove", { id: "claude-clean", ifNeverSignedIn: "yes" }), "invalid_request");
+    await assert.rejects(c.request("account.remove", { id: "claude-cred", exactId: true, ifNeverSignedIn: true }), signedIn("credential"));
+    await assert.rejects(c.request("account.remove", { id: "claude-login", exactId: true, ifNeverSignedIn: true }), signedIn("last_login"));
+    await assert.rejects(c.request("account.remove", { id: "claude-claimed", exactId: true, ifNeverSignedIn: true }), signedIn("referenced", { beeIds: [], claimIds: ["claim-slot"] }));
+    for (const id of ["claude-cred", "claude-login", "claude-claimed"]) assert.equal((await c.request<AccountGetResult>("account.get", { id })).account.id, id, `${id} kept`);
+    const removed = await c.request<AccountRemoveResult>("account.remove", { id: "claude-clean", exactId: true, ifNeverSignedIn: true, idempotencyKey: "remove-slot" });
+    assert.equal(removed.account.id, "claude-clean");
+    await rejects(() => c.request("account.get", { id: "claude-clean" }), "account_not_found");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.ifAddedAt: account.remove and credentials enable/disable pinned to an incarnation refuse account_not_found {id, addedAt} for any other row", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    assert.ok(c.capabilities.includes("account.ifAddedAt.v1"));
+    await c.request("account.add", { harness: "claude", label: "pin" });
+    const first = (await c.request<AccountGetResult>("account.get", { id: "claude-pin" })).account;
+    assert.equal(typeof first.addedAt, "number", "account.get returns addedAt");
+    const stale = (addedAt: number | null) => (error: unknown) => error instanceof RpcError && error.code === "account_not_found"
+      && JSON.stringify(error.details) === JSON.stringify({ id: "claude-pin", addedAt });
+    await rejects(() => c.request("account.remove", { id: "claude-pin", ifAddedAt: "1" }), "invalid_request");
+    for (const verb of ["account.remove", "account.credentials.enable", "account.credentials.disable"] as const) {
+      await assert.rejects(c.request(verb, { id: "claude-pin", exactId: true, ifAddedAt: first.addedAt + 1 }), stale(first.addedAt), verb);
+    }
+    assert.ok((await c.request<AccountGetResult>("account.get", { id: "claude-pin" })).account, "nothing removed");
+    // A removal job pinned to the first incarnation never touches a row re-created under the same id.
+    await c.request("account.remove", { id: "claude-pin", exactId: true, ifAddedAt: first.addedAt });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await assert.rejects(c.request("account.remove", { id: "claude-pin", exactId: true, ifAddedAt: first.addedAt }), stale(null), "absent");
+    await c.request("account.add", { harness: "claude", label: "pin" });
+    const second = (await c.request<AccountGetResult>("account.get", { id: "claude-pin" })).account;
+    assert.notEqual(second.addedAt, first.addedAt);
+    await assert.rejects(c.request("account.remove", { id: "claude-pin", exactId: true, ifAddedAt: first.addedAt }), stale(second.addedAt), "re-created");
+    assert.ok((await c.request<AccountGetResult>("account.get", { id: "claude-pin" })).account, "the new incarnation is kept");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});

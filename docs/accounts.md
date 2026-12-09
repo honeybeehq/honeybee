@@ -684,6 +684,35 @@ for automated cleanup and rollback (including `enable` as a rollback), so a
 job never acts on a different account that now answers to the same
 selector. Capability `account.exactId.v1`.
 
+### Pinned incarnation
+
+`account.remove`, `account.credentials.enable` and
+`account.credentials.disable` take `ifAddedAt: <addedAt>`, the row's
+`addedAt` as `account.get` returns it. Unless the row is still that
+incarnation, they refuse with `account_not_found`, with `details: {id, addedAt}`
+holding the row's actual `addedAt` (`null` if there is none), and change
+nothing. `account.remove` checks it in the delete transaction. The credential
+verbs check it as the credential operation starts, and `account.remove`
+refuses while that operation runs, so the row cannot be replaced under it.
+Record `addedAt` when a removal job starts: a retry after a lost reply then
+never touches an account re-created under the same id. Capability
+`account.ifAddedAt.v1`.
+
+### Removing a slot that was never signed in
+
+`account.remove {ifNeverSignedIn: true}` removes the account only if it was
+never signed in. Inside the delete transaction it refuses with
+`account_signed_in` (`details: {id, reason}`) when:
+
+- the account has a `lastLoginAt` (`last_login`);
+- it holds any credential: files in its home or vault, a native or leased
+  login, or a central credential authority (`credential`);
+- anything references it (`referenced`, with `beeIds` and `claimIds`).
+
+Use it to clean up abandoned sign-in slots. A sign-in that completes while
+the removal runs makes it refuse instead of deleting the new login.
+Capability `account.remove.ifNeverSignedIn.v1`.
+
 ### Expected source
 
 `bee.swapAccount {ifAccount: <id> | null}` refuses with `account_changed`

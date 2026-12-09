@@ -2783,12 +2783,17 @@ export class HiveDaemon {
       case "account.credentials.refresh":
       case "account.credentials.disable":
         return this.withAsyncIdempotency(verb, params, async () => {
-          const account = this.requireDestructiveAccount(params);
+          const ifAddedAt = verb === "account.credentials.refresh" ? undefined : this.ifAddedAtParam(params);
+          const account = this.requireIncarnation(params, ifAddedAt);
           this.mustAccounts().assertLocalAccount(account);
           if (account.harness === "muse" && conn.ingress !== "local_unix") throw new RpcError("account_unavailable", "Muse credential minting requires the authority's local Unix socket.", { reason: "local_required" });
           const authority = this.mustAccounts().authorityFor(account);
           if (!authority) throw new RpcError("account_unavailable", `Central credential management is not supported for ${account.harness}.`);
           try {
+            // ifAddedAt: re-checked synchronously as the authority lane starts.
+            // While the lane runs, account.remove refuses (assertDisabled), so
+            // the row cannot be replaced under the operation.
+            this.assertAddedAt(account.id, this.mustStore().getAccount(account.id), ifAddedAt);
             if (verb === "account.credentials.enable") return await authority.enable(account);
             if (verb === "account.credentials.disable") return await authority.disable(account);
             const key = this.idempotencyKeyOf(params);
@@ -8188,6 +8193,46 @@ export class HiveDaemon {
     return account;
   }
 
+  /** `ifAddedAt` (account.ifAddedAt.v1): the caller's pinned account incarnation. */
+  private ifAddedAtParam(params: Record<string, unknown>): number | undefined {
+    if (params.ifAddedAt === undefined) return undefined;
+    if (typeof params.ifAddedAt !== "number" || !Number.isFinite(params.ifAddedAt)) throw new RpcError("invalid_request", "ifAddedAt must be a finite number (the account row's addedAt)");
+    return params.ifAddedAt;
+  }
+
+  /** Refuse `account_not_found` (`details: {id, addedAt}`, the row's actual addedAt or null) unless the row is that incarnation. */
+  private assertAddedAt(id: string, row: AccountRow | null, expected: number | undefined): void {
+    if (expected === undefined || (row && row.addedAt === expected)) return;
+    throw new RpcError("account_not_found", `account ${id}: ${row ? `added at ${row.addedAt}` : "absent"}, not the incarnation added at ${expected} (ifAddedAt); nothing changed`, { id, addedAt: row?.addedAt ?? null });
+  }
+
+  /** requireDestructiveAccount, with a missing row under `ifAddedAt` refused with the same details. */
+  private requireIncarnation(params: Record<string, unknown>, ifAddedAt: number | undefined): AccountRow {
+    try { return this.requireDestructiveAccount(params); }
+    catch (error) {
+      if (ifAddedAt !== undefined && error instanceof RpcError && error.code === "account_not_found" && typeof params.id === "string") this.assertAddedAt(params.id, null, ifAddedAt);
+      throw error;
+    }
+  }
+
+  /**
+   * `account.remove {ifNeverSignedIn}` (account.remove.ifNeverSignedIn.v1):
+   * refuse `account_signed_in` (`details: {id, reason}`) when the account was
+   * ever signed in (`last_login`), holds any credential (`credential`: files in
+   * its home or vault, a native or leased login, or a central authority), or
+   * anything references it (`referenced`, with `beeIds` and `claimIds`).
+   */
+  private assertNeverSignedIn(row: AccountRow): void {
+    const refuse = (reason: string, extra: Record<string, unknown> = {}): never => {
+      throw new RpcError("account_signed_in", `account ${row.id} is not a never-signed-in slot (${reason}); nothing removed`, { id: row.id, reason, ...extra });
+    };
+    if (row.lastLoginAt != null) refuse("last_login");
+    const accounts = this.mustAccounts();
+    if (row.native || row.source === "leased" || accounts.authorityFor(row)?.status(row) || accounts.credentialed(row)) refuse("credential");
+    const { beeIds, claimIds } = this.mustStore().accountReferences(row.id);
+    if (beeIds.length > 0 || claimIds.length > 0) refuse("referenced", { beeIds, claimIds });
+  }
+
   /** `exactId`: the account resolved earlier must still be that same row (id and incarnation). */
   private assertSameAccount(params: Record<string, unknown>, account: AccountRow): void {
     if (!this.exactIdParam(params)) return;
@@ -8333,12 +8378,17 @@ export class HiveDaemon {
     if (key != null && store.lookupRpcResult(key)) {
       return this.withIdempotency("account.remove", params, () => { throw new RpcError("account_not_found", "account.remove: receipt vanished during replay"); });
     }
-    const account = this.requireDestructiveAccount(params);
+    if (params.ifNeverSignedIn !== undefined && typeof params.ifNeverSignedIn !== "boolean") throw new RpcError("invalid_request", "account.remove: ifNeverSignedIn must be a boolean");
+    const ifNeverSignedIn = params.ifNeverSignedIn === true;
+    const ifAddedAt = this.ifAddedAtParam(params);
+    const account = this.requireIncarnation(params, ifAddedAt);
     const assertRemovalIngress = (row: AccountRow) => {
       if (knownAccountLease(row)?.fencesForwarded && conn.ingress !== "local_unix") throw new RpcError("account_lease_conflict", "Removing an account with lease fences requires a direct local Unix-socket call.", { account: row.id, reason: "local_required" });
     };
     // Everything that makes the row removable, judged on the given row.
     const assertRemovable = (row: AccountRow) => {
+      this.assertAddedAt(row.id, row, ifAddedAt);
+      if (ifNeverSignedIn) this.assertNeverSignedIn(row);
       assertRemovalIngress(row);
       this.mustAccounts().assertLeaseWriteIdle(row.id);
       this.assertLeaseCleanupDone(row.id);
@@ -8354,6 +8404,7 @@ export class HiveDaemon {
       // Nothing judged before the await is trusted: re-read the row (same
       // incarnation) and re-judge it in the transaction that deletes it.
       const current = store.getAccount(account.id);
+      this.assertAddedAt(account.id, current, ifAddedAt);
       if (!current || current.addedAt !== account.addedAt) throw new RpcError("account_not_found", `account not found: ${account.id} (removed or replaced during the call)`);
       assertRemovable(current);
       // The row deletion and the intent to forget the disabled credential
