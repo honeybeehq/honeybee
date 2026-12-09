@@ -175,6 +175,7 @@ import {
   type LimitsFetchers,
   describeWeeklyCeilingBreach,
   accountRebindRefusal,
+  AccountHolds,
 } from "./accountsService.ts";
 import { AccountConfigImportRefusal, AccountConfigImportService } from "./accountConfigImport.ts";
 import { claudeAiConnectorEnv } from "./claudeConnectors.ts";
@@ -1525,6 +1526,7 @@ export class HiveDaemon {
     this.accounts?.scheduleRecoveryForAuthNeededClaude();
     // Finish credential-backup forgets journaled by account.remove before a crash.
     this.forgetRemovedCredentialBackups();
+    void this.resumeLeaseCleanups();
     store.pruneAuthInterruptions(Date.now() - AUTH_INTERRUPTION_RETENTION_MS);
     reconcile.end();
     this.activeStartupPhase = null;
@@ -2669,9 +2671,6 @@ export class HiveDaemon {
         return { recovery: this.mustStore().getQuotaRecovery(id) };
       }
       case "bee.swapAccount":
-        // whenIdle judges turn state: fold pending driver observations first,
-        // outside the swap's transaction so a refusal keeps them.
-        if (params.whenIdle === true) this.core?.observe();
         return this.releasingRefusedClaim(() => this.rpcSwapAccountWithAdmission(params));
       case "config.get":
         return this.rpcConfigGet();
@@ -7331,7 +7330,47 @@ export class HiveDaemon {
     return { bundleRef: r.bundleRef, epoch: r.epoch, providerSessionId: r.providerSessionId, stateKey: optional("stateKey"), scope: optional("scope"), bundleBytes };
   }
 
+  /**
+   * Accounts an import is restoring into, by account id → importing bee ids.
+   * The restore writes into the account home before the bee row exists, so
+   * account.remove and the guarded lease removal treat it as a reference.
+   */
+  private readonly importingAccounts = new AccountHolds();
+
   private async rpcBeeImport(params: Record<string, unknown>): Promise<BeeImportResult> {
+    const release: Array<() => void> = [];
+    try {
+      return await this.rpcBeeImportHeld(params, (accountId, beeId) => { release.push(this.importingAccounts.hold(accountId, beeId)); });
+    } finally {
+      for (const done of release) done();
+    }
+  }
+
+  /** account_referenced while an import is restoring into the account's home. */
+  private assertNotImporting(accountId: string): void {
+    this.importingAccounts.assertFree(accountId);
+  }
+
+  /** Row deletion and lease reinstall wait for a guarded lease removal's journaled cleanup. */
+  private assertLeaseCleanupDone(accountId: string): void {
+    if (this.mustStore().leaseCleanupPending(accountId)) throw new RpcError("lease_unavailable", `Credential cleanup of the retired lease ${accountId} is still pending; finish it with account.lease.remove first.`, { account: accountId, reason: "lease_cleanup_pending" });
+  }
+
+  /** Boot: resume guarded lease removals whose revocation committed but whose cleanup did not finish. */
+  private async resumeLeaseCleanups(): Promise<void> {
+    const store = this.store, accounts = this.accounts;
+    if (!store || !accounts) return;
+    for (const id of store.listLeaseCleanups()) {
+      try {
+        const result = await accounts.removeLease(id);
+        this.log(`account.lease.cleanup_resumed account=${id} disposition=${result.disposition}`);
+      } catch (error) {
+        this.log(`account.lease.cleanup_pending account=${id} err=${JSON.stringify(error instanceof Error ? error.message : String(error))}`);
+      }
+    }
+  }
+
+  private async rpcBeeImportHeld(params: Record<string, unknown>, hold: (accountId: string, beeId: string) => void): Promise<BeeImportResult> {
     if (!this.cfg.durability.import.enabled) throw new RpcError("capability_missing", "bee.import: durability.import.enabled is off on this node");
     const store = this.mustStore();
     const key = this.idempotencyKeyOf(params);
@@ -7356,6 +7395,8 @@ export class HiveDaemon {
     this.assertStartAdmission("bee.import", substrate === "cell" ? "cell" : "hsr");
     const { account, allocation, reservationId, claim } = this.resolveSpawnAccount("auto", descriptor.agent, { ...params, tags: descriptor.tags, parentId: descriptor.parentId }, key, "spawn", 0, null, descriptor.id);
     void allocation;
+    // Hold the account (and its home) through the awaited restore below.
+    if (account) hold(account.id, descriptor.id);
     const fenceRaw = params.fence;
     if (fenceRaw !== undefined && fenceRaw !== null && (typeof fenceRaw !== "object" || Array.isArray(fenceRaw) || typeof (fenceRaw as { epoch?: unknown }).epoch !== "number")) throw new RpcError("invalid_request", "bee.import: fence must be the bee.fence receipt {epoch, fencedAt} when given");
     const unfenced = fenceRaw === undefined || fenceRaw === null;
@@ -7405,27 +7446,32 @@ export class HiveDaemon {
     const env: Record<string, string> = { ...descriptor.env };
     for (const key of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "KIMI_HOME", "MUSE_HOME", "HOME", ...(homeKey ? [homeKey] : [])]) delete env[key];
     Object.assign(env, accountEnv);
-    const created = store.createBee({
-      id: descriptor.id,
-      name: descriptor.name,
-      agent: descriptor.agent,
-      substrate,
-      cwd,
-      title: descriptor.title ?? undefined,
-      tags: descriptor.tags ?? [],
-      sessionLogPath: this.driver ? this.driver.sessionLogPath(descriptor.id) : undefined,
-      args: descriptor.args ?? null,
-      parentId: descriptor.parentId ?? null,
-      parentExternal: descriptor.parentExternal ?? false,
-      env,
-      ...(account ? { account: account.id } : {}),
-      ...(descriptor.handle ? { handle: descriptor.handle } : {}),
-      ...(descriptor.humanRef && descriptor.issuingNamespace ? { humanRef: descriptor.humanRef, issuingNamespace: descriptor.issuingNamespace } : {}),
-      ...(descriptor.createdAt !== undefined ? { createdAt: descriptor.createdAt } : {}),
-      ...(resumed === "native" && resume ? { forkSeed: resume.providerSessionId } : {}),
-    }).bee;
-    if (claim) this.consumeAccountClaim(claim, created.id);
-    else if (reservationId) store.bindAccountAdmission(reservationId, created.id);
+    // Creation and the claim/reservation binding commit together: a claim that
+    // expired during the restore leaves no bee behind.
+    const created = store.transact(() => {
+      const bee = store.createBee({
+        id: descriptor.id,
+        name: descriptor.name,
+        agent: descriptor.agent,
+        substrate,
+        cwd,
+        title: descriptor.title ?? undefined,
+        tags: descriptor.tags ?? [],
+        sessionLogPath: this.driver ? this.driver.sessionLogPath(descriptor.id) : undefined,
+        args: descriptor.args ?? null,
+        parentId: descriptor.parentId ?? null,
+        parentExternal: descriptor.parentExternal ?? false,
+        env,
+        ...(account ? { account: account.id } : {}),
+        ...(descriptor.handle ? { handle: descriptor.handle } : {}),
+        ...(descriptor.humanRef && descriptor.issuingNamespace ? { humanRef: descriptor.humanRef, issuingNamespace: descriptor.issuingNamespace } : {}),
+        ...(descriptor.createdAt !== undefined ? { createdAt: descriptor.createdAt } : {}),
+        ...(resumed === "native" && resume ? { forkSeed: resume.providerSessionId } : {}),
+      }).bee;
+      if (claim) this.consumeAccountClaim(claim, bee.id);
+      else if (reservationId) store.bindAccountAdmission(reservationId, bee.id);
+      return bee;
+    });
     if (cell) {
       reserveCell(this.cfg.cellsRoot, cell.reserve);
       const identity = localRepoIdentity(cell.reserve.originRepo);
@@ -8281,34 +8327,45 @@ export class HiveDaemon {
   }
 
   private async rpcAccountRemove(params: Record<string, unknown>, conn: RpcConn): Promise<AccountRemoveResult> {
+    const store = this.mustStore();
+    // A lost response replays from its receipt even though the row is gone.
+    const key = this.idempotencyKeyOf(params);
+    if (key != null && store.lookupRpcResult(key)) {
+      return this.withIdempotency("account.remove", params, () => { throw new RpcError("account_not_found", "account.remove: receipt vanished during replay"); });
+    }
     const account = this.requireDestructiveAccount(params);
-    const assertRemovalIngress = () => {
-      const origin = knownAccountLease(this.mustStore().getAccount(account.id));
-      if (origin?.fencesForwarded && conn.ingress !== "local_unix") throw new RpcError("account_lease_conflict", "Removing an account with lease fences requires a direct local Unix-socket call.", { account: account.id, reason: "local_required" });
+    const assertRemovalIngress = (row: AccountRow) => {
+      if (knownAccountLease(row)?.fencesForwarded && conn.ingress !== "local_unix") throw new RpcError("account_lease_conflict", "Removing an account with lease fences requires a direct local Unix-socket call.", { account: row.id, reason: "local_required" });
     };
-    assertRemovalIngress();
-    this.mustAccounts().assertLeaseWriteIdle(account.id);
-    if (account.source === "leased" && knownAccountLease(account)?.revokedAt == null) this.mustAccounts().assertLocalAccount(account);
-    try { this.mustAccounts().authorityFor(account)?.assertDisabled(account); }
-    catch (error) { throw new RpcError("account_unavailable", error instanceof Error ? error.message : "Credential cleanup failed"); }
+    // Everything that makes the row removable, judged on the given row.
+    const assertRemovable = (row: AccountRow) => {
+      assertRemovalIngress(row);
+      this.mustAccounts().assertLeaseWriteIdle(row.id);
+      this.assertLeaseCleanupDone(row.id);
+      this.assertNotImporting(row.id);
+      if (row.source === "leased" && knownAccountLease(row)?.revokedAt == null) this.mustAccounts().assertLocalAccount(row);
+      try { this.mustAccounts().authorityFor(row)?.assertDisabled(row); }
+      catch (error) { throw new RpcError("account_unavailable", error instanceof Error ? error.message : "Credential cleanup failed"); }
+    };
+    assertRemovable(account);
     // v16: a login worker never outlives its account (the store cascades the rows).
     await this.mustLoginFlows().abandonAccount(account.id);
-    return this.withIdempotency("account.remove", params, () => {
-      this.assertSameAccount(params, account);
-      assertRemovalIngress();
-      this.mustAccounts().assertLeaseWriteIdle(account.id);
-      const store = this.mustStore();
-      const authority = this.mustAccounts().authorityFor(account);
-      try { authority?.assertDisabled(account); }
-      catch (error) { throw new RpcError("account_unavailable", error instanceof Error ? error.message : "Credential cleanup failed"); }
+    const result = this.withIdempotency("account.remove", params, () => store.transact(() => {
+      // Nothing judged before the await is trusted: re-read the row (same
+      // incarnation) and re-judge it in the transaction that deletes it.
+      const current = store.getAccount(account.id);
+      if (!current || current.addedAt !== account.addedAt) throw new RpcError("account_not_found", `account not found: ${account.id} (removed or replaced during the call)`);
+      assertRemovable(current);
       // The row deletion and the intent to forget the disabled credential
       // backup commit together; nothing on disk is touched before that commit.
-      // Any refusal keeps the backup; a failed or interrupted forget stays
-      // journaled and is finished by forgetRemovedCredentialBackups().
-      const removed = store.removeAccount(account.id, { forgetCredentialBackup: authority != null });
-      if (authority) this.forgetRemovedCredentialBackups(account.id);
+      const authority = this.mustAccounts().authorityFor(current);
+      const removed = store.removeAccount(current.id, { forgetCredentialBackup: authority != null, expectedAddedAt: current.addedAt });
       return { account: this.mirrorAccount(removed) } satisfies AccountRemoveResult;
-    });
+    }));
+    // After the receipt transaction commits: finish the journaled forget. A
+    // failed or interrupted forget stays journaled for the next boot.
+    this.forgetRemovedCredentialBackups(account.id);
+    return result;
   }
 
   /**
@@ -8321,6 +8378,8 @@ export class HiveDaemon {
   private forgetRemovedCredentialBackups(onlyId?: string): void {
     const store = this.store, accounts = this.accounts;
     if (!store || !accounts) return;
+    // Files are only touched once the deletion (and any receipt) committed.
+    if (store.inTransaction) { this.log(`account.remove.backup_forget_deferred account=${onlyId ?? "*"} reason=open_transaction`); return; }
     for (const { account } of store.listAccountCredentialForgets()) {
       if (onlyId !== undefined && account.id !== onlyId) continue;
       const current = store.getAccount(account.id);
@@ -8864,6 +8923,7 @@ export class HiveDaemon {
   private rpcAccountLeaseRemove(params: Record<string, unknown>): Promise<AccountLeaseRemoveResult> {
     const id = this.accountIdParam(params);
     for (const key of ["checkOnly", "discardNative", "confirm", "ifUnreferenced"]) if (params[key] !== undefined && typeof params[key] !== "boolean") throw new RpcError("invalid_request", `${key} must be a boolean.`);
+    if (params.ifUnreferenced === true) this.assertNotImporting(id);
     // lease.remove already takes an exact id; exactId makes a missing row a refusal instead of `disposition: "absent"`.
     if (this.exactIdParam(params) && !this.mustStore().getAccount(id)) throw new RpcError("account_not_found", `account not found: ${id} (exact id)`);
     return this.mustAccounts().removeLease(id, { checkOnly: params.checkOnly === true, discardNative: params.discardNative === true, confirm: params.confirm === true, ifUnreferenced: params.ifUnreferenced === true });
@@ -9141,8 +9201,11 @@ export class HiveDaemon {
     const bee = store.getBee(beeId) as BeeRow;
     if (params.whenIdle !== undefined && typeof params.whenIdle !== "boolean") throw new RpcError("invalid_request", "bee.swapAccount: whenIdle must be a boolean");
     const whenIdle = params.whenIdle === true;
-    // whenIdle: refused before anything is carried or reserved, and checked
-    // again inside the rebind's transaction (performSwap).
+    // whenIdle judges turn state: fold pending driver observations here, after
+    // any awaited allocation refresh and outside the rebind transaction (a
+    // refusal keeps them); then refuse before anything is carried or reserved,
+    // and check again inside the rebind transaction (performSwap).
+    if (whenIdle && !store.inTransaction) this.core?.observe();
     if (whenIdle) this.assertBeeQuiet(bee);
     // ifAccount (bee.swapAccount.ifAccount.v1): the caller's expected source;
     // checked here and again inside the rebind's transaction.
@@ -9235,6 +9298,14 @@ export class HiveDaemon {
     }
   }
 
+  /** An unbound (legacy) bee's account: the same-harness account whose home its home env names. */
+  private legacyAccountOf(bee: BeeRow): string | null {
+    const key = homeEnvFor(bee.agent);
+    const home = key ? bee.env[key] : undefined;
+    if (!home) return null;
+    return this.mustStore().listAccounts({ harness: bee.agent }).find(account => resolve(account.homePath) === resolve(home))?.id ?? null;
+  }
+
   /** `bee.swapAccount {ifAccount}`: refuse `account_changed` unless the bee is bound to exactly that account (null = unbound). */
   private assertBeeAccount(beeId: string, expected: string | null): void {
     const account = this.mustStore().getBee(beeId)?.account ?? null;
@@ -9281,6 +9352,10 @@ export class HiveDaemon {
       : bee.agent === "codex" ? this.carryCodexTranscript(bee, target) : freshAgySession ? "fresh" : "none";
     const rt = store.currentRuntime(bee.id);
     const live = rt != null && rt.state !== "stopped";
+    // The account the live generation runs on, captured before the rebind:
+    // the binding, or for a legacy unbound bee the account whose home its
+    // env names (the rebind replaces that env).
+    const retiringAccount = from ?? this.legacyAccountOf(bee);
     let rekeyed = false;
     let commandId: number | null = null;
     const apply = () => {
@@ -9308,8 +9383,8 @@ export class HiveDaemon {
           // whenIdle: the stop waits for the turn to end, so a turn that starts
           // after this commit is never interrupted.
           commandId = store.enqueueCommand("stop", bee.id, { cause: "stopped_by_system", reason: `swap_account:${by}`, thenRevive: true,
-            ...(from && from !== target.id ? { retiringAccount: from } : {}),
-            ...(whenIdle ? { waitForIdle: true, waitForTurnEnd: true } : {}) }).id;
+            ...(retiringAccount && retiringAccount !== target.id ? { retiringAccount } : {}),
+            ...(whenIdle ? { waitForIdle: true, waitForTurnEnd: true, fenceNewTurns: true } : {}) }).id;
         }
         if (quotaRecoveryId) {
           if (!live) commandId = store.enqueueCommand("revive", bee.id, { reason: "quota_recovery" }).id;

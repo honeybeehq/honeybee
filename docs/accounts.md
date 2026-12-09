@@ -612,6 +612,16 @@ hive account lease export <id> --json
   restores the credential. A newer grant (later expiry or higher epoch) from
   the authority still lends again: stopping renewals is the authority's job,
   not the satellite's. Capability `account.lease.remove.retiresGrant.v1`.
+  The retired floor is kept per share id, so reinstalling the share under
+  another local id is refused too, and retiring a second share never moves
+  the first one's floor. The floor only rises.
+- The guarded removal records the cleanup it owes (Keychain item and files)
+  in the same transaction that revokes the lease. If the cleanup fails or a
+  crash cuts it off, the daemon retries it at the next boot. Until it is
+  done, `account.remove` and `account.lease.install` of that id refuse with
+  `lease_unavailable` (`details.reason: "lease_cleanup_pending"`), so the
+  row is neither deleted nor reused under half-removed material.
+  Capability `account.lease.remove.cleanupJournal.v1`.
 - `account.backfill` never binds a bee to a leased account whose lease is
   revoked, unknown or being written. Such matches are listed in `refused`
   with a code. Capability `account.backfill.leaseFenced.v1`.
@@ -635,7 +645,11 @@ depends on the account. The error's `details` are
 - bees with a handoff in flight to the account, or from it while the source
   stops (a handoff also checks, when it switches, that its destination still
   exists and its lease is not revoked);
-- live admission claims (`claimIds`).
+- live admission claims (`claimIds`);
+- a `bee.import` that has resolved the account and not yet committed its bee
+  (in `beeIds`, capability `bee.import.accountHold.v1`). The imported bee
+  and its admission claim commit in one transaction, so an import never
+  leaves a bee without its claim.
 
 Daemons that count all of these advertise `account.references.inflight.v1`.
 
@@ -648,6 +662,14 @@ fails or is cut off by a crash stays recorded. The daemon finishes it at the
 next boot, unless an account added later under the same id has its own
 credential authority (capabilities `account.remove.keepsBackupOnRefusal.v1`
 and `account.remove.journaledBackupForget.v1`).
+
+With an `idempotencyKey`, the removal and its receipt commit together and
+the forget runs after that commit. A retry with the same key after the row
+is gone returns the stored receipt (`deduped: true`), not
+`account_not_found`. The delete transaction re-reads the account row (the
+same incarnation) and its lease state, so an account replaced, or a lease
+changed, while the login worker shut down is never deleted on stale checks.
+Capability `account.remove.receiptReplay.v1`.
 
 ### Exact ids for cleanup
 
@@ -691,6 +713,17 @@ for the turn to end, so a turn that starts after the swap is never cut off.
 Without the flag, a swap works as before. Daemons advertise
 `bee.swapAccount.whenIdle.v1`, and `bee.swapAccount.whenIdle.fencedStop.v1`
 for the quiet rules and the waiting stop.
+
+Once the stop is dispatched, the bee stays `bee_busy`
+(`details.reason: "stopping"`) until the daemon observes the old
+generation exit, so a second swap cannot be admitted on top of the first.
+The stop also fences new turns: mail that arrives after the swap carried
+the session is held for the next generation instead of being delivered to
+the one being retired, so no turn is lost from the resumed history. A bee
+that was never bound but uses an account home (a legacy bee) has that
+account captured before the rebind and recorded as the retiring account,
+so it stays referenced until the old generation exits (in any swap). Capability
+`bee.swapAccount.whenIdle.fencedTurns.v1`.
 
 ## Credential status and central ownership
 

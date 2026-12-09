@@ -424,6 +424,34 @@ export const DAEMON_CAPABILITIES = [
    * `account_changed` (`details: {beeId, account}`) with the bee untouched.
    */
   "bee.swapAccount.ifAccount.v1",
+  /**
+   * A keyed `account.remove` replays its receipt (`deduped: true`) after the
+   * row is gone, and forgets the credential backup only after the receipt
+   * transaction commits; the delete re-reads the account incarnation and lease
+   * state inside its transaction.
+   */
+  "account.remove.receiptReplay.v1",
+  /**
+   * `bee.swapAccount {whenIdle}`: the retired generation stays `bee_busy`
+   * (`details.reason: "stopping"`) from stop dispatch until its exit is
+   * observed; its stop fences new turns (mail waits for the next generation);
+   * a legacy home-matched source is captured and retired by account.
+   */
+  "bee.swapAccount.whenIdle.fencedTurns.v1",
+  /**
+   * `account.lease.remove {ifUnreferenced}` journals its material cleanup in
+   * the revoking transaction and resumes it at boot; until it finishes,
+   * `account.remove` and `account.lease.install` of that id refuse
+   * `lease_unavailable` (`details.reason: "lease_cleanup_pending"`). The
+   * retirement floor is kept per share id and only rises.
+   */
+  "account.lease.remove.cleanupJournal.v1",
+  /**
+   * `bee.import` holds its account from resolution until the bee and its claim
+   * commit together; `account.remove` and `account.lease.remove
+   * {ifUnreferenced}` refuse `account_referenced` meanwhile.
+   */
+  "bee.import.accountHold.v1",
 ] as const;
 export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number];
 

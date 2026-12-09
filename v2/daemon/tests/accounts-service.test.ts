@@ -34,7 +34,8 @@ import type { ClaudeRefreshResult, RefreshedClaudeToken } from "../src/claudeRef
 const granted = (token: RefreshedClaudeToken): ClaudeRefreshResult => ({ kind: "success", token });
 const refused: ClaudeRefreshResult = { kind: "rejected", httpStatus: 400, error: "invalid_grant", description: "Refresh token not found or invalid" };
 import { CredentialAuthorityError } from "../src/claudeCredentialAuthority.ts";
-import { AccountsService, LeaseRefusal, ResetLimitsRefusal, accountRebindRefusal, defaultCodexRateLimits, defaultCodexResetLimits } from "../src/accountsService.ts";
+import { AccountHolds, AccountsService, LeaseRefusal, ResetLimitsRefusal, accountRebindRefusal, defaultCodexRateLimits, defaultCodexResetLimits } from "../src/accountsService.ts";
+import { RpcError } from "../src/protocol.ts";
 import { activateHomeIfEmpty } from "../src/activation.ts";
 import { loadNodeConfig, type NodeConfigFile, type ResolvedNodeConfig } from "../src/config.ts";
 import { recipeFingerprint } from "../src/activation.ts";
@@ -3015,4 +3016,22 @@ test("accounts.rebind-after-await: bee.import binds the account it picked only i
     assert.equal(accountRebindRefusal(picked, again), "account_not_found", "a new incarnation under the same id is not the picked account");
     store.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("AccountHolds: an import in progress references its account until released, counted per bee", () => {
+  const holds = new AccountHolds();
+  holds.assertFree("codex-a");
+  const first = holds.hold("codex-a", "bee-2");
+  const second = holds.hold("codex-a", "bee-1");
+  const again = holds.hold("codex-a", "bee-1");
+  const referenced = (beeIds: string[]) => (error: unknown) => error instanceof RpcError && error.code === "account_referenced"
+    && JSON.stringify(error.details) === JSON.stringify({ beeIds, claimIds: [] });
+  assert.throws(() => holds.assertFree("codex-a"), referenced(["bee-1", "bee-2"]));
+  holds.assertFree("codex-b");
+  first();
+  first();
+  second();
+  assert.throws(() => holds.assertFree("codex-a"), referenced(["bee-1"]), "a second hold by the same bee still counts");
+  again();
+  holds.assertFree("codex-a");
 });

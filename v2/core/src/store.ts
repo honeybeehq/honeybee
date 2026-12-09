@@ -8296,7 +8296,7 @@ export class CoreStore {
    * runtime reports it), no delivery is written-but-unconfirmed or of unknown
    * outcome, and no lifecycle command is queued or running for it.
    */
-  beeBusyReason(beeId: string): { reason: "runtime_working" | "turn_open" | "delivery_in_flight" | "lifecycle_pending"; runtimeState: RuntimeState | null } | null {
+  beeBusyReason(beeId: string): { reason: "runtime_working" | "turn_open" | "delivery_in_flight" | "lifecycle_pending" | "stopping"; runtimeState: RuntimeState | null } | null {
     const runtime = this.currentRuntime(beeId);
     const runtimeState = runtime?.state ?? null;
     if (runtimeState === "booting" || runtimeState === "running") return { reason: "runtime_working", runtimeState };
@@ -8306,7 +8306,21 @@ export class CoreStore {
     const pending = this.stmt(`SELECT 1 FROM commands WHERE bee_id = ? AND status IN ('queued','running')
       AND verb IN ('stop','revive','spawn','send_wake','archive','delete') LIMIT 1`).get(beeId);
     if (pending) return { reason: "lifecycle_pending", runtimeState };
+    // A dispatched stop settles before the runtime's exit is observed: the
+    // generation stays busy until that exit lands.
+    if (runtime && runtime.state !== "stopped" && this.stmt(`SELECT 1 FROM commands WHERE bee_id = ? AND verb = 'stop'
+      AND status = 'done' AND target_generation = ? LIMIT 1`).get(beeId, runtime.generation)) return { reason: "stopping", runtimeState };
     return null;
+  }
+
+  /**
+   * A whenIdle swap's stop fences new turns on the generation it stops: no
+   * mail is delivered to it, so nothing is appended to the transcript the
+   * swap already carried; the mail waits for the next generation.
+   */
+  turnsFencedByStop(beeId: string, generation: number): boolean {
+    return this.stmt(`SELECT 1 FROM commands WHERE bee_id = ? AND verb = 'stop' AND target_generation = ?
+      AND json_extract(args, '$.fenceNewTurns') IS 1 LIMIT 1`).get(beeId, generation) !== undefined;
   }
 
   /**
@@ -8334,16 +8348,34 @@ export class CoreStore {
    * install of the same share at a lower epoch, or at the same epoch without
    * a later expiry, is a replay of a retired grant.
    */
-  leaseRetirement(id: string): { shareId: string; epoch: number; expiresAt: number | null } | null {
-    const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(`lease_retired:${id}`) as Row | undefined;
+  leaseRetirement(shareId: string): { shareId: string; epoch: number; expiresAt: number | null } | null {
+    const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(`lease_retired_share:${shareId}`) as Row | undefined;
     return row ? JSON.parse(String(row.value)) as { shareId: string; epoch: number; expiresAt: number | null } : null;
   }
 
-  private applyLeaseRetirement(id: string, retired: { shareId: string; epoch: number; expiresAt: number | null }): void {
-    const previous = this.leaseRetirement(id);
-    if (previous && previous.shareId === retired.shareId && (previous.epoch > retired.epoch
+  /** The floor is per share (the authority-minted, node-independent identity), never per local row id; it only rises. */
+  private applyLeaseRetirement(retired: { shareId: string; epoch: number; expiresAt: number | null }): void {
+    const previous = this.leaseRetirement(retired.shareId);
+    if (previous && (previous.epoch > retired.epoch
       || previous.epoch === retired.epoch && (previous.expiresAt === null || retired.expiresAt !== null && previous.expiresAt >= retired.expiresAt))) return;
-    this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(`lease_retired:${id}`, JSON.stringify(retired));
+    this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(`lease_retired_share:${retired.shareId}`, JSON.stringify(retired));
+  }
+
+  /**
+   * Guarded lease removal commits its revocation before deleting material;
+   * this journal records the cleanup still owed. Row deletion and lease
+   * reinstall are fenced while it is pending; boot resumes it.
+   */
+  leaseCleanupPending(id: string): boolean {
+    return this.stmt("SELECT 1 FROM meta WHERE key = ?").get(`lease_cleanup:${id}`) !== undefined;
+  }
+
+  listLeaseCleanups(): string[] {
+    return (this.stmt("SELECT key FROM meta WHERE key LIKE 'lease_cleanup:%' ORDER BY key").all() as Row[]).map(row => String(row.key).slice("lease_cleanup:".length));
+  }
+
+  clearLeaseCleanup(id: string): void {
+    this.tx(() => { this.stmt("DELETE FROM meta WHERE key = ?").run(`lease_cleanup:${id}`); });
   }
 
   /**
@@ -8357,7 +8389,8 @@ export class CoreStore {
       if (references.beeIds.length > 0 || references.claimIds.length > 0) throw new AccountReferencedError(id, references.beeIds, references.claimIds);
       const revoked = this.revokeAccountLease(id);
       const lease = knownAccountLease(revoked);
-      if (lease) this.applyLeaseRetirement(id, { shareId: lease.shareId, epoch: lease.epoch, expiresAt: lease.expiresAt ?? null });
+      if (lease) this.applyLeaseRetirement({ shareId: lease.shareId, epoch: lease.epoch, expiresAt: lease.expiresAt ?? null });
+      this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(`lease_cleanup:${id}`, JSON.stringify({ since: this.now() }));
       return revoked;
     });
   }
@@ -8367,9 +8400,10 @@ export class CoreStore {
    * anything in `accountReferences` depends on it. The limits row cascades.
    * `forgetCredentialBackup` journals the backup forget with the deletion.
    */
-  removeAccount(id: string, opts: { forgetCredentialBackup?: boolean } = {}): AccountRow {
+  removeAccount(id: string, opts: { forgetCredentialBackup?: boolean; expectedAddedAt?: number } = {}): AccountRow {
     return this.tx(() => {
       const account = this.mustGetAccount(id);
+      if (opts.expectedAddedAt !== undefined && account.addedAt !== opts.expectedAddedAt) throw new AccountNotFoundError(id);
       const { beeIds: referenced, claimIds: claims } = this.accountReferences(id);
       if (referenced.length > 0 || claims.length > 0) throw new AccountReferencedError(id, referenced, claims);
       if (opts.forgetCredentialBackup) {

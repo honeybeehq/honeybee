@@ -1814,8 +1814,9 @@ export class AccountsService {
         if (account && account.harness !== input.harness) throw new RpcError("harness_mismatch", "Lease harness differs from the existing account.");
         // A guarded lease removal retired this share's grant on this node:
         // replaying it (or anything not newer) never restores the credential.
-        const retirement = this.store.leaseRetirement(id);
-        if (retirement && retirement.shareId === input.shareId && (input.epoch < retirement.epoch || input.epoch === retirement.epoch
+        if (this.store.leaseCleanupPending(id)) throw new RpcError("lease_unavailable", `Credential cleanup of the retired lease ${id} is still pending; finish it with account.lease.remove before installing again.`, { account: id, reason: "lease_cleanup_pending" });
+        const retirement = this.store.leaseRetirement(input.shareId);
+        if (retirement && (input.epoch < retirement.epoch || input.epoch === retirement.epoch
           && (retirement.expiresAt === null || input.expiresAt === null || input.expiresAt <= retirement.expiresAt))) {
           throw new RpcError("account_lease_conflict", `Lease ${input.shareId} epoch ${input.epoch} was retired on this node; the authority must issue a newer grant.`, { reason: "lease_retired", epoch: retirement.epoch, expiresAt: retirement.expiresAt });
         }
@@ -2124,6 +2125,7 @@ export class AccountsService {
         const revoked = this.store.transact(() => {
           const revoked = this.store.revokeAccountLease(id);
           this.store.clearLeaseNativeDiscard(id);
+          this.store.clearLeaseCleanup(id);
           return revoked;
         });
         return { ...result("revoked", false, nativeDiscarded, nativeDiscarded ? `Native credentials for ${id} were discarded. The provider session behind the discarded chain for ${id} stays valid until signed out at the provider.` : `Lease material for ${id} was revoked.`), revokedAt: knownAccountLease(revoked)!.revokedAt, keychainRemoved };
@@ -5525,6 +5527,34 @@ export function accountRebindRefusal(picked: AccountRow, current: AccountRow | n
   if (!current || current.addedAt !== picked.addedAt) return "account_not_found";
   if (accountLeaseUnknown(current) || current.source === "leased" && knownAccountLease(current)?.revokedAt != null) return "account_lease_revoked";
   return null;
+}
+
+/**
+ * In-flight work that writes into an account home before any durable row
+ * names the account (bee.import's restore): a hold makes account.remove and
+ * the guarded lease removal refuse `account_referenced` until it is released.
+ */
+export class AccountHolds {
+  private readonly holds = new Map<string, Map<string, number>>();
+
+  hold(accountId: string, beeId: string): () => void {
+    const bees = this.holds.get(accountId) ?? new Map<string, number>();
+    bees.set(beeId, (bees.get(beeId) ?? 0) + 1);
+    this.holds.set(accountId, bees);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const count = (bees.get(beeId) ?? 1) - 1;
+      if (count > 0) bees.set(beeId, count); else bees.delete(beeId);
+      if (bees.size === 0 && this.holds.get(accountId) === bees) this.holds.delete(accountId);
+    };
+  }
+
+  assertFree(accountId: string): void {
+    const beeIds = [...(this.holds.get(accountId)?.keys() ?? [])].sort();
+    if (beeIds.length > 0) throw new RpcError("account_referenced", `account ${accountId} is referenced by ${beeIds.length} bee import(s) in progress: ${beeIds.join(", ")} — retry after the import`, { beeIds, claimIds: [] });
+  }
 }
 
 export interface BackfillReport {
