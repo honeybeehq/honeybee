@@ -22,6 +22,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn as spawnChild } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -50,6 +51,7 @@ import { openCoreStore, type MirrorAccountRow } from "../../core/src/index.ts";
 import type { RpcClient } from "../../cli/src/client.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 import { claudeProjectKey } from "../../adapters/src/claude.ts";
+import { inspectProcess } from "../../harness/src/processIdentity.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE_CLAUDE = join(here, "..", "..", "driver-hsr", "test-agent", "fake-claude.mjs");
@@ -2108,6 +2110,52 @@ test("rpc.accounts.mainEraRow: a dead main-era generation (no launch record, leg
   } finally {
     await daemon.stop().catch(() => {});
     if (pid > 0) { try { process.kill(-pid, "SIGKILL"); } catch {} try { process.kill(pid, "SIGKILL"); } catch {} }
+    cleanup();
+  }
+});
+
+test("rpc.accounts.reusedPid: a NULL-identity generation counts only while its pid is still its own HSR runner, not an unrelated process that reused the pid", { timeout: 120_000 }, async () => {
+  const { dir, cleanup } = makeDaemonDir({ stubEnv: { STUB_SURVIVE_STDIN_CLOSE: "1" } });
+  let daemon = await startDaemon(dir);
+  const pids: number[] = [];
+  let sleeper: ReturnType<typeof spawnChild> | null = null;
+  try {
+    let c = await daemon.client();
+    const { grant } = leaseGrant("claude-reuse", "share-reused-pid");
+    const installed = await c.request<any>("account.lease.install", grant);
+    const runner = await c.request<SpawnResult>("spawn", { name: "legacy-runner", agent: "stub", cwd: dir, account: null });
+    const reused = await c.request<SpawnResult>("spawn", { name: "reused-pid", agent: "stub", cwd: dir, account: null });
+    for (const { beeId } of [runner, reused]) await waitState(c, beeId, "idle", "idle");
+    for (const { beeId } of [runner, reused]) pids.push((await c.request<ViewResult>("view", { beeId })).runtime?.pid as number);
+    c.close();
+    await daemon.kill();
+    const reusedPid = pids[1]!;
+    try { process.kill(-reusedPid, "SIGKILL"); } catch {}
+    try { process.kill(reusedPid, "SIGKILL"); } catch {}
+    await waitFor(() => { try { process.kill(reusedPid, 0); return null; } catch { return true; } }, "runner gone");
+    // An unrelated process now holds a pid whose start time matches the row.
+    sleeper = spawnChild("sleep", ["60"], { stdio: "ignore" });
+    const observed = inspectProcess(sleeper.pid!);
+    assert.equal(observed.kind, "present");
+    const db = new DatabaseSync(join(dir, "core.sqlite3"));
+    try {
+      for (const { beeId } of [runner, reused]) {
+        db.prepare("DELETE FROM meta WHERE key = ?").run(`runtime_credential_home:${beeId}`);
+        db.prepare("UPDATE runtimes SET process_identity = NULL WHERE bee_id = ?").run(beeId);
+      }
+      db.prepare("UPDATE runtimes SET pid = ?, pid_started_at = ? WHERE bee_id = ?").run(sleeper.pid!, (observed as { startedAtMs: number }).startedAtMs, reused.beeId);
+    } finally { db.close(); }
+    daemon = await startDaemon(dir);
+    c = await daemon.client();
+    await waitFor(() => readFileSync(join(dir, "hived.log"), "utf8").includes(`account.launch_home.settled bee=${reused.beeId} gen=1 alive=false`) ? true : null, "reused pid settled");
+    await assert.rejects(c.request("account.lease.remove", { id: installed.account.id, ifUnreferenced: true, checkOnly: true }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced" && JSON.stringify((error.details as { beeIds: string[] }).beeIds) === JSON.stringify([runner.beeId]),
+      "only the generation whose own runner is live holds the account");
+    c.close();
+  } finally {
+    sleeper?.kill("SIGKILL");
+    await daemon.stop().catch(() => {});
+    for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch {} try { process.kill(pid, "SIGKILL"); } catch {} }
     cleanup();
   }
 });

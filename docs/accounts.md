@@ -653,7 +653,8 @@ depends on the account. The error's `details` are
   (version-stamped) launch record counts for every account with a home
   variable, but only while its process is proven to be the launched one: the
   bound process identity matches, or for an older row the pid is live with
-  the recorded start time. The daemon checks at boot and every second; a
+  the recorded start time and its command line is this generation's HSR
+  runner, so an unrelated process that reused the pid never counts. The daemon checks at boot and every second; a
   dead or unproven generation counts for none, so it never blocks removal
   (capability `account.references.effectiveHome.v1`). Central credential
   `enable` and `disable` refuse while any such generation is live;

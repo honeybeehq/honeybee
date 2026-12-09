@@ -848,6 +848,21 @@ export interface HiveDaemonDeps {
 
 type AdoptionCandidate = {bee: BeeRow; rt: RuntimeRow & {pid: number; pidStartedAt: number}};
 
+/**
+ * Whether `pid` is the HSR runner host of this bee generation: its argv names
+ * the runner-host entry and ends with the generation's runner config
+ * (`runners/<bee>.<generation>.json`). Read from /proc where it exists, else ps.
+ */
+function isGenerationRunner(pid: number, beeId: string, generation: number): boolean {
+  let args: string;
+  try {
+    args = existsSync("/proc/self/cmdline")
+      ? readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim()
+      : execFileSync("/bin/ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000 }).trim();
+  } catch { return false; }
+  return /(?:^|[\/ ])runner-host(?:-main\.ts|\.js) /.test(args) && args.endsWith(`/${beeId}.${generation}.json`);
+}
+
 export type MailboxOnlyForwarder = (input: { bee: BeeRow; message: MessageRow }) => void | Promise<void>;
 
 type AccountActivationState = {
@@ -2436,7 +2451,10 @@ export class HiveDaemon {
         const binding = store.runtimeProcessIdentity(beeId, generation);
         alive = observed.kind === "present" && observed.state === "live" && (binding.kind === "bound"
           ? sameProcess(binding.identity, observed)
-          : Math.abs(observed.startedAtMs - rt.pidStartedAt) <= 5000);
+          // A NULL-identity row: the start time must match AND the live
+          // process must be this generation's HSR runner, so a reused pid
+          // that happened to start nearby never holds the accounts.
+          : Math.abs(observed.startedAtMs - rt.pidStartedAt) <= 5000 && isGenerationRunner(rt.pid, beeId, generation));
       }
       store.recordUnknownLaunchHome(beeId, generation, alive);
       if (!alive) this.log(`account.launch_home.settled bee=${beeId} gen=${generation} alive=false`);

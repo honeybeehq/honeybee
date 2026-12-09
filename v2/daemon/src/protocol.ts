@@ -474,7 +474,7 @@ export const DAEMON_CAPABILITIES = [
    * version-stamped). A generation adopted with no current record counts for
    * every account with a home variable only while its process is proven to
    * be the launched one (bound identity, or a legacy pid with a matching
-   * start time); otherwise for none. Until its
+   * start time whose argv is that generation's HSR runner); otherwise for none. Until its
    * exit is observed it references that account for `account.remove` and
    * `account.lease.remove {ifUnreferenced}`, whatever bee.env says later; the
    * same live-generation set (bound, stamped, retiring after a swap, or
