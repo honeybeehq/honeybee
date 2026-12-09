@@ -783,6 +783,13 @@ Known gaps, none of them blocking:
   behind.
 - Two incarnations added in the same millisecond share an `addedAt`, so
   `ifAddedAt` cannot tell them apart.
+- `account.importRegistry` re-creates a missing account with the registry's
+  original `addedAt`, and the `ifAddedAt` check compares only that timestamp.
+  So a guarded call held from before the account was removed and re-imported
+  under the same id can disable or remove the re-imported account. The fix is
+  a per-creation generation that every add and import stamps fresh and
+  `importRegistry` never preserves, with guarded calls checking it instead of
+  `addedAt`.
 - Runtime generations are kept for 30 days.
 
 ## Credential status and central ownership
