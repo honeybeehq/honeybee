@@ -1491,6 +1491,7 @@ export class HiveDaemon {
     // reconcileAtBoot keeps their rows live instead of stopping them.
     await this.backfillCellRegistry(store, pacer);
     const unresolved = this.adoptSurvivors(store, driver, await this.adoptionCandidates(store, pacer));
+    this.settleUnknownLaunchHomes();
     for (const row of unresolved) this.identityRecovery.retain({...row, since: store.runtimeIdentityUnresolvedSince(row.beeId, row.generation)});
     const reconciled = this.core.reconcileBoot(unresolved);
     this.recordHandoverAtBoot(store, driver);
@@ -1535,7 +1536,7 @@ export class HiveDaemon {
     this.bootStatus.ready();
     this.log("boot.phase phase=ready");
     this.log(`boot.paced yields=${pacer.yields} longest_slice_ms=${pacer.longestSlice}`);
-    this.identityRecoveryTimer = setInterval(() => this.retryProcessIdentities(), 1000);
+    this.identityRecoveryTimer = setInterval(() => { this.retryProcessIdentities(); this.settleUnknownLaunchHomes(); }, 1000);
     this.identityRecoveryTimer.unref();
     if (await removeHandoverMarker(this.runtimeUpdate().root)) this.log(`boot.handover_marker_removed root=${this.runtimeUpdate().root}`);
     cells.trackOrigins(this.recentCellOrigins(store));
@@ -2413,6 +2414,33 @@ export class HiveDaemon {
     if (this.stopping) return;
     if (!this.identityRecovery.has(beeId, generation)) this.identityRecovery.retain({beeId, generation, since: this.mustStore().runtimeIdentityUnresolvedSince(beeId, generation)});
     this.core?.retainProcessIdentity(beeId, generation);
+  }
+
+  /**
+   * A live generation with no current launch-home record (adopted from an
+   * older daemon) counts for every account home only while its process is
+   * proven to be the launched one: the bound identity matches, or for a
+   * legacy row the pid is live with the recorded start time. Anything else
+   * (gone, reused, never launched) counts for none, so a dead legacy
+   * generation never blocks removal. Re-proven at boot and every second.
+   */
+  private settleUnknownLaunchHomes(): void {
+    const store = this.store;
+    if (this.stopping || !store) return;
+    for (const { beeId, generation } of store.unknownLaunchHomes()) {
+      const rt = store.currentRuntime(beeId);
+      if (!rt || rt.generation !== generation) continue;
+      let alive = false;
+      if (rt.pid != null && rt.pidStartedAt != null) {
+        const observed = inspectProcess(rt.pid);
+        const binding = store.runtimeProcessIdentity(beeId, generation);
+        alive = observed.kind === "present" && observed.state === "live" && (binding.kind === "bound"
+          ? sameProcess(binding.identity, observed)
+          : Math.abs(observed.startedAtMs - rt.pidStartedAt) <= 5000);
+      }
+      store.recordUnknownLaunchHome(beeId, generation, alive);
+      if (!alive) this.log(`account.launch_home.settled bee=${beeId} gen=${generation} alive=false`);
+    }
   }
 
   private retryProcessIdentities(): void {

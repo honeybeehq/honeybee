@@ -28,6 +28,9 @@ import { homeEnvFor, isAccountId } from "./accountRecipes.ts";
 import { resolve as resolvePath } from "node:path";
 import { realpathSync } from "node:fs";
 
+/** Launch credential-home records before this version (unshipped) are treated as unknown. */
+const LAUNCH_HOME_RECORD_VERSION = 2;
+
 /** A credential home as compared across launch and removal: symlinks resolved where the path exists. */
 function credentialHomeKey(path: string): string {
   try { return realpathSync(resolvePath(path)); } catch { return resolvePath(path); }
@@ -8311,22 +8314,13 @@ export class CoreStore {
     const account = this.getAccount(id);
     if (account && homeEnvFor(account.harness)) {
       const home = credentialHomeKey(account.homePath);
-      const records = new Map<string, { generation?: unknown; home?: unknown }>();
-      for (const row of this.stmt("SELECT key, value FROM meta WHERE key LIKE 'runtime_credential_home:%'").all() as Row[]) {
-        try { records.set(String(row.key).slice("runtime_credential_home:".length), JSON.parse(String(row.value)) as { generation?: unknown; home?: unknown }); } catch { /* unreadable: unknown */ }
-      }
-      for (const row of this.stmt("SELECT bee_id, generation, pid FROM runtimes WHERE state != 'stopped'").all() as Row[]) {
-        const beeId = String(row.bee_id);
-        const record = records.get(beeId);
-        if (record && record.generation === Number(row.generation)) {
-          if (record.home === home) beeIds.add(beeId);
-        } else if (row.pid != null) {
-          // A launched process with no launch record for its generation was
-          // started by a daemon before the record existed (the daemon records
-          // before it launches): it could be using any account home, so it
-          // counts conservatively until its exit is observed.
-          beeIds.add(beeId);
-        }
+      for (const row of this.stmt("SELECT bee_id, generation FROM runtimes WHERE state != 'stopped'").all() as Row[]) {
+        const record = this.launchHomeRecord(String(row.bee_id), Number(row.generation));
+        // A current record names the home, or (`unknown`) marks a generation
+        // adopted without one whose process the daemon proved alive: it could
+        // be using any account home. No current record counts for nothing;
+        // the daemon settles those (settleUnknownLaunchHomes).
+        if (record && (record.home === home || record.unknown)) beeIds.add(String(row.bee_id));
       }
     }
     return [...beeIds].sort();
@@ -8339,11 +8333,45 @@ export class CoreStore {
    * is not stopped (liveAccountRuntimes).
    */
   recordRuntimeCredentialHome(beeId: string, generation: number, home: string | null, cwd: string): void {
+    // A relative home resolves against the process's launch cwd, as the
+    // harness resolves it; null records "no home variable" (known).
+    this.writeLaunchHomeRecord(beeId, { v: LAUNCH_HOME_RECORD_VERSION, generation, home: home === null ? null : credentialHomeKey(resolvePath(cwd, home)) });
+  }
+
+  /**
+   * Settle a live generation that has no current launch record (launched by
+   * an older daemon, or recorded before the record was versioned): `alive`
+   * (its process proven to be the launched one) makes it count for every
+   * account home until its exit is observed; otherwise it counts for none.
+   */
+  recordUnknownLaunchHome(beeId: string, generation: number, alive: boolean): void {
+    const current = this.launchHomeRecord(beeId, generation);
+    if (current && current.home === null && current.unknown === alive) return;
+    this.writeLaunchHomeRecord(beeId, { v: LAUNCH_HOME_RECORD_VERSION, generation, home: null, unknown: alive });
+  }
+
+  /** Live generations whose launch home is unknown: no current record, or one marked `unknown` (re-proven while it lasts). */
+  unknownLaunchHomes(): Array<{ beeId: string; generation: number }> {
+    return (this.stmt("SELECT bee_id, generation FROM runtimes WHERE state != 'stopped' ORDER BY bee_id").all() as Row[])
+      .map(row => ({ beeId: String(row.bee_id), generation: Number(row.generation) }))
+      .filter(({ beeId, generation }) => { const record = this.launchHomeRecord(beeId, generation); return !record || record.unknown; });
+  }
+
+  private launchHomeRecord(beeId: string, generation: number): { home: string | null; unknown: boolean } | null {
+    const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(`runtime_credential_home:${beeId}`) as Row | undefined;
+    if (!row) return null;
+    try {
+      const record = JSON.parse(String(row.value)) as { v?: unknown; generation?: unknown; home?: unknown; unknown?: unknown };
+      // Records from before the version stamp (never shipped) are not trusted.
+      if (record.v !== LAUNCH_HOME_RECORD_VERSION || record.generation !== generation) return null;
+      return { home: typeof record.home === "string" ? record.home : null, unknown: record.unknown === true };
+    } catch { return null; }
+  }
+
+  private writeLaunchHomeRecord(beeId: string, record: Record<string, unknown>): void {
     this.tx(() => {
-      // A relative home resolves against the process's launch cwd, as the
-      // harness resolves it; null records "no home variable" (known).
       this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-        .run(`runtime_credential_home:${beeId}`, JSON.stringify({ generation, home: home === null ? null : credentialHomeKey(resolvePath(cwd, home)) }));
+        .run(`runtime_credential_home:${beeId}`, JSON.stringify(record));
     });
   }
 

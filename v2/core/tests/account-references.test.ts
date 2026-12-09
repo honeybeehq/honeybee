@@ -253,3 +253,27 @@ test("live account runtimes: a generation retiring after a swap and one launched
     assert.deepEqual(store.liveAccountRuntimes("claude-src"), [], "released once each exit is observed");
   } finally { h.cleanup(); }
 });
+
+test("launch-home records are version-stamped: an unversioned record is unknown and counts for nothing until the daemon settles it", () => {
+  const h = harness();
+  const home = mkdtempSync(join(tmpdir(), "hb-launch-record-"));
+  try {
+    const store = h.open();
+    store.createAccount({ id: "claude-v", harness: "claude", homePath: home, label: "v" });
+    const bee = store.createBee({ name: "old", agent: "claude", substrate: "hsr", cwd: "/tmp" }).bee;
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 3, pidStartedAt: 3 });
+    store.recordRuntimeCredentialHome(bee.id, 1, home, "/tmp");
+    assert.deepEqual(store.liveAccountRuntimes("claude-v"), [bee.id], "a current record names the home");
+    assert.deepEqual(store.unknownLaunchHomes(), []);
+    // What a85290fc wrote: no version stamp.
+    const db = (store as unknown as { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } }).db;
+    db.prepare("UPDATE meta SET value = ? WHERE key = ?").run(JSON.stringify({ generation: 1, home: "/elsewhere" }), `runtime_credential_home:${bee.id}`);
+    assert.deepEqual(store.liveAccountRuntimes("claude-v"), [], "an untrusted record names nothing");
+    assert.deepEqual(store.unknownLaunchHomes(), [{ beeId: bee.id, generation: 1 }], "it is left for the daemon to settle");
+    store.recordUnknownLaunchHome(bee.id, 1, true);
+    assert.deepEqual(store.liveAccountRuntimes("claude-v"), [bee.id], "proven alive: counts for every home");
+    store.recordUnknownLaunchHome(bee.id, 1, false);
+    assert.deepEqual(store.liveAccountRuntimes("claude-v"), [], "not proven alive: counts for none");
+    assert.deepEqual(store.unknownLaunchHomes(), []);
+  } finally { h.cleanup(); }
+});

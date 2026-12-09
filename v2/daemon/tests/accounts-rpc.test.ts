@@ -2029,7 +2029,7 @@ test("rpc.accounts.relativeHome: an agent-configured relative credential home re
   }
 });
 
-test("rpc.accounts.adoptedUnknownHome: a generation adopted from a daemon that recorded no launch home counts for every home-bearing account until it exits", { timeout: 120_000 }, async () => {
+test("rpc.accounts.adoptedUnknownHome: a live generation adopted with an untrusted (unversioned) launch record counts for every home-bearing account until it exits", { timeout: 120_000 }, async () => {
   const { dir, cleanup } = makeDaemonDir({ stubEnv: { STUB_SURVIVE_STDIN_CLOSE: "1" } });
   let daemon = await startDaemon(dir);
   let pid = 0;
@@ -2042,9 +2042,10 @@ test("rpc.accounts.adoptedUnknownHome: a generation adopted from a daemon that r
     pid = (await c.request<ViewResult>("view", { beeId })).runtime?.pid as number;
     c.close();
     await daemon.kill();
-    // The generation was launched by a daemon from before launch homes were recorded.
+    // The generation was launched by a daemon whose launch record is not
+    // trusted: an unversioned record (as a85290fc wrote) naming another home.
     const db = new DatabaseSync(join(dir, "core.sqlite3"));
-    try { db.prepare("DELETE FROM meta WHERE key = ?").run(`runtime_credential_home:${beeId}`); } finally { db.close(); }
+    try { db.prepare("UPDATE meta SET value = ? WHERE key = ?").run(JSON.stringify({ generation: 1, home: join(dir, "not-the-lease") }), `runtime_credential_home:${beeId}`); } finally { db.close(); }
     daemon = await startDaemon(dir);
     c = await daemon.client();
     assert.equal((await c.request<HealthResult>("health")).lastBoot?.adopted, 1);
@@ -2064,6 +2065,49 @@ test("rpc.accounts.adoptedUnknownHome: a generation adopted from a daemon that r
       try { process.kill(-pid, "SIGKILL"); } catch {}
       try { process.kill(pid, "SIGKILL"); } catch {}
     }
+    cleanup();
+  }
+});
+
+test("rpc.accounts.mainEraRow: a dead main-era generation (no launch record, legacy null identity) never blocks guarded removal, across boots", { timeout: 120_000 }, async () => {
+  const { dir, cleanup } = makeDaemonDir({ stubEnv: { STUB_SURVIVE_STDIN_CLOSE: "1" } });
+  let daemon = await startDaemon(dir);
+  let pid = 0;
+  try {
+    let c = await daemon.client();
+    const { raw, grant } = leaseGrant("claude-main", "share-main-era");
+    const installed = await c.request<any>("account.lease.install", grant);
+    const { beeId } = await c.request<SpawnResult>("spawn", { name: "main-era", agent: "stub", cwd: dir, account: null });
+    await waitState(c, beeId, "idle", "idle");
+    pid = (await c.request<ViewResult>("view", { beeId })).runtime?.pid as number;
+    c.close();
+    await daemon.kill();
+    try { process.kill(-pid, "SIGKILL"); } catch {}
+    try { process.kill(pid, "SIGKILL"); } catch {}
+    await waitFor(() => { try { process.kill(pid, 0); return null; } catch { return true; } }, "runner gone");
+    // What a row written by main looks like: no launch record, legacy null identity.
+    const db = new DatabaseSync(join(dir, "core.sqlite3"));
+    try {
+      db.prepare("DELETE FROM meta WHERE key = ?").run(`runtime_credential_home:${beeId}`);
+      db.prepare("UPDATE runtimes SET process_identity = NULL WHERE bee_id = ?").run(beeId);
+    } finally { db.close(); }
+    for (const boot of [1, 2]) {
+      daemon = await startDaemon(dir);
+      c = await daemon.client();
+      assert.match(readFileSync(join(dir, "hived.log"), "utf8"), new RegExp(`account\\.launch_home\\.settled bee=${beeId} gen=1 alive=false`), `boot ${boot} settled it`);
+      const check = await c.request<any>("account.lease.remove", { id: installed.account.id, ifUnreferenced: true, checkOnly: true });
+      assert.equal(check.disposition, "remove_allowed", `boot ${boot}: the dead generation is not a reference`);
+      c.close();
+      await daemon.stop();
+    }
+    daemon = await startDaemon(dir);
+    c = await daemon.client();
+    assert.equal(readFileSync(join(installed.account.homePath, ".credentials.json"), "utf8"), raw);
+    assert.equal((await c.request<any>("account.lease.remove", { id: installed.account.id, ifUnreferenced: true })).disposition, "revoked");
+    c.close();
+  } finally {
+    await daemon.stop().catch(() => {});
+    if (pid > 0) { try { process.kill(-pid, "SIGKILL"); } catch {} try { process.kill(pid, "SIGKILL"); } catch {} }
     cleanup();
   }
 });

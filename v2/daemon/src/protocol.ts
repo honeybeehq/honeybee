@@ -470,9 +470,11 @@ export const DAEMON_CAPABILITIES = [
   /**
    * A launching generation records the credential home it actually runs with
    * (the spawn spec it receives, after agent aliasing and the Cell rewrite; a
-   * relative home resolved against its launch cwd; symlinks resolved). A
-   * launched generation with no record (adopted from an older daemon) counts
-   * for every account with a home variable. Until its
+   * relative home resolved against its launch cwd; symlinks resolved;
+   * version-stamped). A generation adopted with no current record counts for
+   * every account with a home variable only while its process is proven to
+   * be the launched one (bound identity, or a legacy pid with a matching
+   * start time); otherwise for none. Until its
    * exit is observed it references that account for `account.remove` and
    * `account.lease.remove {ifUnreferenced}`, whatever bee.env says later; the
    * same live-generation set (bound, stamped, retiring after a swap, or

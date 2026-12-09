@@ -649,8 +649,12 @@ depends on the account. The error's `details` are
   recorded at launch from the spawn spec the process receives, with a
   relative home resolved against the launch cwd, so an agent alias, a
   symlinked, relative or agent-configured home, or a later `bee.setEnv` does
-  not hide it. A running generation adopted from a daemon that recorded no
-  launch home counts for every account with a home variable until it exits
+  not hide it. A generation adopted from a daemon that kept no current
+  (version-stamped) launch record counts for every account with a home
+  variable, but only while its process is proven to be the launched one: the
+  bound process identity matches, or for an older row the pid is live with
+  the recorded start time. The daemon checks at boot and every second; a
+  dead or unproven generation counts for none, so it never blocks removal
   (capability `account.references.effectiveHome.v1`). Central credential
   `enable` and `disable` refuse while any such generation is live;
 - bees with a handoff in flight to the account, or from it while the source
