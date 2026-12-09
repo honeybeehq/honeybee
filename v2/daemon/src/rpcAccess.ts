@@ -106,6 +106,7 @@ export const RPC_ACCESS = {
   "account.config.preview": "read",
   "account.config.import": "mutate",
   "account.remove": "mutate",
+  "account.remove.resolve": "mutate",
   "account.rename": "mutate",
   "account.pause": "mutate",
   "account.unpause": "mutate",

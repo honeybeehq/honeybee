@@ -468,6 +468,23 @@ export const DAEMON_CAPABILITIES = [
    */
   "account.ifAddedAt.v1",
   /**
+   * `account.remove.resolve {idempotencyKey}`: the outcome of an earlier keyed
+   * `account.remove`, without touching any account. `{status: "committed",
+   * result}` replays its receipt (`result.account.addedAt` is the removed
+   * incarnation); otherwise the key is fenced in the same transaction and the
+   * answer is `{status: "fenced"}`: an `account.remove` still in flight or sent
+   * later under that key refuses `rpc_effect_fenced` with nothing removed.
+   * A key bound to another verb refuses `idempotency_conflict`.
+   */
+  "account.remove.resolve.v1",
+  /**
+   * `bee.swapAccount {account: <id>, ifTargetAddedAt: <addedAt>}`: unless the
+   * destination row is that incarnation when the rebind transaction runs,
+   * refuse `account_changed` (`details: {account, addedAt}`, the row's actual
+   * addedAt or null) with the bee untouched. Requires an explicit account.
+   */
+  "bee.swapAccount.ifTargetAddedAt.v1",
+  /**
    * A launching generation records the credential home it actually runs with
    * (the spawn spec it receives, after agent aliasing and the Cell rewrite; a
    * relative home resolved against its launch cwd; symlinks resolved;
@@ -841,6 +858,9 @@ export const RPC_VERBS = [
   "account.config.preview",
   "account.config.import",
   "account.remove",
+  // account.remove.resolve.v1: settle a keyed account.remove without mutating
+  // the account (fences an unseen key).
+  "account.remove.resolve",
   "account.rename",
   "account.pause",
   "account.unpause",
@@ -1399,6 +1419,10 @@ export interface AccountAddResult extends DedupMarkers {
 }
 
 /** `account.remove {id}` — id is a selector; `account_referenced` while bees or live admission claims carry it. */
+export type AccountRemoveResolution =
+  | { status: "committed"; result: AccountRemoveResult }
+  | { status: "fenced" };
+
 export interface AccountRemoveResult extends DedupMarkers {
   account: MirrorAccountRow;
 }

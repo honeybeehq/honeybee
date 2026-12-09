@@ -1905,6 +1905,67 @@ test("rpc.accounts.ifAddedAt: account.remove and credentials enable/disable pinn
   }
 });
 
+test("rpc.accounts.ifTargetAddedAt: bee.swapAccount {ifTargetAddedAt} refuses account_changed with the bee untouched unless the destination is still that incarnation", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    assert.ok(c.capabilities.includes("bee.swapAccount.ifTargetAddedAt.v1"));
+    for (const id of ["stub-from", "stub-to"]) await c.request("account.add", { harness: "stub", label: id, id });
+    const spawned = await c.request<SpawnResult>("spawn", { name: "pinned", agent: "stub", cwd: dir, account: "stub-from" });
+    await waitState(c, spawned.beeId, "idle", "idle after boot");
+    const first = (await c.request<AccountGetResult>("account.get", { id: "stub-to" })).account;
+    await rejects(() => c.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", ifTargetAddedAt: "1" }), "invalid_request");
+    await rejects(() => c.request("bee.swapAccount", { beeId: spawned.beeId, account: "auto", ifTargetAddedAt: first.addedAt }), "invalid_request");
+    await c.request("account.remove", { id: "stub-to", exactId: true, ifAddedAt: first.addedAt });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await c.request("account.add", { harness: "stub", label: "stub-to", id: "stub-to" });
+    const second = (await c.request<AccountGetResult>("account.get", { id: "stub-to" })).account;
+    assert.notEqual(second.addedAt, first.addedAt);
+    await assert.rejects(c.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", ifTargetAddedAt: first.addedAt, idempotencyKey: "pin-1" }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_changed" && error.details?.account === "stub-to" && error.details?.addedAt === second.addedAt);
+    assert.equal((await c.request<ViewResult>("view", { beeId: spawned.beeId })).bee?.account, "stub-from", "the refused swap rebound nothing");
+    const moved = await c.request<SwapAccountResult>("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", ifTargetAddedAt: second.addedAt, idempotencyKey: "pin-2" });
+    assert.equal(moved.to, "stub-to");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.removeResolve: account.remove.resolve replays a committed removal's receipt without mutating, and fences an unseen key so it never removes anything", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    assert.ok(c.capabilities.includes("account.remove.resolve.v1"));
+    await c.request("account.add", { harness: "claude", label: "gone" });
+    await c.request("account.add", { harness: "claude", label: "kept" });
+    const gone = (await c.request<AccountGetResult>("account.get", { id: "claude-gone" })).account;
+    await rejects(() => c.request("account.remove.resolve", {}), "invalid_request");
+    await rejects(() => c.request("account.remove.resolve", { idempotencyKey: "k", id: "claude-gone" }), "invalid_request");
+    await c.request("account.remove", { id: "claude-gone", exactId: true, ifAddedAt: gone.addedAt, idempotencyKey: "remove-1" });
+    const committed = await c.request<{ status: string; result: { account: { id: string; addedAt: number } } }>("account.remove.resolve", { idempotencyKey: "remove-1" });
+    assert.equal(committed.status, "committed");
+    assert.equal(committed.result.account.id, "claude-gone");
+    assert.equal(committed.result.account.addedAt, gone.addedAt);
+    const fenced = await c.request<{ status: string }>("account.remove.resolve", { idempotencyKey: "remove-2" });
+    assert.equal(fenced.status, "fenced");
+    assert.equal((await c.request<{ status: string }>("account.remove.resolve", { idempotencyKey: "remove-2" })).status, "fenced", "resolving again answers the same");
+    await rejects(() => c.request("account.remove", { id: "claude-kept", exactId: true, idempotencyKey: "remove-2" }), "rpc_effect_fenced");
+    assert.ok((await c.request<AccountGetResult>("account.get", { id: "claude-kept" })).account, "a fenced key removed nothing");
+    await c.request("account.rename", { id: "claude-kept", label: "still", idempotencyKey: "rename-1" });
+    await rejects(() => c.request("account.remove.resolve", { idempotencyKey: "rename-1" }), "idempotency_conflict");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
 test("rpc.accounts.effectiveHome: a live generation holds the credential home it launched with (symlinked home, later bee.setEnv) against guarded lease removal and credential ownership changes until its exit", async () => {
   const { dir, cleanup } = makeDaemonDir({
     agents: { claude: { command: process.execPath, args: [FAKE_CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], adapter: "claude" } },

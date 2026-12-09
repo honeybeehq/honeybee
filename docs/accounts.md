@@ -714,6 +714,19 @@ Record `addedAt` when a removal job starts: a retry after a lost reply then
 never touches an account re-created under the same id. Capability
 `account.ifAddedAt.v1`.
 
+### Settling a removal whose reply was lost
+
+`account.remove.resolve {idempotencyKey}` reports what an earlier keyed
+`account.remove` did, without touching any account. If that removal
+committed, the answer is `{status: "committed", result}`, its receipt
+(`result.account.addedAt` is the incarnation it removed). Otherwise the key is
+fenced in the same transaction and the answer is `{status: "fenced"}`. An
+`account.remove` under that key, whether still in flight or sent later, then
+refuses with `rpc_effect_fenced` and removes nothing. Asking again answers the
+same. A key used by another verb refuses with `idempotency_conflict`. A job
+that lost the reply can therefore settle the outcome after losing the right to
+remove, without a second delete. Capability `account.remove.resolve.v1`.
+
 ### Removing a slot that was never signed in
 
 `account.remove {ifNeverSignedIn: true}` removes the account only if it was
@@ -737,6 +750,17 @@ bee is bound to exactly that account (`null`: unbound). The check runs up front
 and again inside the rebind transaction; the bee is left untouched. A batch
 move therefore never overwrites a single-session switch or automatic recovery
 that landed after it read the bee. Capability `bee.swapAccount.ifAccount.v1`.
+
+### Expected destination
+
+`bee.swapAccount {account: <id>, ifTargetAddedAt: <addedAt>}` refuses with
+`account_changed` (`details: {account, addedAt}`, the destination row's actual
+`addedAt`, or `null`) unless the destination is still that incarnation. The
+check runs up front and again inside the rebind transaction, and the bee is
+left untouched. It needs an explicit account; with `auto`, `rr` or an
+allocation claim it refuses with `invalid_request`. A deferred move therefore
+never lands on an account re-created under the same id. Capability
+`bee.swapAccount.ifTargetAddedAt.v1`.
 
 ### Swapping only between turns
 

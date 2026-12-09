@@ -23,6 +23,7 @@ const PHONE_CONTEXT = Symbol("phoneOrigin");
 const PHONE_LANE = Symbol("phoneLane");
 const PHONE_DIGEST = Symbol("phoneDigest");
 const PHONE_CARRIER_DIGEST = Symbol("phoneCarrierDigest");
+const ACCOUNT_REMOVE_FENCE = "account.remove.fence";
 import { knownAccountLease } from "../../core/src/accountLease.ts";
 import { effectVerb } from "../../core/src/effectResolve.ts";
 import { canonicalDigest } from "../../core/src/canonical.ts";
@@ -392,6 +393,7 @@ import { BEE_IMPORT_BUNDLE_BYTES_MAX,
   type AccountListResult,
   ACCOUNT_LABEL_MAX,
   type AccountRemoveResult,
+  type AccountRemoveResolution,
   type AccountUpdateResult,
   type AccountVerifyResult,
   type AuditTailResult,
@@ -2757,7 +2759,13 @@ export class HiveDaemon {
       case "account.config.import":
         return this.rpcAccountConfigImport(params);
       case "account.remove":
-        return this.rpcAccountRemove(params, conn);
+        return this.rpcAccountRemove(params, conn).catch((error: unknown) => {
+          const key = this.idempotencyKeyOf(params);
+          if (key != null && error instanceof RpcError && error.code === "idempotency_conflict") this.assertRemoveKeyOpen(key);
+          throw error;
+        });
+      case "account.remove.resolve":
+        return this.rpcAccountRemoveResolve(params);
       case "account.rename":
         return this.withIdempotency(verb, params, () => this.rpcAccountRename(params));
       case "account.pause":
@@ -8432,6 +8440,7 @@ export class HiveDaemon {
     // A lost response replays from its receipt even though the row is gone.
     const key = this.idempotencyKeyOf(params);
     if (key != null && store.lookupRpcResult(key)) {
+      this.assertRemoveKeyOpen(key);
       return this.withIdempotency("account.remove", params, () => { throw new RpcError("account_not_found", "account.remove: receipt vanished during replay"); });
     }
     if (params.ifNeverSignedIn !== undefined && typeof params.ifNeverSignedIn !== "boolean") throw new RpcError("invalid_request", "account.remove: ifNeverSignedIn must be a boolean");
@@ -8456,6 +8465,7 @@ export class HiveDaemon {
     assertRemovable(account);
     // v16: a login worker never outlives its account (the store cascades the rows).
     await this.mustLoginFlows().abandonAccount(account.id);
+    if (key != null) this.assertRemoveKeyOpen(key);
     const result = this.withIdempotency("account.remove", params, () => store.transact(() => {
       // Nothing judged before the await is trusted: re-read the row (same
       // incarnation) and re-judge it in the transaction that deletes it.
@@ -8473,6 +8483,33 @@ export class HiveDaemon {
     // failed or interrupted forget stays journaled for the next boot.
     this.forgetRemovedCredentialBackups(account.id);
     return result;
+  }
+
+  /** A key fenced by account.remove.resolve never removes anything. */
+  private assertRemoveKeyOpen(key: string): void {
+    if (this.mustStore().lookupRpcResult(key)?.verb === ACCOUNT_REMOVE_FENCE) throw new RpcError("rpc_effect_fenced", "account.remove: this idempotency key was settled by account.remove.resolve; nothing removed");
+  }
+
+  /**
+   * `account.remove.resolve {idempotencyKey}` (account.remove.resolve.v1):
+   * the committed receipt of that keyed account.remove, or, when there is
+   * none, a fence recorded in the same transaction so the key can never
+   * remove anything afterwards. Never touches an account.
+   */
+  private rpcAccountRemoveResolve(params: Record<string, unknown>): AccountRemoveResolution {
+    for (const name of Object.keys(params)) if (name !== "idempotencyKey") throw new RpcError("invalid_request", `account.remove.resolve: unexpected parameter '${name}'`);
+    const key = this.idempotencyKeyOf(params);
+    if (!key) throw new RpcError("invalid_request", "account.remove.resolve requires idempotencyKey");
+    const store = this.mustStore();
+    return store.transact(() => {
+      const hit = store.lookupRpcResult(key);
+      if (hit?.verb === "account.remove") return { status: "committed", result: hit.result as AccountRemoveResult };
+      if (hit?.verb === ACCOUNT_REMOVE_FENCE) return { status: "fenced" };
+      if (hit) throw new RpcError("idempotency_conflict", `Key belongs to ${hit.verb}, not account.remove`);
+      store.recordRpcResult(key, ACCOUNT_REMOVE_FENCE, null, { fenced: true });
+      this.log(`account.remove.resolve key=${key} status=fenced`);
+      return { status: "fenced" };
+    });
   }
 
   /**
@@ -9320,6 +9357,11 @@ export class HiveDaemon {
     const ifAccount = params.ifAccount as string | null | undefined;
     if (ifAccount !== undefined) this.assertBeeAccount(bee.id, ifAccount);
     const selector = this.param(params, "account");
+    // ifTargetAddedAt (bee.swapAccount.ifTargetAddedAt.v1): the caller's pinned
+    // destination incarnation; checked here and again inside the rebind's transaction.
+    if (params.ifTargetAddedAt !== undefined && (typeof params.ifTargetAddedAt !== "number" || !Number.isFinite(params.ifTargetAddedAt))) throw new RpcError("invalid_request", "bee.swapAccount: ifTargetAddedAt must be a finite number (the destination row's addedAt)");
+    const ifTargetAddedAt = params.ifTargetAddedAt as number | undefined;
+    if (ifTargetAddedAt !== undefined && (selector === "auto" || selector === "rr" || params.allocationClaim !== undefined)) throw new RpcError("invalid_request", "bee.swapAccount: ifTargetAddedAt requires an explicit destination account");
     const onlyAccountIds = this.admissionAccountIdsParam(params, "onlyAccountIds");
     if (this.isAgyAgent(bee.agent) && (selector === "auto" || selector === "rr")) {
       throw new RpcError("invalid_request", "bee.swapAccount: agy accounts are chosen explicitly; name the agy account to move this session to");
@@ -9338,7 +9380,8 @@ export class HiveDaemon {
       if (onlyAccountIds && !onlyAccountIds.has(target.id)) {
         throw new RpcError("account_unavailable", `account ${target.id} is outside the allowed account ids for this swap`, { account: target.id });
       }
-      return this.performSwap(bee, target, "operator", undefined, undefined, undefined, this.isAgyAgent(bee.agent) ? recoveryId : undefined, commit, whenIdle, ifAccount);
+      if (ifTargetAddedAt !== undefined) this.assertTargetAddedAt(target.id, ifTargetAddedAt);
+      return this.performSwap(bee, target, "operator", undefined, undefined, undefined, this.isAgyAgent(bee.agent) ? recoveryId : undefined, commit, whenIdle, ifAccount, ifTargetAddedAt);
     }
     const runtime = store.currentRuntime(bee.id);
     const claim = this.allocationClaimParam(params);
@@ -9419,6 +9462,12 @@ export class HiveDaemon {
     if (account !== expected) throw new RpcError("account_changed", `bee.swapAccount: bee ${beeId} is on ${account ?? "no account"}, not ${expected ?? "no account"}; nothing changed`, { beeId, account });
   }
 
+  /** `bee.swapAccount {ifTargetAddedAt}`: refuse `account_changed` unless the destination row is that incarnation. */
+  private assertTargetAddedAt(accountId: string, expected: number): void {
+    const addedAt = this.mustStore().getAccount(accountId)?.addedAt ?? null;
+    if (addedAt !== expected) throw new RpcError("account_changed", `bee.swapAccount: account ${accountId} is ${addedAt === null ? "absent" : `the incarnation added at ${addedAt}`}, not the one added at ${expected} (ifTargetAddedAt); nothing changed`, { account: accountId, addedAt });
+  }
+
   /** `bee.swapAccount {whenIdle}`: refuse `bee_busy` unless the bee is quiet (store.beeBusyReason). */
   private assertBeeQuiet(bee: BeeRow): void {
     const busy = this.mustStore().beeBusyReason(bee.id);
@@ -9436,6 +9485,7 @@ export class HiveDaemon {
     commit?: (effect: () => SwapAccountResult) => SwapAccountResult,
     whenIdle = false,
     ifAccount?: string | null,
+    ifTargetAddedAt?: number,
   ): SwapAccountResult {
     const store = this.mustStore();
     const accounts = this.mustAccounts();
@@ -9468,6 +9518,7 @@ export class HiveDaemon {
     const apply = () => {
       store.transact(() => {
         if (ifAccount !== undefined) this.assertBeeAccount(bee.id, ifAccount);
+        if (ifTargetAddedAt !== undefined) this.assertTargetAddedAt(target.id, ifTargetAddedAt);
         if (whenIdle) this.assertBeeQuiet(bee);
         if (quotaRecoveryId) {
           if (!store.claimQuotaRecovery(quotaRecoveryId, { targetAccount: target.id, claimId: claim?.id, reservationId, ...(freshAgySession ? { freshSession: true } : {}) })) throw new RpcError("invalid_request", "quota recovery is no longer claimable");
