@@ -8309,15 +8309,24 @@ export class CoreStore {
           AND c.target_generation = r.generation AND json_extract(c.args, '$.retiringAccount') = ?))`).all(id, id, id) as Row[];
     for (const row of live) beeIds.add(String(row.bee_id));
     const account = this.getAccount(id);
-    if (account) {
+    if (account && homeEnvFor(account.harness)) {
       const home = credentialHomeKey(account.homePath);
+      const records = new Map<string, { generation?: unknown; home?: unknown }>();
       for (const row of this.stmt("SELECT key, value FROM meta WHERE key LIKE 'runtime_credential_home:%'").all() as Row[]) {
-        let record: { generation?: unknown; home?: unknown } = {};
-        try { record = JSON.parse(String(row.value)) as typeof record; } catch { continue; }
-        if (record.home !== home || typeof record.generation !== "number") continue;
-        const beeId = String(row.key).slice("runtime_credential_home:".length);
-        const runtime = this.currentRuntime(beeId);
-        if (runtime && runtime.generation === record.generation && runtime.state !== "stopped") beeIds.add(beeId);
+        try { records.set(String(row.key).slice("runtime_credential_home:".length), JSON.parse(String(row.value)) as { generation?: unknown; home?: unknown }); } catch { /* unreadable: unknown */ }
+      }
+      for (const row of this.stmt("SELECT bee_id, generation, pid FROM runtimes WHERE state != 'stopped'").all() as Row[]) {
+        const beeId = String(row.bee_id);
+        const record = records.get(beeId);
+        if (record && record.generation === Number(row.generation)) {
+          if (record.home === home) beeIds.add(beeId);
+        } else if (row.pid != null) {
+          // A launched process with no launch record for its generation was
+          // started by a daemon before the record existed (the daemon records
+          // before it launches): it could be using any account home, so it
+          // counts conservatively until its exit is observed.
+          beeIds.add(beeId);
+        }
       }
     }
     return [...beeIds].sort();
@@ -8329,12 +8338,12 @@ export class CoreStore {
    * until the next launch replaces it; it counts only while that generation
    * is not stopped (liveAccountRuntimes).
    */
-  recordRuntimeCredentialHome(beeId: string, generation: number, home: string | null): void {
+  recordRuntimeCredentialHome(beeId: string, generation: number, home: string | null, cwd: string): void {
     this.tx(() => {
-      const key = `runtime_credential_home:${beeId}`;
-      if (home === null) { this.stmt("DELETE FROM meta WHERE key = ?").run(key); return; }
+      // A relative home resolves against the process's launch cwd, as the
+      // harness resolves it; null records "no home variable" (known).
       this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-        .run(key, JSON.stringify({ generation, home: credentialHomeKey(home) }));
+        .run(`runtime_credential_home:${beeId}`, JSON.stringify({ generation, home: home === null ? null : credentialHomeKey(resolvePath(cwd, home)) }));
     });
   }
 

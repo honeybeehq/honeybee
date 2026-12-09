@@ -246,7 +246,7 @@ test("live account runtimes: a generation retiring after a swap and one launched
     symlinkSync(home, link);
     const legacy = store.createBee({ name: "aliased", agent: "claude-fast", substrate: "hsr", cwd: "/tmp" }).bee;
     store.updateRuntimeState(legacy.id, 1, "running", { pid: 2, pidStartedAt: 2 });
-    store.recordRuntimeCredentialHome(legacy.id, 1, link);
+    store.recordRuntimeCredentialHome(legacy.id, 1, link, "/tmp");
     assert.deepEqual(store.liveAccountRuntimes("claude-src"), [swapped.id, legacy.id].sort());
     store.updateRuntimeState(swapped.id, 1, "stopped", { exitCause: "stopped_by_system" });
     store.updateRuntimeState(legacy.id, 1, "stopped", { exitCause: "stopped_by_user" });

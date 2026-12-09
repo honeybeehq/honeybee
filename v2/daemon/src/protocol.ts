@@ -469,7 +469,10 @@ export const DAEMON_CAPABILITIES = [
   "account.ifAddedAt.v1",
   /**
    * A launching generation records the credential home it actually runs with
-   * (resolved spawn env after agent aliasing, symlinks resolved). Until its
+   * (the spawn spec it receives, after agent aliasing and the Cell rewrite; a
+   * relative home resolved against its launch cwd; symlinks resolved). A
+   * launched generation with no record (adopted from an older daemon) counts
+   * for every account with a home variable. Until its
    * exit is observed it references that account for `account.remove` and
    * `account.lease.remove {ifUnreferenced}`, whatever bee.env says later; the
    * same live-generation set (bound, stamped, retiring after a swap, or

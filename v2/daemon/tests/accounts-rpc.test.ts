@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DAEMON_CAPABILITIES, RpcError, type ListResult, type MailboxResult, type SendRpcResult, type SnapshotResult, type SpawnResult, type ViewResult, type WatchFrame } from "../src/protocol.ts";
+import { DAEMON_CAPABILITIES, RpcError, type HealthResult, type ListResult, type MailboxResult, type SendRpcResult, type SnapshotResult, type SpawnResult, type ViewResult, type WatchFrame } from "../src/protocol.ts";
 import type {
   AccountAddResult,
   AccountBackfillResult,
@@ -1990,6 +1990,80 @@ test("rpc.accounts.shareSerialized: an install of a share under another local id
   } finally {
     if (lock.path) rmSync(lock.path, { recursive: true, force: true });
     if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+const leaseGrant = (id: string, shareId: string) => {
+  const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+  const raw = JSON.stringify({ claudeAiOauth: { accessToken: `FAKE-${shareId}-ACCESS`, refreshToken: "", expiresAt: expiresAt * 1000 } });
+  return { raw, grant: { id, harness: "claude", label: id, shareId, authorityNodeId: "dummy-authority", epoch: 1, expiresAt,
+    files: [{ homeRelPath: ".credentials.json", contentB64: Buffer.from(raw).toString("base64"), mode: 0o600 }] } };
+};
+
+test("rpc.accounts.relativeHome: an agent-configured relative credential home resolves against the bee's launch cwd, so its live generation holds the leased copy", async () => {
+  const { dir, cleanup } = makeDaemonDir({
+    agents: { claude: { command: process.execPath, args: [FAKE_CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], adapter: "claude", env: { CLAUDE_CONFIG_DIR: "home-link" } } },
+  });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    const { raw, grant } = leaseGrant("claude-rel", "share-relative");
+    const installed = await c.request<any>("account.lease.install", grant);
+    const work = join(dir, "work");
+    mkdirSync(work, { recursive: true });
+    symlinkSync(installed.account.homePath, join(work, "home-link"));
+    const spawned = await c.request<SpawnResult>("spawn", { name: "relative", agent: "claude", cwd: work, account: null });
+    await waitState(c, spawned.beeId, "idle", "idle");
+    await assert.rejects(c.request("account.lease.remove", { id: installed.account.id, ifUnreferenced: true }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced" && JSON.stringify((error.details as { beeIds: string[] }).beeIds) === JSON.stringify([spawned.beeId]));
+    assert.equal(readFileSync(join(installed.account.homePath, ".credentials.json"), "utf8"), raw, "the live credential is kept");
+    await c.request("stop", { beeId: spawned.beeId });
+    await waitState(c, spawned.beeId, "stopped", "stopped");
+    assert.equal((await c.request<any>("account.lease.remove", { id: installed.account.id, ifUnreferenced: true })).disposition, "revoked");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.adoptedUnknownHome: a generation adopted from a daemon that recorded no launch home counts for every home-bearing account until it exits", { timeout: 120_000 }, async () => {
+  const { dir, cleanup } = makeDaemonDir({ stubEnv: { STUB_SURVIVE_STDIN_CLOSE: "1" } });
+  let daemon = await startDaemon(dir);
+  let pid = 0;
+  try {
+    let c = await daemon.client();
+    const { raw, grant } = leaseGrant("claude-adopt", "share-adoption");
+    const installed = await c.request<any>("account.lease.install", grant);
+    const { beeId } = await c.request<SpawnResult>("spawn", { name: "survivor", agent: "stub", cwd: dir, account: null });
+    await waitState(c, beeId, "idle", "idle");
+    pid = (await c.request<ViewResult>("view", { beeId })).runtime?.pid as number;
+    c.close();
+    await daemon.kill();
+    // The generation was launched by a daemon from before launch homes were recorded.
+    const db = new DatabaseSync(join(dir, "core.sqlite3"));
+    try { db.prepare("DELETE FROM meta WHERE key = ?").run(`runtime_credential_home:${beeId}`); } finally { db.close(); }
+    daemon = await startDaemon(dir);
+    c = await daemon.client();
+    assert.equal((await c.request<HealthResult>("health")).lastBoot?.adopted, 1);
+    const rt = (await c.request<ViewResult>("view", { beeId })).runtime;
+    assert.equal(rt?.generation, 1);
+    assert.equal(rt?.pid, pid, "the same process was adopted");
+    await assert.rejects(c.request("account.lease.remove", { id: installed.account.id, ifUnreferenced: true }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced" && JSON.stringify((error.details as { beeIds: string[] }).beeIds) === JSON.stringify([beeId]));
+    assert.equal(readFileSync(join(installed.account.homePath, ".credentials.json"), "utf8"), raw, "the credential is kept");
+    await c.request("stop", { beeId });
+    await waitState(c, beeId, "stopped", "stopped");
+    assert.equal((await c.request<any>("account.lease.remove", { id: installed.account.id, ifUnreferenced: true })).disposition, "revoked");
+    c.close();
+  } finally {
+    await daemon.stop().catch(() => {});
+    if (pid > 0) {
+      try { process.kill(-pid, "SIGKILL"); } catch {}
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
     cleanup();
   }
 });

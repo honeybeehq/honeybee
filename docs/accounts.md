@@ -646,8 +646,11 @@ depends on the account. The error's `details` are
 - bees whose live runtime generation still runs on the account: one admitted
   on its credential, one that a swap moved away and that has not exited yet,
   or one launched with the account home as its credential home. The home is
-  recorded at launch from the resolved spawn env, so an agent alias, a
-  symlinked or agent-configured home, or a later `bee.setEnv` does not hide it
+  recorded at launch from the spawn spec the process receives, with a
+  relative home resolved against the launch cwd, so an agent alias, a
+  symlinked, relative or agent-configured home, or a later `bee.setEnv` does
+  not hide it. A running generation adopted from a daemon that recorded no
+  launch home counts for every account with a home variable until it exits
   (capability `account.references.effectiveHome.v1`). Central credential
   `enable` and `disable` refuse while any such generation is live;
 - bees with a handoff in flight to the account, or from it while the source

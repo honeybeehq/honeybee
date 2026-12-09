@@ -2277,18 +2277,20 @@ export class HiveDaemon {
       env,
       commandResolution: resolution,
     };
-    // The credential home this generation actually runs with (after agent
-    // aliasing and every env layer): removal and ownership guards count it
-    // until the generation's exit is observed, whatever bee.env says later.
+    const cells = this.cells;
+    if (bee.substrate === "cell" && !cells) throw new Error(`resolve: bee ${beeId} is a Cell bee but the daemon has no Cell service`);
+    const launched = bee.substrate === "cell" ? cells!.spawnSpec(beeId, harness, generation) : harness;
+    // The credential home this generation actually runs with, read from the
+    // spec the process receives (after agent aliasing, every env layer and
+    // the Cell rewrite) and resolved against its launch cwd: removal and
+    // ownership guards count it until the generation's exit is observed,
+    // whatever bee.env says later.
     if (generation !== undefined) {
       const homeKey = homeEnvFor(adapterName);
-      const home = homeKey ? env[homeKey] ?? process.env[homeKey] : undefined;
-      store.recordRuntimeCredentialHome(beeId, generation, home && home.length > 0 ? home : null);
+      const home = homeKey ? launched.env?.[homeKey] ?? process.env[homeKey] : undefined;
+      store.recordRuntimeCredentialHome(beeId, generation, home && home.length > 0 ? home : null, launched.cwd ?? bee.cwd);
     }
-    if (bee.substrate !== "cell") return harness;
-    const cells = this.cells;
-    if (!cells) throw new Error(`resolve: bee ${beeId} is a Cell bee but the daemon has no Cell service`);
-    return cells.spawnSpec(beeId, harness, generation);
+    return launched;
   }
 
   /**
