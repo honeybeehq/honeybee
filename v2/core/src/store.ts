@@ -104,6 +104,7 @@ import {
   type BeeHandoffPhase,
   type BeeHandoffRow,
   type BeeHandoffSeed,
+  type BeeHandoffTagEdit,
   type BeeHandoffStopAt,
   type BeeHandoffView,
   type BeeHandoffWake,
@@ -1000,6 +1001,8 @@ function mapBeeHandoff(r: Row): BeeHandoffRow {
     targetSessionLogPath: (r.to_session_log_path as string | null) ?? null,
     wake: (r.wake as BeeHandoffWake | undefined) ?? "now",
     seed: (r.seed as BeeHandoffSeed | undefined) ?? "extractive",
+    seedPrompt: (r.seed_prompt as string | null | undefined) ?? null,
+    targetTags: r.to_tags == null ? null : (JSON.parse(String(r.to_tags)) as BeeHandoffTagEdit),
   };
 }
 
@@ -3480,20 +3483,22 @@ export class CoreStore {
   tagBee(beeId: string, edit: { add?: string[]; remove?: string[] }): TagResult {
     const add = normalizeStringList(edit.add, "tagBee: add");
     const remove = normalizeStringList(edit.remove, "tagBee: remove");
-    return this.tx(() => {
-      const bee = this.mustGetBee(beeId);
-      const removeSet = new Set(remove);
-      const next: string[] = [];
-      for (const t of bee.tags) if (!removeSet.has(t) && !next.includes(t)) next.push(t);
-      for (const t of add) if (!next.includes(t)) next.push(t);
-      const removed = bee.tags.filter((t) => !next.includes(t));
-      const added = next.filter((t) => !bee.tags.includes(t));
-      const applied = next.length !== bee.tags.length || next.some((t, i) => bee.tags[i] !== t);
-      if (!applied) return { bee, applied: false, added: [], removed: [] };
-      this.stmt("UPDATE bees SET tags = ? WHERE id = ?").run(JSON.stringify(next), beeId);
-      this.audit("bee.tagged", beeId, { beeId, tags: next, previous: bee.tags, added, removed });
-      return { bee: this.mustGetBee(beeId), applied: true, added, removed };
-    });
+    return this.tx(() => this.applyTagBee(beeId, add, remove));
+  }
+
+  private applyTagBee(beeId: string, add: readonly string[], remove: readonly string[]): TagResult {
+    const bee = this.mustGetBee(beeId);
+    const removeSet = new Set(remove);
+    const next: string[] = [];
+    for (const t of bee.tags) if (!removeSet.has(t) && !next.includes(t)) next.push(t);
+    for (const t of add) if (!next.includes(t)) next.push(t);
+    const removed = bee.tags.filter((t) => !next.includes(t));
+    const added = next.filter((t) => !bee.tags.includes(t));
+    const applied = next.length !== bee.tags.length || next.some((t, i) => bee.tags[i] !== t);
+    if (!applied) return { bee, applied: false, added: [], removed: [] };
+    this.stmt("UPDATE bees SET tags = ? WHERE id = ?").run(JSON.stringify(next), beeId);
+    this.audit("bee.tagged", beeId, { beeId, tags: next, previous: bee.tags, added, removed });
+    return { bee: this.mustGetBee(beeId), applied: true, added, removed };
   }
 
   /** v21 — local children of this bee (any lifecycle), by id. */
@@ -11058,6 +11063,8 @@ export class CoreStore {
     stopAt: BeeHandoffStopAt;
     wake?: BeeHandoffWake;
     seed?: BeeHandoffSeed;
+    seedPrompt?: string | null;
+    targetTags?: { add?: string[]; remove?: string[] } | null;
     /** Session log file for the target segment; default = `<bee log>.s<n>.jsonl` beside the bee's current log. */
     targetSessionLogPath?: string | null;
   }): BeeHandoffRow {
@@ -11078,6 +11085,14 @@ export class CoreStore {
     if (wake === "on_mail" && seed !== "none") {
       throw new CoreError("admitBeeHandoff: wake 'on_mail' requires seed 'none'");
     }
+    const seedPrompt = input.seedPrompt ?? null;
+    if (seedPrompt !== null) {
+      if (typeof seedPrompt !== "string" || seedPrompt.trim().length === 0) throw new CoreError("admitBeeHandoff: seedPrompt must be a non-empty string");
+      if (seed !== "extractive") throw new CoreError("admitBeeHandoff: seedPrompt needs a seeded handoff");
+    }
+    const targetTags: BeeHandoffTagEdit | null = input.targetTags == null
+      ? null
+      : { add: normalizeStringList(input.targetTags.add, "admitBeeHandoff: targetTags.add"), remove: normalizeStringList(input.targetTags.remove, "admitBeeHandoff: targetTags.remove") };
     const targetArgs = normalizeBeeArgs(input.target.args, "admitBeeHandoff");
     return this.tx(() => {
       const existing = this.getBeeHandoffByKey(input.idempotencyKey);
@@ -11118,9 +11133,9 @@ export class CoreStore {
           `INSERT INTO bee_handoffs(id, bee_id, idempotency_key, request_hash, phase, source_generation, target_generation,
              from_agent, from_args, from_account, from_provider_session_id, from_segment_id,
              to_agent, to_args, to_account, to_segment_id, to_env, to_session_log_path,
-             instruction, stop_at, wake, seed, source_was_live, stop_command_key, revive_command_key, seed_message_id,
+             instruction, stop_at, wake, seed, seed_prompt, to_tags, source_was_live, stop_command_key, revive_command_key, seed_message_id,
              context_json, failure_json, created_at, updated_at)
-           VALUES(?, ?, ?, ?, 'stopping', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
+           VALUES(?, ?, ?, ?, 'stopping', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`,
         )
         .run(
           id,
@@ -11142,6 +11157,8 @@ export class CoreStore {
           input.stopAt,
           wake,
           seed,
+          seedPrompt,
+          targetTags === null ? null : JSON.stringify(targetTags),
           sourceWasLive ? 1 : 0,
           stopKey,
           reviveKey,
@@ -11246,13 +11263,15 @@ export class CoreStore {
       // spawn_failed described the OLD harness; the target starts with a fresh budget.
       const flagged = this.activeFlags(previous.beeId).some((f) => f.flag === "spawn_failed");
       if (flagged) this.clearFlag(previous.beeId, "spawn_failed", `handoff ${handoffId}: target harness starts fresh`);
-      const seed = previous.seed === "none" || context === null
+      if (previous.targetTags) this.applyTagBee(previous.beeId, previous.targetTags.add, previous.targetTags.remove);
+      const seedBody = previous.seed === "none"
         ? null
-        : this.send(
-            previous.beeId,
-            renderHandoffSeed(context, { beeName: bee.name, fromAgent: bee.agent, toAgent: previous.to.agent }),
-            { sender: HANDOFF_SEED_SENDER, origin: "handoff.seed" },
-          );
+        : previous.seedPrompt ?? (context === null
+          ? null
+          : renderHandoffSeed(context, { beeName: bee.name, fromAgent: bee.agent, toAgent: previous.to.agent }));
+      const seed = seedBody === null
+        ? null
+        : this.send(previous.beeId, seedBody, { sender: HANDOFF_SEED_SENDER, origin: "handoff.seed" });
       this.stmt(
         "UPDATE bee_handoffs SET context_json = ?, to_segment_id = ?, seed_message_id = ?, target_generation = ?, updated_at = ? WHERE id = ?",
       ).run(context === null ? null : JSON.stringify(context), targetSegment.id, seed?.message.id ?? null, previous.sourceGeneration + 1, at, handoffId);

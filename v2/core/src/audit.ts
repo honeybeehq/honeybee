@@ -85,6 +85,8 @@ export function replayAudit(rows: AuditRow[]): StateDump {
     from: { ...h.from, args: h.from.args === null ? null : [...h.from.args] },
     to: { ...h.to, args: h.to.args === null ? null : [...h.to.args] },
     targetEnv: { ...h.targetEnv },
+    seedPrompt: h.seedPrompt ?? null,
+    targetTags: h.targetTags == null ? null : { add: [...h.targetTags.add], remove: [...h.targetTags.remove] },
     context: h.context === null ? null : structuredClone(h.context),
     failure: h.failure === null ? null : { ...h.failure },
   });

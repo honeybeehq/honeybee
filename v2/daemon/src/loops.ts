@@ -1661,7 +1661,7 @@ export class DaemonCore {
     }
     const segments = this.store.listTranscriptSegments(bee.id).filter((s) => s.ordinal <= (this.store.currentTranscriptSegment(bee.id)?.ordinal ?? 0));
     let transcript: { turns: HandoffContextTurn[]; truncated: boolean; memory?: string | null; compactSummary?: string | null } = { turns: [], truncated: false };
-    if (this.readHandoffTranscript) {
+    if (this.readHandoffTranscript && handoff.seedPrompt === null) {
       try {
         transcript = this.readHandoffTranscript(bee, segments);
       } catch (err) {
@@ -1683,7 +1683,7 @@ export class DaemonCore {
       ...(transcript.compactSummary ? { compactSummary: transcript.compactSummary } : {}),
       now: this.now(),
     });
-    if (!this.summarizeHandoff) {
+    if (!this.summarizeHandoff || handoff.seedPrompt !== null) {
       this.switchHandoff(handoff.id, base);
       return;
     }

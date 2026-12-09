@@ -2974,6 +2974,7 @@ export class HiveDaemon {
         // Observation drain must commit outside the admission transaction: a
         // refusal must not roll back facts already consumed from the driver.
         this.core?.observe();
+        this.assertApiaryTagWriter(verb, params);
         return this.releasingRefusedClaim(() => this.rpcBeeHandoffWithAdmission(params));
       case "bee.handoff.get":
         return this.rpcBeeHandoffGet(params);
@@ -5373,9 +5374,20 @@ export class HiveDaemon {
       throw new RpcError("invalid_request", `bee.handoff: wake must be one of ${BEE_HANDOFF_WAKES.join("|")}`);
     }
     const wake = wakeRaw as BeeHandoffWake;
-    const seedRaw = params.seed ?? (wake === "on_mail" ? "none" : "extractive");
+    let seedPrompt: string | null = null;
+    if (params.seed !== null && typeof params.seed === "object" && !Array.isArray(params.seed)) {
+      const seedObj = params.seed as Record<string, unknown>;
+      for (const name of Object.keys(seedObj)) {
+        if (name !== "prompt") throw new RpcError("invalid_request", `bee.handoff: seed does not accept '${name}'`);
+      }
+      if (typeof seedObj.prompt !== "string" || seedObj.prompt.trim().length === 0) {
+        throw new RpcError("invalid_request", "bee.handoff: seed.prompt must be a non-empty string");
+      }
+      seedPrompt = seedObj.prompt;
+    }
+    const seedRaw = seedPrompt !== null ? "extractive" : params.seed ?? (wake === "on_mail" ? "none" : "extractive");
     if (typeof seedRaw !== "string" || !(BEE_HANDOFF_SEEDS as readonly string[]).includes(seedRaw)) {
-      throw new RpcError("invalid_request", `bee.handoff: seed must be one of ${BEE_HANDOFF_SEEDS.join("|")}`);
+      throw new RpcError("invalid_request", `bee.handoff: seed must be one of ${BEE_HANDOFF_SEEDS.join("|")} or {prompt}`);
     }
     const seed = seedRaw as BeeHandoffSeed;
     if (wake === "on_mail" && seed !== "none") {
@@ -5397,6 +5409,20 @@ export class HiveDaemon {
         envPatch[name] = value;
       }
     }
+    let tagEdit: { add?: string[]; remove?: string[] } | undefined;
+    if (targetObj.tags !== undefined) {
+      if (targetObj.tags === null || typeof targetObj.tags !== "object" || Array.isArray(targetObj.tags)) {
+        throw new RpcError("invalid_request", "bee.handoff: target.tags must be an object {add?, remove?}");
+      }
+      const tagsObj = targetObj.tags as Record<string, unknown>;
+      for (const name of Object.keys(tagsObj)) {
+        if (name !== "add" && name !== "remove") throw new RpcError("invalid_request", `bee.handoff: target.tags does not accept '${name}'`);
+      }
+      const add = this.stringListParam(tagsObj, "add", "bee.handoff target.tags");
+      const remove = this.stringListParam(tagsObj, "remove", "bee.handoff target.tags");
+      if (add === undefined && remove === undefined) throw new RpcError("invalid_request", "bee.handoff: target.tags: give add and/or remove");
+      tagEdit = { ...(add === undefined ? {} : { add }), ...(remove === undefined ? {} : { remove }) };
+    }
     const bee = store.getBee(beeId);
     if (!bee) throw new RpcError("bee_not_found", `bee not found: ${beeId}`);
     const existing = store.getBeeHandoffByKey(key);
@@ -5412,15 +5438,21 @@ export class HiveDaemon {
       ? (targetAgent === source.agent && source.account ? source.account : "auto")
       : this.accountParam(targetObj);
     const allocationClaim = this.allocationClaimParam(params);
-    const hasOptions = wake !== "now" || seed !== "extractive" || envPatch !== undefined;
+    const hasOptions = wake !== "now" || seed !== "extractive" || envPatch !== undefined || seedPrompt !== null || tagEdit !== undefined;
     const requestShape = {
       beeId,
       expected,
-      target: { agent: targetAgent, args, account: accountRequest, ...(envPatch === undefined ? {} : { env: envPatch }) },
+      target: {
+        agent: targetAgent,
+        args,
+        account: accountRequest,
+        ...(envPatch === undefined ? {} : { env: envPatch }),
+        ...(tagEdit === undefined ? {} : { tags: tagEdit }),
+      },
       instruction,
       stopAt,
       ...(wake !== "now" ? { wake } : {}),
-      ...(seed !== "extractive" ? { seed } : {}),
+      ...(seedPrompt !== null ? { seed: { prompt: seedPrompt } } : seed !== "extractive" ? { seed } : {}),
       allocationClaimId: allocationClaim?.id ?? null,
     };
     const requestHash = hashBeeHandoffRequest(requestShape);
@@ -5513,6 +5545,8 @@ export class HiveDaemon {
         stopAt,
         wake,
         seed,
+        seedPrompt,
+        targetTags: tagEdit ?? null,
         targetSessionLogPath,
       });
       if (claim) this.consumeAccountClaim(claim, beeId);
@@ -6515,11 +6549,13 @@ export class HiveDaemon {
     return { ...this.contextPolicyResult(workspace, role), applied };
   }
 
-  private assertApiaryTagWriter(verb: "spawn" | "bee.tag", params: Record<string, unknown>): void {
+  private assertApiaryTagWriter(verb: "spawn" | "bee.tag" | "bee.handoff", params: Record<string, unknown>): void {
     const caller = params.callerBeeId;
     if (caller === undefined || caller === null) return;
     if (typeof caller !== "string" || caller.length === 0) throw new RpcError("invalid_request", `${verb}: callerBeeId must be a non-empty string when given`);
-    const written = verb === "spawn" ? [params.tags] : [params.add, params.remove];
+    const handoffTarget = verb === "bee.handoff" && params.target !== null && typeof params.target === "object" ? params.target as Record<string, unknown> : {};
+    const handoffTags = handoffTarget.tags !== null && typeof handoffTarget.tags === "object" ? handoffTarget.tags as Record<string, unknown> : {};
+    const written = verb === "spawn" ? [params.tags] : verb === "bee.tag" ? [params.add, params.remove] : [handoffTags.add, handoffTags.remove];
     const reserved = written.flatMap((list) => (Array.isArray(list) ? list : [])).filter((tag): tag is string => typeof tag === "string" && tag.startsWith(APIARY_TAG_PREFIX));
     if (reserved.length > 0) {
       throw new RpcError("tag_reserved", `${verb}: ${APIARY_TAG_PREFIX}* tags are written by Apiary only; bee ${caller} may not write ${reserved.join(", ")}`);
@@ -7683,6 +7719,10 @@ export class HiveDaemon {
     if (champion.archivedAt != null) throw new RpcError("invalid_request", `champion.start: ${champion.id} is archived; champion.put {archived:false} first`);
     const prompt = params.prompt === undefined || params.prompt === null ? null : this.param(params, "prompt");
     const key = this.idempotencyKeyOf(params);
+    const priorHandoff = key == null ? null : store.getBeeHandoffByKey(`${key}:handoff`);
+    if (priorHandoff && priorHandoff.beeId === champion.currentBeeId) {
+      return { champion, beeId: priorHandoff.beeId, commandId: null, messageId: null, started: "handed_off", homeRestored: false, restoreSkipped: null, epoch: champion.epoch, replacedBeeId: null, handoffId: priorHandoff.id, deduped: true };
+    }
     const handoverEpoch = params.epoch === undefined || params.epoch === null ? null : params.epoch;
     if (handoverEpoch !== null && (typeof handoverEpoch !== "number" || !Number.isInteger(handoverEpoch) || handoverEpoch < 0)) throw new RpcError("invalid_request", "champion.start: epoch must be a non-negative integer when given");
     if (handoverEpoch !== null && handoverEpoch < champion.epoch) throw new RpcError("champion_fenced", `champion.start: handover epoch ${handoverEpoch} is older than this node's epoch ${champion.epoch} for ${champion.id}`);
@@ -7707,7 +7747,6 @@ export class HiveDaemon {
       this.log(`champion.home.adopted id=${champion.id} ref=${homeRef} bytes=${homeBytes.length} created=${adopted.created}`);
     }
     if (homeRef != null && !homes.describe(homeRef)) throw new RpcError("invalid_request", `champion.start: home object ${homeRef} is not in the object store ${homes.root}; hand it over as homeBytes`);
-    let replacedBeeId: string | null = null;
     if (current && current.lifecycle !== "deleted" && !handover) {
       const runtime = store.currentRuntime(current.id);
       const live = runtime != null && runtime.state !== "stopped";
@@ -7718,27 +7757,45 @@ export class HiveDaemon {
       this.log(`champion.start id=${champion.id} bee=${current.id} ${live ? "running" : "revived"}`);
       return { champion, beeId: current.id, commandId, messageId: sent?.message.id ?? null, started: live ? "running" : "revived", homeRestored: false, restoreSkipped: null, epoch: champion.epoch, replacedBeeId: null };
     }
+    const briefing = template?.prompt?.trim() ?? "";
+    const firstPrompt = [briefing, prompt?.trim() ?? ""].filter((p) => p.length > 0).join("\n\n");
+    const tags = [...new Set([...(template?.tags ?? []), `apiary:champion=${champion.id}`, "apiary:role=champion"])];
+    const env = { ...(template?.env ?? {}), HIVE_CHAMPION_ID: champion.id, HIVE_CHAMPION_HOME: champion.home };
+    const args = this.championSpawnArgs(champion, template);
     if (current && current.lifecycle !== "deleted" && handover) {
-      const runtime = store.currentRuntime(current.id);
-      if (runtime != null && runtime.state !== "stopped") this.rpcEnqueue("stop", current.id, { cause: "stopped_by_user" }, {});
-      if (current.lifecycle === "active") this.rpcEnqueue("archive", current.id, {}, {});
-      store.bindChampionBee(champion.id, null);
-      replacedBeeId = current.id;
-      this.log(`champion.start id=${champion.id} handover epoch=${handoverEpoch} replaces=${current.id}`);
+      const handoffKey = key == null ? `champion-start:${champion.id}:${handoverEpoch}:${randomUUID()}` : `${key}:handoff`;
+      if (current.activeHandoffId) throw new RpcError("handoff_in_progress", `champion.start: incarnation ${current.id} already has an in-flight handoff ${current.activeHandoffId}`);
+      if (current.activeMoveId) throw new RpcError("move_in_progress", `champion.start: incarnation ${current.id} has an in-flight move ${current.activeMoveId}`);
+      const owned = store.takeoverChampion(champion.id, handoverEpoch);
+      const restore = await this.restoreChampionHome(owned, homeRef, handoverEpoch, handover);
+      this.core?.observe();
+      const handoff = store.transact(() => {
+        const incarnation = store.getBee(current.id);
+        if (incarnation?.lifecycle === "archived") store.unarchiveBee(current.id);
+        return this.rpcBeeHandoff({
+          beeId: current.id,
+          idempotencyKey: handoffKey,
+          expected: { generation: store.currentRuntime(current.id)?.generation ?? 0 },
+          target: { agent: champion.agent, args, ...(template?.account ? { account: template.account } : {}), env, tags: { add: tags } },
+          stopAt: "now",
+          ...(firstPrompt.length > 0 ? { seed: { prompt: firstPrompt } } : {}),
+        });
+      });
+      const bound = store.getChampion(champion.id) ?? owned;
+      this.log(`champion.start id=${champion.id} bee=${current.id} handed_off handoff=${handoff.id} epoch=${bound.epoch} home_restored=${restore.restored}${restore.skipped ? ` restore_skipped=${restore.skipped}` : ""}`);
+      return { champion: bound, beeId: current.id, commandId: null, messageId: null, started: "handed_off", homeRestored: restore.restored, restoreSkipped: restore.skipped, epoch: bound.epoch, replacedBeeId: null, handoffId: handoff.id };
     }
     const owned = handoverEpoch !== null ? store.takeoverChampion(champion.id, handoverEpoch) : champion;
     const restore = await this.restoreChampionHome(owned, homeRef, handoverEpoch, handover);
     const homeRestored = restore.restored;
-    const briefing = template?.prompt?.trim() ?? "";
-    const firstPrompt = [briefing, prompt?.trim() ?? ""].filter((p) => p.length > 0).join("\n\n");
     const spawnParams: Record<string, unknown> = {
       name: champion.name,
       agent: champion.agent,
       cwd: champion.home,
       kind: "champion",
-      tags: [...new Set([...(template?.tags ?? []), `apiary:champion=${champion.id}`, "apiary:role=champion"])],
-      env: { ...(template?.env ?? {}), HIVE_CHAMPION_ID: champion.id, HIVE_CHAMPION_HOME: champion.home },
-      args: this.championSpawnArgs(champion, template),
+      tags,
+      env,
+      args,
       ...(template?.substrate ? { substrate: template.substrate } : {}),
       ...(template?.account ? { account: template.account } : {}),
       ...(firstPrompt.length > 0 ? { prompt: firstPrompt } : {}),
@@ -7746,8 +7803,8 @@ export class HiveDaemon {
     };
     const spawned = await this.rpcSpawnWithAccount(spawnParams);
     const bound = store.bindChampionBee(champion.id, spawned.beeId);
-    this.log(`champion.start id=${champion.id} bee=${spawned.beeId} spawned home=${champion.home} home_restored=${homeRestored}${restore.skipped ? ` restore_skipped=${restore.skipped}` : ""} epoch=${bound.epoch}${replacedBeeId ? ` replaced=${replacedBeeId}` : ""}`);
-    return { champion: bound, beeId: spawned.beeId, commandId: spawned.commandId, messageId: spawned.messageId ?? null, started: "spawned", homeRestored, restoreSkipped: restore.skipped, epoch: bound.epoch, replacedBeeId, ...(spawned.deduped ? { deduped: true } : {}) };
+    this.log(`champion.start id=${champion.id} bee=${spawned.beeId} spawned home=${champion.home} home_restored=${homeRestored}${restore.skipped ? ` restore_skipped=${restore.skipped}` : ""} epoch=${bound.epoch}`);
+    return { champion: bound, beeId: spawned.beeId, commandId: spawned.commandId, messageId: spawned.messageId ?? null, started: "spawned", homeRestored, restoreSkipped: restore.skipped, epoch: bound.epoch, replacedBeeId: null, ...(spawned.deduped ? { deduped: true } : {}) };
   }
 
   private rpcChampionFence(params: Record<string, unknown>): ChampionFenceResult {

@@ -49,11 +49,17 @@ export function beeHandoffReviveKey(handoffId: string): string {
 export interface HandoffRequestShape {
   beeId: string;
   expected: { generation: number; agent?: string };
-  target: { agent: string; args: string[] | null; account: string | null; env?: Record<string, string | null> | null };
+  target: {
+    agent: string;
+    args: string[] | null;
+    account: string | null;
+    env?: Record<string, string | null> | null;
+    tags?: { add?: string[]; remove?: string[] };
+  };
   instruction: string | null;
   stopAt: BeeHandoffStopAt;
   wake?: BeeHandoffWake;
-  seed?: BeeHandoffSeed;
+  seed?: BeeHandoffSeed | { prompt: string };
   allocationClaimId?: string | null;
 }
 

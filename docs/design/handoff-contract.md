@@ -17,6 +17,8 @@ one Honeybee-owned durable operation.
 ```
 "bee.handoff.v1"
 "bee.handoff.options.v1"   // wake, seed, target.env (schema v65)
+"bee.handoff.seedPrompt.v1" // seed: {prompt} (schema v66)
+"bee.handoff.targetTags.v1" // target.tags (schema v66)
 ```
 
 ---
@@ -60,21 +62,26 @@ type BeeHandoffParams = {
     args?: string[] | null               // omitted: keep the bee's args for same-family, none for cross-family
     account?: string | null              // selector for the TARGET harness: id | "auto" | "rr" | null = unbound; omitted: the bee's own account for same-family, else "auto"
     env?: Record<string, string | null>  // patch over the bee's env: string sets, null removes; the harness home env stays Honeybee-managed
+    tags?: { add?: string[]; remove?: string[] }  // tag edit applied in the switch tx, with bee.tag semantics (remove, then add)
   }
   instruction?: string                   // operator note carried into the context + seed
   stopAt?: BeeHandoffStopAt              // default "idle": quiesce at the next turn end; "now": stop immediately
   wake?: "now" | "on_mail"               // default "now": revive at once; "on_mail": complete stopped, wake on the next message
-  seed?: "extractive" | "none"           // default "extractive" (wake "now") or "none" (wake "on_mail")
+  seed?: "extractive" | "none" | { prompt: string }  // default "extractive" (wake "now") or "none" (wake "on_mail"); {prompt}: that exact text is the seed row
 }
 
 type BeeHandoffResult = BeeHandoffView & { deduped?: boolean }
 ```
 
 `wake: "on_mail"` requires `seed: "none"`; any other combination, an unknown `wake`/`seed`,
-or a `target.env` that is not an object of `NAME: string | null` with valid variable names is `invalid_request`.
+a `seed.prompt` that is not a non-empty string, a `target.env` that is not an object of
+`NAME: string | null` with valid variable names, or a `target.tags` that is not `{add?, remove?}`
+of string arrays with at least one of them is `invalid_request`. A `callerBeeId` writing `apiary:*`
+tags through `target.tags` is `tag_reserved`, as for `bee.tag`.
 
-Canonical request hash: stable JSON of `{ beeId, expected, target: {agent, args, account, env?}, instruction, stopAt, wake?, seed? }`
-(after the daemon resolves `args`/`account` defaults; `env`, `wake` and `seed` are included only when set to a non-default). Same key + same hash → the
+Canonical request hash: stable JSON of `{ beeId, expected, target: {agent, args, account, env?, tags?}, instruction, stopAt, wake?, seed? }`
+(after the daemon resolves `args`/`account` defaults; `env`, `tags`, `wake` and `seed` are included only when given or set to a non-default,
+so a request without them hashes as it did before v66). Same key + same hash → the
 original receipt (`deduped: true`), also after a daemon restart or a lost response.
 Same key + different hash → `idempotency_conflict`.
 
@@ -113,7 +120,7 @@ type BeeHandoffView = {
 
 `BeeHandoffRow` (store/dump/audit only, never on the wire view) adds
 `idempotencyKey, requestHash, stopCommandKey, reviveCommandKey, sourceWasLive,
-targetEnv, targetSessionLogPath, wake, seed`.
+targetEnv, targetSessionLogPath, wake, seed, seedPrompt, targetTags`.
 
 ### Context artifact
 
@@ -249,6 +256,9 @@ cascades transcript segments; handoff receipts remain.
    the fenced `revive` (`handoff:<id>:revive`, target generation N+1); phase
    `starting`. The revive resolves the spawn spec from the post-commit row (new
    adapter, no resume).
+   The switch applies `target.tags` to the bee in the same transaction (`bee.tagged`).
+   With `seed: {prompt}` the transcript read and the summarizer are skipped, the artifact
+   is built from store facts alone, and the seed row's body is the prompt verbatim.
    With `seed: "none"` there is no artifact: the switch skips the transcript read and
    inserts no seed row. With `wake: "on_mail"` it also enqueues no revive: the handoff
    goes `summarizing → complete` with `activeHandoffId` cleared and the bee stopped on

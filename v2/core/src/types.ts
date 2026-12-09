@@ -1647,6 +1647,12 @@ export type BeeHandoffWake = (typeof BEE_HANDOFF_WAKES)[number];
 export const BEE_HANDOFF_SEEDS = ["extractive", "none"] as const;
 export type BeeHandoffSeed = (typeof BEE_HANDOFF_SEEDS)[number];
 
+/** The tag edit a handoff's switch applies to the bee, with `bee.tag` semantics. */
+export interface BeeHandoffTagEdit {
+  add: string[];
+  remove: string[];
+}
+
 /** One readable transcript turn carried into the context artifact. */
 export interface HandoffContextTurn {
   role: "user" | "assistant" | "tool" | "system";
@@ -1735,6 +1741,10 @@ export interface BeeHandoffRow extends BeeHandoffView {
   wake: BeeHandoffWake;
   /** Whether the switch inserts an extractive `handoff.seed` row (`extractive`) or starts without one (`none`). */
   seed: BeeHandoffSeed;
+  /** Exact text of the seed row in place of the rendered context; null renders the context. */
+  seedPrompt: string | null;
+  /** Tag edit the switch transaction applies; null leaves the tags alone. */
+  targetTags: BeeHandoffTagEdit | null;
 }
 
 // ---------------------------------------------------------------------------

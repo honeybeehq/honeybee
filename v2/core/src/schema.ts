@@ -189,8 +189,10 @@
  * v64 — `runtimes.harness_version`: the harness version a runtime's session started on (agy reports it);
  * additive; migration = ALTER TABLE ADD COLUMN. 48aea010 added it at v63, so v63 stores lacked it.
  * v65 — `bee_handoffs.wake` and `bee_handoffs.seed`: lazy (`on_mail`) and seedless (`none`) handoffs;
- * additive; migration = ALTER TABLE ADD COLUMN ×2. */
-export const SCHEMA_VERSION = 65;
+ * additive; migration = ALTER TABLE ADD COLUMN ×2.
+ * v66 — `bee_handoffs.seed_prompt` and `bee_handoffs.to_tags`: a caller's exact seed text in place of the
+ * rendered context, and the tag edit the switch applies; additive; migration = ALTER TABLE ADD COLUMN ×2. */
+export const SCHEMA_VERSION = 66;
 export const MIN_READER_SCHEMA = 59;
 
 export const QUESTIONS_TABLE_SQL = `
@@ -1090,6 +1092,8 @@ CREATE TABLE IF NOT EXISTS bee_handoffs (
   stop_at                    TEXT NOT NULL CHECK (stop_at IN ('idle','now')),
   wake                       TEXT NOT NULL DEFAULT 'now' CHECK (wake IN ('now','on_mail')),
   seed                       TEXT NOT NULL DEFAULT 'extractive' CHECK (seed IN ('extractive','none')),
+  seed_prompt                TEXT,
+  to_tags                    TEXT,
   source_was_live            INTEGER NOT NULL DEFAULT 0 CHECK (source_was_live IN (0,1)),
   stop_command_key           TEXT NOT NULL,
   revive_command_key         TEXT NOT NULL,
@@ -1437,6 +1441,8 @@ export const MAIL_HISTORY_BEE_INDEX_SQL = "CREATE INDEX IF NOT EXISTS mail_histo
 export const BEE_HANDOFFS_ADDITIVE_COLUMNS: ReadonlyArray<readonly [name: string, ddl: string]> = [
   ["wake", "wake TEXT NOT NULL DEFAULT 'now' CHECK (wake IN ('now','on_mail'))"],
   ["seed", "seed TEXT NOT NULL DEFAULT 'extractive' CHECK (seed IN ('extractive','none'))"],
+  ["seed_prompt", "seed_prompt TEXT"],
+  ["to_tags", "to_tags TEXT"],
 ];
 
 export const RUNTIMES_ADDITIVE_COLUMNS: ReadonlyArray<readonly [name: string, ddl: string]> = [

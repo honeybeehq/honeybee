@@ -49,6 +49,7 @@ const SHIPPED_ADDITIVE_COLUMNS: Readonly<Record<number, readonly string[]>> = {
   63: V63_COLUMNS,
   64: V64_COLUMNS,
   65: [...V64_COLUMNS, "bee_handoffs.seed", "bee_handoffs.wake"],
+  66: [...V64_COLUMNS, "bee_handoffs.seed", "bee_handoffs.seed_prompt", "bee_handoffs.to_tags", "bee_handoffs.wake"],
 };
 
 function columnsOf(db: DatabaseSync, table: string): Set<string> {
@@ -131,7 +132,7 @@ test("a schema-63 store that already has runtimes.harness_version opens idempote
 });
 
 test("an additive column cannot ship without a SCHEMA_VERSION bump, and every older shipped store gains the new columns", () => {
-  assert.equal(SCHEMA_VERSION, 65);
+  assert.equal(SCHEMA_VERSION, 66);
   assert.equal(MIN_READER_SCHEMA, 59);
   assert.deepEqual(
     additiveColumns(),

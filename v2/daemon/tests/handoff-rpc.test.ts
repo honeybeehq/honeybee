@@ -16,7 +16,8 @@ import { fileURLToPath } from "node:url";
 import { pidAlive } from "../../driver-hsr/src/psutil.ts";
 import { makeOrigin } from "../../driver-cell/tests/helpers.ts";
 import { renderTranscriptLines } from "../../adapters/src/transcripts.ts";
-import { HANDOFF_SEED_MARKER } from "../../core/src/index.ts";
+import { HANDOFF_SEED_MARKER, hashBeeHandoffRequest } from "../../core/src/index.ts";
+import { DatabaseSync } from "node:sqlite";
 import type {
   AccountAddResult,
   BeeHandoffGetResult,
@@ -444,4 +445,81 @@ test("handoff.rpc.lazy-on-mail-and-env: wake on_mail switches agent, args and en
   assert.equal(restarted.bee?.id, beeId);
   assert.equal(restarted.bee?.agent, "codex");
   assert.deepEqual(restarted.bee?.args, ["--model", "gpt-5"]);
+});
+
+test("handoff.rpc.seed-prompt+target-tags: the exact prompt is the first message, queued mail follows once in order, tags switch with the bee, and both join the request hash", { timeout: 120_000 }, async (t) => {
+  const f = await fixture(t);
+  const info = await f.rpc<DeployInfoResult>("deployInfo", {});
+  assert.ok(info.capabilities.includes("bee.handoff.seedPrompt.v1"));
+  assert.ok(info.capabilities.includes("bee.handoff.targetTags.v1"));
+  const v = await f.spawnIdle("champ-same-id", "claude", { tags: ["apiary:role=champion", "stale"] });
+  const beeId = v.bee!.id;
+  const target = { agent: "claude", account: null };
+  for (const seed of [{}, { prompt: "" }, { prompt: "   " }, { prompt: 7 }, { prompt: "x", extra: true }, "summary"]) {
+    await assert.rejects(f.rpc("bee.handoff", handoffRequest(v, target, { seed, idempotencyKey: `bad-seed-${JSON.stringify(seed)}` })), rejectsCode("invalid_request"), JSON.stringify(seed));
+  }
+  for (const tags of [null, [], {}, { add: "x" }, { add: [1] }, { remove: "x" }, { add: ["x"], other: [] }]) {
+    await assert.rejects(f.rpc("bee.handoff", handoffRequest(v, { ...target, tags }, { idempotencyKey: `bad-tags-${JSON.stringify(tags)}` })), rejectsCode("invalid_request"), JSON.stringify(tags));
+  }
+  await assert.rejects(f.rpc("bee.handoff", handoffRequest(v, target, { seed: { prompt: "x" }, wake: "on_mail" })), rejectsCode("invalid_request"));
+  await assert.rejects(f.rpc("bee.handoff", handoffRequest(v, { ...target, tags: { add: ["apiary:champion=other"] } }, { callerBeeId: beeId, idempotencyKey: "reserved" })), rejectsCode("tag_reserved"));
+  assert.equal((await f.view(beeId)).bee?.activeHandoffId, null, "every refusal left the bee untouched");
+
+  const releaseFile = join(f.root, "release-source");
+  const held = await f.rpc<SendRpcResult>("send", { beeId, body: `@wait-file:${releaseFile}` });
+  await waitFor(async () => (await f.rpc<MailboxResult>("mailbox", { beeId })).messages.find((m) => m.id === held.messageId)?.deliveredAt != null, "held source turn delivered");
+  const prompt = "You are Vera Lund, restarted.\nRead MEMORY.md, then answer the queued mail.";
+  const request = handoffRequest(v, { ...target, tags: { add: ["apiary:champion=vera-lund"], remove: ["stale"] } }, { seed: { prompt }, idempotencyKey: "same-id-1" });
+  const q1 = await f.rpc<SendRpcResult>("send", { beeId, body: "queued A", idempotencyKey: "sq-a" });
+  const admitted = await f.rpc<BeeHandoffResult>("bee.handoff", request);
+  const q2 = await f.rpc<SendRpcResult>("send", { beeId, body: "queued B", idempotencyKey: "sq-b" });
+  writeFileSync(releaseFile, "release");
+  const replay = await f.rpc<BeeHandoffResult>("bee.handoff", request);
+  assert.equal(replay.id, admitted.id);
+  assert.equal(replay.deduped, true);
+  await assert.rejects(f.rpc("bee.handoff", { ...request, seed: { prompt: `${prompt} ` } }), rejectsCode("idempotency_conflict"));
+  await assert.rejects(f.rpc("bee.handoff", { ...request, seed: undefined }), rejectsCode("idempotency_conflict"));
+  await assert.rejects(f.rpc("bee.handoff", { ...request, target: { ...target, tags: { add: ["apiary:champion=vera-lund"] } } }), rejectsCode("idempotency_conflict"));
+  await assert.rejects(f.rpc("bee.handoff", { ...request, target }), rejectsCode("idempotency_conflict"));
+
+  const done = await f.waitPhase(admitted.id, ["complete"], "seed-prompt handoff");
+  assert.deepEqual(done.context?.recentTurns, [], "a seed prompt skips the transcript read");
+  const after = await f.view(beeId);
+  assert.equal(after.bee?.id, beeId);
+  assert.deepEqual(after.bee?.tags, ["apiary:role=champion", "apiary:champion=vera-lund"]);
+  assert.equal(after.runtime?.generation, v.runtime!.generation + 1);
+  await waitFor(async () => (await f.rpc<MailboxResult>("mailbox", { beeId })).messages.every((m) => m.deliveredAt != null), "all mail delivered");
+  const mailbox = await f.rpc<MailboxResult>("mailbox", { beeId });
+  const seed = mailbox.messages.find((m) => m.id === done.seedMessageId)!;
+  assert.equal(seed.body, prompt);
+  const onTarget = mailbox.messages
+    .filter((m) => m.deliveredGeneration === after.runtime!.generation)
+    .sort((a, b) => a.deliveredAt! - b.deliveredAt! || a.id - b.id)
+    .map((m) => m.id);
+  assert.deepEqual(onTarget, [done.seedMessageId, q1.messageId, q2.messageId]);
+  const lines = f.sessionLines(after.bee!.sessionLogPath).filter((e) => e.type === "message");
+  assert.deepEqual(lines.map((e) => e.id), [done.seedMessageId, q1.messageId, q2.messageId], "each message reached the target exactly once");
+  assert.equal((lines[0] as { body: string }).body, prompt);
+});
+
+test("handoff.rpc.legacy-hash: a handoff without the new fields stores the request hash it stored before them", { timeout: 120_000 }, async (t) => {
+  const f = await fixture(t);
+  const v = await f.spawnIdle("legacy", "claude", { args: ["--model", "opus"] });
+  const admitted = await f.rpc<BeeHandoffResult>("bee.handoff", handoffRequest(v, { agent: "codex", account: null }, { instruction: "carry on", idempotencyKey: "legacy-1" }));
+  await f.waitPhase(admitted.id, ["complete"], "legacy handoff");
+  await f.daemon.stop();
+  const db = new DatabaseSync(join(f.daemon.dir, "core.sqlite3"), { readOnly: true });
+  try {
+    const row = db.prepare("SELECT request_hash FROM bee_handoffs WHERE id = ?").get(admitted.id) as { request_hash: string };
+    assert.equal(row.request_hash, hashBeeHandoffRequest({
+      beeId: v.bee!.id,
+      expected: { generation: v.runtime!.generation, agent: "claude" },
+      target: { agent: "codex", args: null, account: null },
+      instruction: "carry on",
+      stopAt: "idle",
+      allocationClaimId: null,
+    }));
+  } finally {
+    db.close();
+  }
 });

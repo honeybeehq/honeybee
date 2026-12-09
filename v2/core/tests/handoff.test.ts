@@ -522,3 +522,97 @@ test("handoff.options-validation: wake on_mail refuses extractive seed", () => {
     h.cleanup();
   }
 });
+
+test("handoff.seed-prompt: the caller's exact text is the seed row, queued mail follows it in order, and it survives replay and reopen", () => {
+  const h = harness();
+  const store = h.open();
+  try {
+    const { bee } = store.createBee({ name: "sp", agent: "claude", substrate: "hsr", cwd: "/tmp/sp", sessionLogPath: "/tmp/logs/sp.jsonl" });
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 1, pidStartedAt: 1 });
+    store.updateRuntimeState(bee.id, 1, "idle", { recordOutput: true });
+    const target = { agent: "claude", args: null, account: null, env: {} };
+    const base = { beeId: bee.id, expected: { generation: 1 }, target, instruction: null, stopAt: "now" as const };
+    assert.throws(() => store.admitBeeHandoff({ ...base, idempotencyKey: "sp-empty", requestHash: "x", seedPrompt: "  " }), /seedPrompt must be a non-empty string/);
+    assert.throws(() => store.admitBeeHandoff({ ...base, idempotencyKey: "sp-none", requestHash: "x", seed: "none", seedPrompt: "go" }), /seedPrompt needs a seeded handoff/);
+    const prompt = "You are Vera. Resume the lab notes.\n\nStart with MEMORY.md.";
+    const first = store.send(bee.id, "queued one").message;
+    const admitted = store.admitBeeHandoff({ ...base, idempotencyKey: "sp-1", requestHash: "sp-1", seedPrompt: prompt });
+    assert.equal(admitted.seedPrompt, prompt);
+    const second = store.send(bee.id, "queued two").message;
+    const stop = store.claimNextCommand();
+    store.updateRuntimeState(bee.id, 1, "stopped", { exitCause: "stopped_by_system" });
+    store.completeCommand(stop!.id);
+    store.setBeeHandoffPhase(admitted.id, "summarizing");
+    const switched = store.switchBeeHandoff(admitted.id, contextFor(store, bee.id, admitted.id));
+    const seed = store.getMessage(switched.seedMessageId!)!;
+    assert.equal(seed.body, prompt, "the seed row is the caller's text verbatim, not the rendered summary");
+    assert.equal(seed.sender, HANDOFF_SEED_SENDER);
+    assert.equal(store.pendingHandoffSeedMessageId(bee.id), seed.id);
+    const revive = store.claimNextCommand();
+    store.reviveBee(bee.id);
+    store.completeCommand(revive!.id);
+    store.updateRuntimeState(bee.id, 2, "running", { pid: 2, pidStartedAt: 2 });
+    store.markDelivered(seed.id, 2);
+    assert.deepEqual(store.undeliveredMessages(bee.id).map((m) => m.id), [first.id, second.id], "queued mail still follows in FIFO order");
+    store.completeBeeHandoff(admitted.id);
+    assert.deepEqual(replayAudit(store.auditRows()), store.dumpState());
+  } finally {
+    store.close();
+  }
+  const reopened = h.open();
+  try {
+    const row = reopened.listBeeHandoffs()[0]!;
+    assert.equal(row.seedPrompt, "You are Vera. Resume the lab notes.\n\nStart with MEMORY.md.");
+    assert.equal(row.targetTags, null);
+  } finally {
+    reopened.close();
+    h.cleanup();
+  }
+});
+
+test("handoff.target-tags: the switch applies the tag edit in its own transaction, and an archived bee is still refused", () => {
+  const h = harness();
+  const store = h.open();
+  try {
+    const { bee } = store.createBee({ name: "tg", agent: "claude", substrate: "hsr", cwd: "/tmp/tg", sessionLogPath: "/tmp/logs/tg.jsonl", tags: ["apiary:role=champion", "old"] });
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 1, pidStartedAt: 1 });
+    store.updateRuntimeState(bee.id, 1, "idle", { recordOutput: true });
+    const request = { beeId: bee.id, expected: { generation: 1 }, target: { agent: "claude", args: null, account: null, env: {} }, instruction: null, stopAt: "now" as const };
+    const admitted = store.admitBeeHandoff({ ...request, idempotencyKey: "tg-1", requestHash: "tg-1", targetTags: { add: ["apiary:champion=vera", "fresh"], remove: ["old"] } });
+    assert.deepEqual(admitted.targetTags, { add: ["apiary:champion=vera", "fresh"], remove: ["old"] });
+    assert.deepEqual(store.getBee(bee.id)?.tags, ["apiary:role=champion", "old"], "admission leaves the tags alone");
+    const stop = store.claimNextCommand();
+    store.updateRuntimeState(bee.id, 1, "stopped", { exitCause: "stopped_by_system" });
+    store.completeCommand(stop!.id);
+    store.setBeeHandoffPhase(admitted.id, "summarizing");
+    const seqBefore = store.auditRows().length;
+    store.switchBeeHandoff(admitted.id, contextFor(store, bee.id, admitted.id));
+    assert.deepEqual(store.getBee(bee.id)?.tags, ["apiary:role=champion", "apiary:champion=vera", "fresh"]);
+    const switchRows = store.auditRows().slice(seqBefore).map((r) => r.kind);
+    assert.ok(switchRows.includes("bee.handoff_switched") && switchRows.includes("bee.tagged"), JSON.stringify(switchRows));
+    assert.deepEqual(replayAudit(store.auditRows()), store.dumpState());
+
+    const { bee: filed } = store.createBee({ name: "filed", agent: "claude", substrate: "hsr", cwd: "/tmp/f" });
+    store.archiveBee(filed.id);
+    assert.throws(
+      () => store.admitBeeHandoff({ ...request, beeId: filed.id, expected: { generation: 0 }, idempotencyKey: "tg-archived", requestHash: "tg-archived", seedPrompt: "hi", targetTags: { add: ["x"], remove: [] } }),
+      IllegalTransitionError,
+    );
+    assert.equal(store.getBee(filed.id)?.lifecycle, "archived");
+    assert.equal(store.getBee(filed.id)?.activeHandoffId, null);
+  } finally {
+    store.close();
+    h.cleanup();
+  }
+});
+
+test("handoff.request-hash: shapes without seed prompt or target tags hash exactly as before; the new fields change the hash", () => {
+  const legacy = { beeId: "b1", expected: { generation: 3, agent: "claude" }, target: { agent: "codex", args: ["--model", "gpt-5"], account: null }, instruction: "carry on", stopAt: "idle" as const, allocationClaimId: null };
+  const options = { beeId: "b1", expected: { generation: 3 }, target: { agent: "claude", args: null, account: "acct-1", env: { A: "1", B: null } }, instruction: null, stopAt: "now" as const, wake: "on_mail" as const, seed: "none" as const, allocationClaimId: null };
+  assert.equal(hashBeeHandoffRequest(legacy), "2f911ff7aecb9d72f93f4fd853da0d9fab8e72b0abef843fc8110f96bde24d0a");
+  assert.equal(hashBeeHandoffRequest(options), "5bd4a9f92988bbe276290035466dd1490f4af072e6242b04797f2e7bc3d49dac");
+  const withPrompt = hashBeeHandoffRequest({ ...legacy, seed: { prompt: "resume" } });
+  const withOtherPrompt = hashBeeHandoffRequest({ ...legacy, seed: { prompt: "resume later" } });
+  const withTags = hashBeeHandoffRequest({ ...legacy, target: { ...legacy.target, tags: { add: ["x"] } } });
+  assert.equal(new Set([hashBeeHandoffRequest(legacy), withPrompt, withOtherPrompt, withTags]).size, 4);
+});

@@ -261,6 +261,12 @@ export const DAEMON_CAPABILITIES = [
    */
   "bee.handoff.options.v1",
   "bee.reconfigure.force.v1",
+  /** v66: `bee.handoff` accepts `seed: {prompt}`, the exact seed row text in place of the rendered context. */
+  "bee.handoff.seedPrompt.v1",
+  /** v66: `bee.handoff` accepts `target.tags: {add?, remove?}`, applied in the switch transaction. */
+  "bee.handoff.targetTags.v1",
+  /** v66: a `champion.start` handover hands the current incarnation off in place and keeps its bee id. */
+  "champion.start.sameId.v1",
   /**
    * v24 (2026-09-16): durable per-bee action queue — `action.*` verbs, the
    * `actions` + `actionQueues` snapshot tables and their `action.put` /
@@ -2369,11 +2375,14 @@ export interface ChampionStartResult extends DedupMarkers {
   beeId: string;
   commandId: number | null;
   messageId: number | null;
-  started: "spawned" | "revived" | "running";
+  /** `handed_off` (capability `champion.start.sameId.v1`): a handover started a `bee.handoff` on the current incarnation; `beeId` is unchanged. */
+  started: "spawned" | "revived" | "running" | "handed_off";
   homeRestored: boolean;
   restoreSkipped: "home_not_empty" | "no_bundle" | "stale_epoch" | "restore_failed" | null;
   epoch: number;
   replacedBeeId: string | null;
+  /** The handoff a `handed_off` start admitted. */
+  handoffId?: string;
 }
 
 export interface ChampionArchiveResult extends DedupMarkers {
@@ -3236,14 +3245,19 @@ export interface BeeHandoffParams {
     account?: string | null;
     /** Optional env patch applied over the bee's env (string sets, null removes; harness home env stays Honeybee-managed). */
     env?: Record<string, string | null>;
+    /** Tag edit applied to the bee in the switch transaction, with `bee.tag` semantics (capability `bee.handoff.targetTags.v1`). */
+    tags?: { add?: string[]; remove?: string[] };
   };
   /** Operator instruction carried into the context artifact and the seed. */
   instruction?: string;
   stopAt?: BeeHandoffStopAt;
   /** 'now' (default) revives immediately; 'on_mail' completes stopped and wakes on the next message (requires seed 'none'). */
   wake?: BeeHandoffWake;
-  /** 'extractive' (default for wake 'now') inserts a handoff.seed row; 'none' (default for wake 'on_mail') starts without one. */
-  seed?: BeeHandoffSeed;
+  /**
+   * 'extractive' (default for wake 'now') inserts a handoff.seed row; 'none' (default for wake 'on_mail') starts without one.
+   * `{prompt}` (capability `bee.handoff.seedPrompt.v1`) makes that exact text the seed row and skips the transcript read.
+   */
+  seed?: BeeHandoffSeed | { prompt: string };
   /** Fresh, complete all-other-nodes facts required when active automatic allocation applies. */
   allocationContext?: AccountAllocationContext;
   /** Active-mode automatic placement claim minted by the stable allocator owner. */
