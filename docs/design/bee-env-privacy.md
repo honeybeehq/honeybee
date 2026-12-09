@@ -26,7 +26,9 @@ and registered service identity cannot enable arbitrary value reveal.
 `bee.setEnv { beeId, set: { NAME: value | null }, idempotencyKey? }` (capability
 `bee.setEnv.v1`) merges per-bee env overrides; `null` removes a name. The next
 runtime reads them. `bee.reconfigure` takes the same `set`: an env change restarts
-a live runtime even when the args are unchanged. Apiary uses this to hand a Codex
+a live runtime even when the args are unchanged. `force: true` (capability
+`bee.reconfigure.force.v1`) does the same restart, at idle, with neither changed; `args`
+may then be omitted. Apiary uses this to hand a Codex
 session its tool token through env instead of its args.
 
 Template configuration responses (including export/import) and template audit

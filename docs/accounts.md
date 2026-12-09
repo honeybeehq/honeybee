@@ -193,10 +193,11 @@ Each agy account keeps its sign-in in its own home, under
 its login there; without it agy would use one macOS Keychain item for every
 sign-in.
 
-When an agy account still has its placeholder label (`new-<hash>`) and finishes
+When an agy account still has a placeholder label (one matching `/^new-[a-z0-9]{1,8}$/`) and finishes
 a Google sign-in or capture whose `antigravity-oauth-token` names the signed-in
 email (`id_token_email`), Honeybee renames the account to that email. Its id,
-home and credentials stay the same, and a label anyone chose is never replaced.
+home and credentials stay the same. A label that does not match the placeholder
+pattern is never replaced.
 
 A session runs as `agy acp --gemini-dir <account home>/.gemini` with the
 person's own `HOME`. agy then keeps all of its own files (sign-in, config,

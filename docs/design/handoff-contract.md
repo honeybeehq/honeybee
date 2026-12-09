@@ -16,6 +16,7 @@ one Honeybee-owned durable operation.
 
 ```
 "bee.handoff.v1"
+"bee.handoff.options.v1"   // wake, seed, target.env (schema v65)
 ```
 
 ---
@@ -58,16 +59,22 @@ type BeeHandoffParams = {
     agent: string                        // a configured agent (node.harnesses)
     args?: string[] | null               // omitted: keep the bee's args for same-family, none for cross-family
     account?: string | null              // selector for the TARGET harness: id | "auto" | "rr" | null = unbound; omitted: the bee's own account for same-family, else "auto"
+    env?: Record<string, string | null>  // patch over the bee's env: string sets, null removes; the harness home env stays Honeybee-managed
   }
   instruction?: string                   // operator note carried into the context + seed
   stopAt?: BeeHandoffStopAt              // default "idle": quiesce at the next turn end; "now": stop immediately
+  wake?: "now" | "on_mail"               // default "now": revive at once; "on_mail": complete stopped, wake on the next message
+  seed?: "extractive" | "none"           // default "extractive" (wake "now") or "none" (wake "on_mail")
 }
 
 type BeeHandoffResult = BeeHandoffView & { deduped?: boolean }
 ```
 
-Canonical request hash: stable JSON of `{ beeId, expected, target: {agent, args, account}, instruction, stopAt }`
-(after the daemon resolves `args`/`account` defaults). Same key + same hash → the
+`wake: "on_mail"` requires `seed: "none"`; any other combination, an unknown `wake`/`seed`,
+or a `target.env` that is not an object of `NAME: string | null` with valid variable names is `invalid_request`.
+
+Canonical request hash: stable JSON of `{ beeId, expected, target: {agent, args, account, env?}, instruction, stopAt, wake?, seed? }`
+(after the daemon resolves `args`/`account` defaults; `env`, `wake` and `seed` are included only when set to a non-default). Same key + same hash → the
 original receipt (`deduped: true`), also after a daemon restart or a lost response.
 Same key + different hash → `idempotency_conflict`.
 
@@ -96,8 +103,8 @@ type BeeHandoffView = {
   to:   { agent: string; args: string[] | null; account: string | null; segmentId: string | null }
   instruction: string | null
   stopAt: BeeHandoffStopAt
-  seedMessageId: number | null           // mailbox row carrying the context seed; null until the switch
-  context: HandoffContext | null         // the persisted artifact; null until the switch
+  seedMessageId: number | null           // mailbox row carrying the context seed; null until the switch, and for ever with seed "none"
+  context: HandoffContext | null         // the persisted artifact; null until the switch, and for ever with seed "none"
   failure: BeeHandoffFailure | null
   createdAt: number
   updatedAt: number
@@ -106,7 +113,7 @@ type BeeHandoffView = {
 
 `BeeHandoffRow` (store/dump/audit only, never on the wire view) adds
 `idempotencyKey, requestHash, stopCommandKey, reviveCommandKey, sourceWasLive,
-targetEnv, targetSessionLogPath`.
+targetEnv, targetSessionLogPath, wake, seed`.
 
 ### Context artifact
 
@@ -242,6 +249,11 @@ cascades transcript segments; handoff receipts remain.
    the fenced `revive` (`handoff:<id>:revive`, target generation N+1); phase
    `starting`. The revive resolves the spawn spec from the post-commit row (new
    adapter, no resume).
+   With `seed: "none"` there is no artifact: the switch skips the transcript read and
+   inserts no seed row. With `wake: "on_mail"` it also enqueues no revive: the handoff
+   goes `summarizing → complete` with `activeHandoffId` cleared and the bee stopped on
+   the target (no provider session), and the next message wakes it. Mail already queued
+   and not held wakes it at once.
 5. **starting** — dest boot retries are allowed; `spawn_failed` on the target →
    `failed(start)`; the seed is delivered first; on its acceptance → `complete`,
    `activeHandoffId` cleared, queued user mail follows.
