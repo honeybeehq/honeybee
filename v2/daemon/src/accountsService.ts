@@ -1812,6 +1812,13 @@ export class AccountsService {
         if (enrolment && input.files.some(file => { try { const document = JSON.parse(Buffer.from(file.contentB64, "base64").toString("utf8")); return hasRefreshGrant(document) || !codec.provesAccessOnly?.(document); } catch { return true; } })) throw new RpcError("account_lease_enrol_refused", "Enrolment requires recognised access-only incoming material.", { reason: "unknown_material" });
         const origin = { ...(forwarded || previous?.fencesForwarded ? { fencesForwarded: true } : {}), ...(currentInstanceFloor !== undefined ? { authorityGenerationFloor: currentInstanceFloor } : {}), ...legacyInstance, ...(retiredInstances.length ? { retiredAuthorityInstanceIds: retiredInstances } : {}), ...(input.authorityInstanceId !== undefined ? { authorityInstanceId: input.authorityInstanceId } : {}), shareId: input.shareId, authorityNodeId: input.authorityNodeId, epoch: input.epoch, ...(input.generation !== undefined ? { generation: input.generation } : {}), ...(input.generation !== undefined || enrolment ? { materialPublished: true } : {}), ...(viaNodeId !== undefined ? { viaNodeId } : {}), ...(enrolment ? { enrolment, installedFiles: previous?.installedFiles ?? [codec.primaryFile, ...Object.values(codec.mirrors)] } : {}), expiresAt: input.expiresAt, adoptedAt: adopted ? this.now() : previous?.adoptedAt ?? null, revokedAt: null };
         if (account && account.harness !== input.harness) throw new RpcError("harness_mismatch", "Lease harness differs from the existing account.");
+        // A guarded lease removal retired this share's grant on this node:
+        // replaying it (or anything not newer) never restores the credential.
+        const retirement = this.store.leaseRetirement(id);
+        if (retirement && retirement.shareId === input.shareId && (input.epoch < retirement.epoch || input.epoch === retirement.epoch
+          && (retirement.expiresAt === null || input.expiresAt === null || input.expiresAt <= retirement.expiresAt))) {
+          throw new RpcError("account_lease_conflict", `Lease ${input.shareId} epoch ${input.epoch} was retired on this node; the authority must issue a newer grant.`, { reason: "lease_retired", epoch: retirement.epoch, expiresAt: retirement.expiresAt });
+        }
         if (account?.source === "leased" && (knownAccountLease(account)?.shareId !== input.shareId || knownAccountLease(account)!.epoch > input.epoch || knownAccountLease(account)!.epoch === input.epoch && (knownAccountLease(account)!.authorityNodeId !== input.authorityNodeId || knownAccountLease(account)!.expiresAt !== null && (input.expiresAt === null || input.expiresAt < knownAccountLease(account)!.expiresAt!)))) throw new RpcError("account_lease_conflict", "Lease origin conflicts with the installed lease.");
         if (account?.source === "leased" && input.generation !== undefined && knownAccountLease(account)?.generation !== undefined && input.generation < knownAccountLease(account)!.generation! && (input.authorityInstanceId !== undefined ? input.authorityInstanceId === knownAccountLease(account)!.authorityInstanceId : knownAccountLease(account)!.epoch === input.epoch)) throw new RpcError("account_lease_conflict", "Lease credential generation regressed.");
         if (adopted) {
@@ -2021,13 +2028,23 @@ export class AccountsService {
       const base = { id, removed: false, revokedAt: knownAccountLease(account)?.revokedAt ?? null, keychainRemoved: false, nativeBackupKept: existsSync(join(this.cfg.accounts.vaultDir, ".native-backup", id)) };
       if (!account) return { ...base, disposition: "absent", nativeChain: { account: id, present: false, discarded: false }, message: `Account ${id} is absent.` };
       if (account.source !== "leased") throw new RpcError("account_lease_conflict", "Only leased accounts may be removed through lease.remove.");
-      // Under the lease write lock: binding a bee to this account needs its
-      // readiness, which refuses while this write holds the id, so the answer
-      // stays true until the lease is revoked.
+      // Guarded removal: refuse up front while anything references the copy
+      // (core accountReferences), and re-check in the transaction that revokes
+      // and retires the lease, before any material is deleted (retire below).
+      const referenced = (error: unknown): never => {
+        if (error instanceof AccountReferencedError) throw new RpcError("account_referenced", error.message, { beeIds: error.beeIds, claimIds: error.claimIds });
+        throw error;
+      };
       if (options.ifUnreferenced) {
-        const beeIds = this.store.beesOnAccount(id).map(bee => bee.id);
-        if (beeIds.length > 0) throw new RpcError("account_referenced", new AccountReferencedError(id, beeIds).message, { beeIds, claimIds: [] });
+        const { beeIds, claimIds } = this.store.accountReferences(id);
+        if (beeIds.length > 0 || claimIds.length > 0) referenced(new AccountReferencedError(id, beeIds, claimIds));
       }
+      let retired = false;
+      const retire = () => {
+        if (!options.ifUnreferenced || retired) return;
+        try { this.store.retireAccountLeaseIfUnreferenced(id); } catch (error) { referenced(error); }
+        retired = true;
+      };
       const codec = this.leaseMaterialCodecs.get(account.harness);
       if (!codec) throw new RpcError("account_lease_remove_unavailable", `Cannot inspect credential copies for ${id}.`, { account: id, reason: "unsupported" });
       const unavailable = (reason: string): never => { throw new RpcError("account_lease_remove_unavailable", `Cannot establish credential ownership for ${id}; sign the account out or back it up first.`, { account: id, reason }); };
@@ -2091,6 +2108,7 @@ export class AccountsService {
             const installed = readIfFile(this.leaseFilePath(this.vaultDirOf(account), codec.primaryFile));
             if (installed === null || !codec.keychain.matchesMaterial(state.raw, installed)) throw new RpcError("account_lease_conflict", `The Keychain item for ${id} no longer contains this lease; preserve it and resolve ownership.`);
           }
+          retire();
           if (state.status !== "unavailable") {
             keychainRemoved = await codec.keychain.remove(account.homePath);
             if (!keychainRemoved) throw new RpcError("lease_unavailable", "Could not remove the leased Keychain entry.");
@@ -2099,6 +2117,7 @@ export class AccountsService {
           authorise();
           nativeDiscarded ||= facts.native.length > 0;
         }
+        retire();
         for (const rel of knownAccountLease(account)?.enrolment ? knownAccountLease(account)!.installedFiles ?? [codec.primaryFile, ...Object.values(codec.mirrors)] : this.credentialPaths(account)) {
           for (const root of [account.homePath, this.vaultDirOf(account)]) for (const copy of this.leaseCopyPaths(root, rel)) rmSync(this.leaseFilePath(root, copy), { force: true });
         }
@@ -5439,7 +5458,7 @@ export class AccountsService {
    * an account's home_path (same harness) gets bound. Idempotent.
    */
   backfillBeeAccounts(opts: { dryRun?: boolean } = {}): BackfillReport {
-    const report: BackfillReport = { dryRun: opts.dryRun === true, bound: [], unmatched: [] };
+    const report: BackfillReport = { dryRun: opts.dryRun === true, bound: [], unmatched: [], refused: [] };
     const accounts = this.store.listAccounts();
     for (const bee of this.store.listBees()) {
       if (bee.account) continue;
@@ -5449,6 +5468,15 @@ export class AccountsService {
       const match = accounts.find((a) => a.harness === bee.agent && resolve(a.homePath) === resolve(home));
       if (!match) {
         report.unmatched.push({ beeId: bee.id, home });
+        continue;
+      }
+      // A leased copy whose lease is revoked, unknown, or mid-write (removal
+      // or install) must not gain bindings: they would outlive its material.
+      const leaseRefusal = accountLeaseUnknown(match) ? "account_unavailable"
+        : this.leaseWrites.has(match.id) ? "lease_unavailable"
+        : match.source === "leased" && knownAccountLease(match)?.revokedAt != null ? "account_lease_revoked" : null;
+      if (leaseRefusal) {
+        report.refused.push({ beeId: bee.id, account: match.id, home, code: leaseRefusal });
         continue;
       }
       report.bound.push({ beeId: bee.id, account: match.id, home });
@@ -5488,10 +5516,23 @@ export interface RegistryImportReport {
   byHarness: Record<string, { import: number; skip: number }>;
 }
 
+/**
+ * A binding decided before an await (bee.import picks its account, then
+ * restores the session) is applied only to the same account incarnation
+ * with live lease material; otherwise the typed refusal code.
+ */
+export function accountRebindRefusal(picked: AccountRow, current: AccountRow | null): "account_not_found" | "account_lease_revoked" | null {
+  if (!current || current.addedAt !== picked.addedAt) return "account_not_found";
+  if (accountLeaseUnknown(current) || current.source === "leased" && knownAccountLease(current)?.revokedAt != null) return "account_lease_revoked";
+  return null;
+}
+
 export interface BackfillReport {
   dryRun: boolean;
   bound: Array<{ beeId: string; account: string; home: string }>;
   unmatched: Array<{ beeId: string; home: string }>;
+  /** Home matches left unbound because the leased account cannot take bindings. */
+  refused: Array<{ beeId: string; account: string; home: string; code: string }>;
 }
 
 /** The recipe files (credential + config) that exist in a dir, relative. */

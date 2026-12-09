@@ -1,0 +1,157 @@
+/**
+ * Account removal guards (account.references.inflight.v1 and friends): one
+ * reference query decides `account.remove` and the guarded lease removal; a
+ * removed account's credential-backup forget is journaled with the deletion;
+ * a guarded lease retirement commits before any cleanup; handoffs revalidate
+ * their destination at the switch; `beeBusyReason` and the `waitForTurnEnd`
+ * stop gate fence a whenIdle swap against new turns.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  AccountReferencedError,
+  IllegalTransitionError,
+  hashBeeHandoffRequest,
+  type CoreStore,
+} from "../src/index.ts";
+import { harness } from "./helpers.ts";
+
+const FAR = 4_102_444_800_000;
+
+function handoffTo(store: CoreStore, beeId: string, account: string, key: string) {
+  const rt = store.currentRuntime(beeId);
+  const target = { agent: "codex", args: null, account };
+  const request = { beeId, expected: { generation: rt?.generation ?? 0 }, target, instruction: null, stopAt: "idle" as const };
+  return store.admitBeeHandoff({ ...request, idempotencyKey: key, requestHash: hashBeeHandoffRequest(request), target: { ...target, env: {} } });
+}
+
+function leased(store: CoreStore, id: string, harnessName = "codex") {
+  store.createAccount({ id, harness: harnessName, homePath: `/tmp/homes/${id}`, label: id });
+  return store.setAccountLease(id, { shareId: `share-${id}`, authorityNodeId: "authority", epoch: 2, expiresAt: 2_000_000_000, revokedAt: null, adoptedAt: null });
+}
+
+function refused(store: CoreStore, id: string, beeIds: string[], claimIds: string[] = []) {
+  assert.throws(() => store.removeAccount(id), (error: unknown) => error instanceof AccountReferencedError
+    && JSON.stringify(error.beeIds) === JSON.stringify([...beeIds].sort()) && JSON.stringify(error.claimIds) === JSON.stringify(claimIds));
+  assert.ok(store.getAccount(id), "a refusal removes nothing");
+}
+
+test("account references: legacy home users block removal (what backfill would bind)", () => {
+  const h = harness();
+  try {
+    const store = h.open();
+    store.createAccount({ id: "claude-a", harness: "claude", homePath: "/tmp/homes/claude-a", label: "a" });
+    const { bee } = store.createBee({ name: "legacy", agent: "claude", substrate: "hsr", cwd: "/tmp", env: { CLAUDE_CONFIG_DIR: "/tmp/homes/claude-a/" } });
+    assert.equal(bee.account, null);
+    assert.deepEqual(store.accountReferences("claude-a"), { beeIds: [bee.id], claimIds: [] });
+    refused(store, "claude-a", [bee.id]);
+    store.setBeeEnv(bee.id, {});
+    assert.equal(store.removeAccount("claude-a").id, "claude-a");
+  } finally { h.cleanup(); }
+});
+
+test("account references: a swapped-away live generation keeps its source referenced until it is stopped", () => {
+  const h = harness();
+  try {
+    const store = h.open();
+    store.createAccount({ id: "claude-a", harness: "claude", homePath: "/tmp/homes/claude-a", label: "a" });
+    store.createAccount({ id: "claude-b", harness: "claude", homePath: "/tmp/homes/claude-b", label: "b" });
+    const { bee } = store.createBee({ name: "mover", agent: "claude", substrate: "hsr", cwd: "/tmp", account: "claude-a" });
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 1, pidStartedAt: 1 });
+    // The swap's effect: rebound, generation 1 still running on claude-a until its stop lands.
+    store.setBeeAccount(bee.id, "claude-b");
+    store.enqueueCommand("stop", bee.id, { cause: "stopped_by_system", reason: "swap_account:operator", thenRevive: true, retiringAccount: "claude-a" });
+    assert.deepEqual(store.beesOnAccount("claude-a"), [], "no longer bound");
+    refused(store, "claude-a", [bee.id]);
+    store.updateRuntimeState(bee.id, 1, "stopped", { exitCause: "stopped_by_system" });
+    assert.deepEqual(store.accountReferences("claude-a").beeIds, [], "the retiring generation exited");
+    assert.equal(store.removeAccount("claude-a").id, "claude-a");
+  } finally { h.cleanup(); }
+});
+
+test("account references: an in-flight handoff reserves its destination; the switch revalidates it", () => {
+  const h = harness();
+  try {
+    const store = h.open();
+    leased(store, "codex-dest");
+    const { bee } = store.createBee({ name: "w", agent: "claude", substrate: "hsr", cwd: "/tmp/w", sessionLogPath: "/tmp/logs/w.jsonl" });
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 1, pidStartedAt: 1 });
+    const admitted = handoffTo(store, bee.id, "codex-dest", "h-dest");
+    refused(store, "codex-dest", [bee.id]);
+    assert.throws(() => store.retireAccountLeaseIfUnreferenced("codex-dest"), AccountReferencedError, "guarded lease removal sees the reservation too");
+    // A lease revoked by an unguarded removal is caught when the handoff binds.
+    store.revokeAccountLease("codex-dest");
+    store.updateRuntimeState(bee.id, 1, "idle");
+    const stop = store.claimNextCommand();
+    store.updateRuntimeState(bee.id, 1, "stopped", { exitCause: "stopped_by_system" });
+    store.completeCommand(stop!.id);
+    store.setBeeHandoffPhase(admitted.id, "summarizing");
+    assert.throws(() => store.switchBeeHandoff(admitted.id, null), (error: unknown) => error instanceof IllegalTransitionError && /lease was revoked/.test(error.message));
+    assert.equal(store.getBee(bee.id)?.agent, "claude", "the bee was not switched");
+    assert.equal(store.getBee(bee.id)?.account, null, "nothing bound to the revoked destination");
+    store.failBeeHandoff(admitted.id, { stage: "switch", code: "handoff_failed", detail: "destination revoked" });
+    assert.deepEqual(store.accountReferences("codex-dest").beeIds, [], "a settled handoff releases its reservation");
+  } finally { h.cleanup(); }
+});
+
+test("guarded lease retirement: live claims refuse it with their ids; otherwise it revokes and records the retired grant in one transaction", () => {
+  const h = harness();
+  try {
+    const store = h.open();
+    leased(store, "codex-lent");
+    const claim = store.reserveAccountAdmission({
+      id: "claim-lent", requestKey: "claim-lent-key", scope: "codex:provider-accounts", account: "codex-lent",
+      operation: "spawn", units: 1, expiresAt: FAR, reconcileAfterGeneration: 0, receipt: { version: 1 },
+    });
+    assert.throws(() => store.retireAccountLeaseIfUnreferenced("codex-lent"), (error: unknown) => error instanceof AccountReferencedError
+      && error.beeIds.length === 0 && error.claimIds[0] === claim.id);
+    assert.equal(store.leaseRetirement("codex-lent"), null, "refused: nothing retired");
+    store.releaseAccountAdmission(claim.id);
+    const revoked = store.retireAccountLeaseIfUnreferenced("codex-lent");
+    assert.notEqual((revoked.leasedFrom as { revokedAt: number | null }).revokedAt, null);
+    assert.deepEqual(store.leaseRetirement("codex-lent"), { shareId: "share-codex-lent", epoch: 2, expiresAt: 2_000_000_000 });
+  } finally { h.cleanup(); }
+});
+
+test("account.remove journals the credential-backup forget with the row deletion, keyed by incarnation", () => {
+  const h = harness();
+  try {
+    const store = h.open();
+    const first = store.createAccount({ id: "claude-gone", harness: "claude", homePath: "/tmp/homes/claude-gone", label: "gone" });
+    const { bee } = store.createBee({ name: "w", agent: "claude", substrate: "hsr", cwd: "/tmp", account: first.id });
+    assert.throws(() => store.removeAccount(first.id, { forgetCredentialBackup: true }), AccountReferencedError);
+    assert.deepEqual(store.listAccountCredentialForgets(), [], "a refusal journals nothing");
+    store.setBeeAccount(bee.id, null);
+    store.removeAccount(first.id, { forgetCredentialBackup: true });
+    assert.deepEqual(store.listAccountCredentialForgets().map(row => [row.account.id, row.account.addedAt]), [[first.id, first.addedAt]]);
+    store.clearAccountCredentialForget(first.id, first.addedAt + 1);
+    assert.equal(store.listAccountCredentialForgets().length, 1, "another incarnation cannot clear it");
+    store.clearAccountCredentialForget(first.id, first.addedAt);
+    assert.deepEqual(store.listAccountCredentialForgets(), []);
+  } finally { h.cleanup(); }
+});
+
+test("whenIdle quiet: an open turn, an unsettled lifecycle command or a working runtime is busy; a turn-end stop waits for the turn", () => {
+  const h = harness();
+  try {
+    const store = h.open();
+    store.createAccount({ id: "claude-a", harness: "claude", homePath: "/tmp/homes/claude-a", label: "a" });
+    const { bee } = store.createBee({ name: "w", agent: "claude", substrate: "hsr", cwd: "/tmp", account: "claude-a" });
+    assert.equal(store.beeBusyReason(bee.id)?.reason, "runtime_working", "booting");
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 1, pidStartedAt: 1 });
+    store.updateRuntimeState(bee.id, 1, "idle");
+    assert.equal(store.beeBusyReason(bee.id), null);
+    // Delivery opens the turn before the runtime reports it: still `idle`, but not quiet.
+    const message = store.send(bee.id, "next task", { sender: "operator" }).message;
+    store.markDelivered(message.id, 1, { kind: "mail", from: "operator" });
+    assert.equal(store.currentRuntime(bee.id)?.state, "idle");
+    assert.deepEqual(store.beeBusyReason(bee.id), { reason: "turn_open", runtimeState: "idle" });
+    const stop = store.enqueueCommand("stop", bee.id, { cause: "stopped_by_system", reason: "swap_account:operator", thenRevive: true, waitForIdle: true, waitForTurnEnd: true });
+    assert.equal(store.claimNextCommand(), null, "the stop never cuts the open turn");
+    store.updateRuntimeState(bee.id, 1, "running");
+    assert.equal(store.claimNextCommand(), null, "nor the running turn");
+    store.updateRuntimeState(bee.id, 1, "idle");
+    assert.equal(store.claimNextCommand()?.id, stop.id, "released at the turn end");
+    assert.equal(store.beeBusyReason(bee.id)?.reason, "lifecycle_pending", "the claimed stop is still unsettled");
+  } finally { h.cleanup(); }
+});

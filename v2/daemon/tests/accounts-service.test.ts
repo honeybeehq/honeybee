@@ -34,7 +34,7 @@ import type { ClaudeRefreshResult, RefreshedClaudeToken } from "../src/claudeRef
 const granted = (token: RefreshedClaudeToken): ClaudeRefreshResult => ({ kind: "success", token });
 const refused: ClaudeRefreshResult = { kind: "rejected", httpStatus: 400, error: "invalid_grant", description: "Refresh token not found or invalid" };
 import { CredentialAuthorityError } from "../src/claudeCredentialAuthority.ts";
-import { AccountsService, LeaseRefusal, ResetLimitsRefusal, defaultCodexRateLimits, defaultCodexResetLimits } from "../src/accountsService.ts";
+import { AccountsService, LeaseRefusal, ResetLimitsRefusal, accountRebindRefusal, defaultCodexRateLimits, defaultCodexResetLimits } from "../src/accountsService.ts";
 import { activateHomeIfEmpty } from "../src/activation.ts";
 import { loadNodeConfig, type NodeConfigFile, type ResolvedNodeConfig } from "../src/config.ts";
 import { recipeFingerprint } from "../src/activation.ts";
@@ -2997,4 +2997,22 @@ test("agy.relabel: a placeholder agy account that completes an OAuth capture tak
   } finally {
     r.cleanup();
   }
+});
+
+test("accounts.rebind-after-await: bee.import binds the account it picked only if the same incarnation still has live lease material", () => {
+  const dir = mkdtempSync(join(tmpdir(), "hb-rebind-"));
+  try {
+    const store = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    const picked = store.createAccount({ id: "codex-picked", harness: "codex", homePath: join(dir, "home"), label: "picked" });
+    assert.equal(accountRebindRefusal(picked, store.getAccount(picked.id)), null, "unchanged: bind");
+    store.setAccountLease(picked.id, { shareId: "share-picked", authorityNodeId: "authority", epoch: 1, expiresAt: 2_000_000_000, revokedAt: null, adoptedAt: null });
+    assert.equal(accountRebindRefusal(picked, store.getAccount(picked.id)), null, "a live lease: bind");
+    store.revokeAccountLease(picked.id);
+    assert.equal(accountRebindRefusal(picked, store.getAccount(picked.id)), "account_lease_revoked", "revoked during the await");
+    store.removeAccount(picked.id);
+    assert.equal(accountRebindRefusal(picked, store.getAccount(picked.id)), "account_not_found", "removed during the await");
+    const again = store.createAccount({ id: "codex-picked", harness: "codex", homePath: join(dir, "home"), label: "picked", addedAt: picked.addedAt + 1 });
+    assert.equal(accountRebindRefusal(picked, again), "account_not_found", "a new incarnation under the same id is not the picked account");
+    store.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

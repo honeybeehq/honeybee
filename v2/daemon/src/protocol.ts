@@ -380,6 +380,37 @@ export const DAEMON_CAPABILITIES = [
   "account.referenced.data.v1",
   /** `bee.swapAccount {whenIdle: true}` — refuses `bee_busy` (`details: {beeId, runtimeState}`), bee untouched, while the current runtime is booting/running (the view's `working`), checked synchronously with the rebind. */
   "bee.swapAccount.whenIdle.v1",
+  /**
+   * `account.remove` journals the credential-backup forget in the transaction
+   * that deletes the row and finishes it after commit (or at boot, keyed by
+   * the removed incarnation); a refusal, failed forget or crash keeps the backup.
+   */
+  "account.remove.journaledBackupForget.v1",
+  /**
+   * `account_referenced` (account.remove and lease.remove {ifUnreferenced}) also
+   * counts: unbound legacy bees using the account home, live generations still
+   * running on it (credential-stamped, or retiring after a swap until they
+   * exit), in-flight handoffs to it, and live admission claims (`claimIds`).
+   */
+  "account.references.inflight.v1",
+  /**
+   * `account.lease.remove {ifUnreferenced}` revokes and retires the grant in
+   * the reference-checked transaction BEFORE material cleanup; a later
+   * `account.lease.install` of the same share at a lower epoch, or the same
+   * epoch without a later expiry, refuses `account_lease_conflict`
+   * (`details.reason: "lease_retired"`). Node-local: the authority must stop
+   * re-granting itself.
+   */
+  "account.lease.remove.retiresGrant.v1",
+  /** `account.backfill` leaves home matches on a revoked, unknown or mid-write lease unbound (`refused`). */
+  "account.backfill.leaseFenced.v1",
+  /**
+   * `bee.swapAccount {whenIdle}` drains driver observations, re-checks inside
+   * the rebind transaction, and also refuses `bee_busy` for an open turn, a
+   * written-but-unconfirmed delivery or a pending lifecycle command
+   * (`details.reason`); its stop waits for the turn to end (`waitForTurnEnd`).
+   */
+  "bee.swapAccount.whenIdle.fencedStop.v1",
 ] as const;
 export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number];
 
@@ -1484,6 +1515,8 @@ export interface AccountBackfillResult extends DedupMarkers {
   dryRun: boolean;
   bound: Array<{ beeId: string; account: string; home: string }>;
   unmatched: Array<{ beeId: string; home: string }>;
+  /** `account.backfill.leaseFenced.v1`: home matches on a leased account that is revoked, unknown or mid lease write stay unbound. */
+  refused?: Array<{ beeId: string; account: string; home: string; code: string }>;
 }
 
 export interface AccountNativeBackupStatus {
@@ -1784,7 +1817,10 @@ export interface SwapAccountParams {
   onlyAccountIds?: string[];
   allocationClaim?: AccountAdmissionClaim;
   quotaRecoveryId?: string;
-  /** Refuse `bee_busy` (`details: {beeId, runtimeState}`), nothing rebound, while the bee's current runtime is booting/running. */
+  /**
+   * Refuse `bee_busy` (`details: {beeId, runtimeState, reason}`), nothing rebound, unless the bee is quiet:
+   * runtime idle/stopped, no open turn, no unconfirmed delivery, no pending lifecycle command.
+   */
   whenIdle?: boolean;
 }
 

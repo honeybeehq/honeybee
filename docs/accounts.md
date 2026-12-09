@@ -599,30 +599,76 @@ hive account lease export <id> --json
   satellite. It checks that the credential is present and unexpired, then
   resumes the account's interrupted bees (see below).
 - `account.lease.remove {id, ifUnreferenced: true}` refuses with
-  `account_referenced` while any bee, in any lifecycle, is bound to the leased
-  copy, and deletes nothing. The check runs under the lease write lock, which
-  also keeps new bees off the account until the removal ends. The error's
-  `details` are `{beeIds, claimIds: []}`. Without the flag, removal works as
-  before. Daemons that have it advertise
-  `account.lease.remove.ifUnreferenced.v1`.
+  `account_referenced` while anything still depends on the leased copy (see
+  [what counts as a reference](#what-counts-as-a-reference)), and deletes
+  nothing. The check runs at the start, and again in the same transaction
+  that revokes the lease. That transaction commits before any Keychain item
+  or file is removed. Without the flag, removal works as before. Daemons that
+  have it advertise `account.lease.remove.ifUnreferenced.v1`.
+- A guarded removal also retires the grant on this node. A later
+  `account.lease.install` of the same share at a lower epoch, or at the same
+  epoch without a later expiry, refuses with `account_lease_conflict`
+  (`details.reason: "lease_retired"`). A replayed grant therefore never
+  restores the credential. A newer grant (later expiry or higher epoch) from
+  the authority still lends again: stopping renewals is the authority's job,
+  not the satellite's. Capability `account.lease.remove.retiresGrant.v1`.
+- `account.backfill` never binds a bee to a leased account whose lease is
+  revoked, unknown or being written. Such matches are listed in `refused`
+  with a code. Capability `account.backfill.leaseFenced.v1`.
 
 ## Removing an account and moving a session
 
-`account.remove {id}` refuses with `account_referenced` while bees or live
-admission claims carry the account. The error's `details` are
+`account.remove {id}` refuses with `account_referenced` while anything still
+depends on the account. The error's `details` are
 `{beeIds: string[], claimIds: string[]}`, so callers never parse the message
-(capability `account.referenced.data.v1`). A disabled central credential
-backup is forgotten only in the same transaction that removes the row, so a
-refusal keeps it (capability `account.remove.keepsBackupOnRefusal.v1`).
+(capability `account.referenced.data.v1`).
+
+### What counts as a reference
+
+`account.remove` and the guarded lease removal use one query. It counts:
+
+- bees in any lifecycle bound to the account;
+- unbound older bees whose harness home is the account home (the bees
+  `account.backfill` would bind);
+- bees whose live runtime generation still runs on the account: one admitted
+  on its credential, or one that a swap moved away and that has not exited yet;
+- bees with a handoff in flight to the account, or from it while the source
+  stops (a handoff also checks, when it switches, that its destination still
+  exists and its lease is not revoked);
+- live admission claims (`claimIds`).
+
+Daemons that count all of these advertise `account.references.inflight.v1`.
+
+### The credential backup
+
+The account row is deleted in the same transaction that records the intent
+to forget its disabled central credential backup. The backup files are
+touched only after that commit. A refusal keeps the backup. A forget that
+fails or is cut off by a crash stays recorded. The daemon finishes it at the
+next boot, unless an account added later under the same id has its own
+credential authority (capabilities `account.remove.keepsBackupOnRefusal.v1`
+and `account.remove.journaledBackupForget.v1`).
+
+### Swapping only between turns
 
 `bee.swapAccount {beeId, account, whenIdle: true}` refuses with `bee_busy`
-(`details: {beeId, runtimeState}`) while the bee's current runtime is booting
-or running, the same fact the bee view reports as `working`. The bee is left
-untouched and nothing is rebound. The check and the rebind run in one
-synchronous daemon step, so no turn can start between them. A caller that
-waits for a turn to end and then swaps never interrupts a newly started turn.
-Without the flag, a swap works as before. Daemons that have it advertise
-`bee.swapAccount.whenIdle.v1`.
+(`details: {beeId, runtimeState, reason}`) unless the bee is quiet. The bee
+is left untouched and nothing is rebound. Quiet means:
+
+- the current runtime is idle or stopped (`runtime_working`);
+- no turn is open: a delivery opens the turn when the message is marked
+  delivered, before the runtime reports it (`turn_open`);
+- no delivery is written but unconfirmed, or of unknown outcome
+  (`delivery_in_flight`);
+- no stop, revive, spawn, wake, archive or delete is queued or running
+  (`lifecycle_pending`).
+
+The daemon first applies the driver observations it has not processed yet.
+It checks again inside the rebind transaction. The stop that follows waits
+for the turn to end, so a turn that starts after the swap is never cut off.
+Without the flag, a swap works as before. Daemons advertise
+`bee.swapAccount.whenIdle.v1`, and `bee.swapAccount.whenIdle.fencedStop.v1`
+for the quiet rules and the waiting stop.
 
 ## Credential status and central ownership
 
