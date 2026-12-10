@@ -7,7 +7,8 @@ import { composeSpawn } from "../src/daemon.ts";
 import { BUILTIN_AGENTS } from "../src/config.ts";
 import { createTranscriptProjector } from "../../adapters/src/transcripts.ts";
 import type { TranscriptProjectedEvent } from "../../adapters/src/transcript.ts";
-import type { DeployInfoResult, InterruptResult, ListResult, SpawnResult, ViewResult } from "../src/protocol.ts";
+import type { CommandRow } from "../../core/src/index.ts";
+import type { AuditTailResult, DeployInfoResult, InterruptResult, ListResult, SpawnResult, ViewResult } from "../src/protocol.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 
 const STUB = fileURLToPath(new URL("./fixtures/agy-acp-stub.mjs", import.meta.url));
@@ -284,6 +285,26 @@ test("leased agy: mail landing in the same tick as lease rotation and mid-turn r
     const client = await daemon.client();
     const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
     const row = async (beeId: string) => (await client.request<ListResult>("list", {})).views.find((entry) => entry.bee?.id === beeId)?.bee;
+    const rotationStop = async (beeId: string, generation: number) => {
+      const { rows } = await client.request<AuditTailResult>("audit.tail", { beeId, limit: 500 });
+      const command = rows
+        .flatMap((entry) => entry.kind === "command.enqueued" ? [(entry.payload as { command: CommandRow }).command] : [])
+        .find((queued) => queued.args.reason === "lease_rotated" && queued.targetGeneration === generation);
+      assert.ok(command, "the lease install queued a stop for the busy generation");
+      const history = rows.filter((entry) => (entry.payload as { commandId?: number }).commandId === command.id);
+      return {
+        dueAt: Math.max(command.nextAttemptAt, ...history.map((entry) => (entry.payload as { nextAttemptAt?: number }).nextAttemptAt ?? 0)),
+        executed: history.some((entry) => entry.kind === "command.completed"),
+      };
+    };
+    const assertDueRotationStopWaitsForTurn = async (beeId: string, generation: number) => {
+      await waitFor(async () => (await view(beeId)).view.runtimeState === "running" ? true : null, "daemon saw the held turn start", 30_000);
+      const { dueAt } = await rotationStop(beeId, generation);
+      await waitFor(() => Date.now() > dueAt, "rotation stop is due", 30_000);
+      const later = await client.request<SpawnResult>("spawn", { name: `queued-after-rotation-${generation}`, agent: "stub", cwd: dir });
+      await waitFor(async () => (await view(later.beeId)).view.runtimeState === "idle" ? true : null, "daemon ran a command queued after the due rotation stop", 30_000);
+      assert.equal((await rotationStop(beeId, generation)).executed, false, "the due rotation stop does not run mid-turn");
+    };
     const authFile = ".gemini/antigravity-cli/honeybee-auth.json";
     const tokenFile = ".gemini/antigravity-cli/antigravity-oauth-token";
     const b64 = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8").toString("base64");
@@ -324,6 +345,7 @@ test("leased agy: mail landing in the same tick as lease rotation and mid-turn r
       installGen(2, "gen2", 5_400_000),
     ]);
     await waitFor(() => stubLog(log).some((m) => "permissionPending" in m) ? true : null, "same-tick turn started on gen 1", 30_000);
+    await assertDueRotationStopWaitsForTurn(beeId, gen1);
     assert.equal((await view(beeId)).view.generation, gen1, "same-tick turn was not killed before starting");
     assert.equal((await view(beeId)).view.runtimeState, "running", "runtime stays running through the turn despite pending lease rotation");
     rmSync(holdFile, { force: true });
@@ -343,6 +365,7 @@ test("leased agy: mail landing in the same tick as lease rotation and mid-turn r
     }, "gen 2 revived and entered mid-turn", 60_000);
     const gen2 = (await view(beeId)).view.generation!;
     await installGen(3, "gen3", 7_200_000);
+    await assertDueRotationStopWaitsForTurn(beeId, gen2);
     assert.equal((await view(beeId)).view.generation, gen2, "busy gen 2 stays alive during mid-turn lease rotation");
     assert.equal((await view(beeId)).view.runtimeState, "running");
     rmSync(holdFile, { force: true });
