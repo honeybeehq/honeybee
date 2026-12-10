@@ -1217,6 +1217,44 @@ test("unit.2: scale-to-zero never stops an idle bee with undelivered mail", () =
   }
 });
 
+test("unit.2b: lease_rotated stop with waitForIdle defers for same-tick pending mail, busy turns, and workChildren before stopping", () => {
+  const rig = makeRig();
+  try {
+    spawnIdleBee(rig);
+    // 1. Same-tick mail + lease_rotated stop: stop defers so the mail delivers and its turn completes first.
+    const sent = rig.store.send("bee-1", "same-tick mail").message;
+    rig.store.enqueueCommand("stop", "bee-1", { cause: "stopped_by_system", reason: "lease_rotated", waitForIdle: true });
+    rig.core.step(); // stop defers on pending_mail; deliveryLoop delivers the message
+    assert.deepEqual(rig.driver.deliveredIds, [sent.id], "same-tick mail delivered before rotation stop");
+    assert.equal(rig.store.currentRuntime("bee-1")?.state, "idle");
+    // Simulate the runtime entering its turn, then finishing it.
+    rig.driver.events.push({ beeId: "bee-1", generation: 1, kind: "turn_started" });
+    rig.clock.now += 1_500;
+    rig.core.step(); // observe transitions to running; waitForIdle keeps stop queued
+    assert.equal(rig.store.currentRuntime("bee-1")?.state, "running", "busy turn is not killed by waitForIdle rotation stop");
+
+    // 2. Turn finishes while a background workChild is still alive: stop defers and records runtime.idle_kept.
+    let activeChildren: Array<{ pid: number; command: string }> = [{ pid: 4242, command: "node worker.js" }];
+    rig.driver.workChildren = () => activeChildren;
+    rig.driver.events.push({ beeId: "bee-1", generation: 1, kind: "turn_ended" });
+    rig.core.step(); // idle, but workChildren blocks rotation stop
+    assert.equal(rig.store.currentRuntime("bee-1")?.state, "idle", "workChildren blocks rotation stop");
+    assert.ok(rig.store.auditTail(0, 10_000, "bee-1").some((row) => row.kind === "runtime.idle_kept"));
+
+    // 3. Background child exits and defer window elapses -> stop executes cleanly with lease_rotated.
+    activeChildren = [];
+    rig.clock.now += 1_500;
+    rig.core.step(); // stop executes
+    rig.core.step(); // exited observation drained
+    const rt = rig.store.currentRuntime("bee-1");
+    assert.equal(rt?.state, "stopped");
+    assert.equal(rt?.exitCause, "stopped_by_system");
+    assert.equal(stoppedAudit(rig, "bee-1", 1)?.exitDetail, "lease_rotated");
+  } finally {
+    rig.cleanup();
+  }
+});
+
 test("unit.0h: delivery hydrates bodies only for the selected target", () => {
   const rig = makeRig();
   try {

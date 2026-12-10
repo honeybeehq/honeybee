@@ -6642,6 +6642,31 @@ export class CoreStore {
     });
   }
 
+  deferIdleStop(id: number, nextAttemptAt: number, reason: string): void {
+    this.tx(() => {
+      const command = this.getCommand(id);
+      if (
+        !command ||
+        command.status !== "running" ||
+        command.verb !== "stop" ||
+        command.args.cause !== "stopped_by_system" ||
+        command.args.waitForIdle !== true ||
+        !Number.isFinite(nextAttemptAt) ||
+        nextAttemptAt <= this.now()
+      ) {
+        throw new CommandProtocolError("not a deferrable wait-for-idle stop");
+      }
+      this.db.prepare("UPDATE commands SET status = 'queued', next_attempt_at = ? WHERE id = ?").run(nextAttemptAt, id);
+      this.audit("command.requeued", command.beeId, {
+        commandId: id,
+        attempts: command.attempts,
+        nextAttemptAt,
+        cause: reason,
+        detail: null,
+      });
+    });
+  }
+
   skipBootHangStop(id: number): void {
     this.tx(() => {
       const command = this.getCommand(id);

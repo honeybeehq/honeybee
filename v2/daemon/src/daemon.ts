@@ -8788,7 +8788,7 @@ export class HiveDaemon {
       }
       if (changed) materialChanged = true;
       if (changed && account.harness === "agy" && account.source === "leased") {
-        this.stopIdleAgyRuntimesForLeaseRotation(account.id);
+        this.rotateAgyRuntimesForLease(account.id);
       }
       restored = this.rpcAccountCredentialsRestored({ id: account.id });
     }, conn.ingress === "local_unix");
@@ -8796,14 +8796,14 @@ export class HiveDaemon {
     return { ...installed, account: restored?.account ?? this.mirrorAccount(this.mustStore().getAccount(installed.account.id)!), ...(restored ? { restored } : {}) };
   }
 
-  private stopIdleAgyRuntimesForLeaseRotation(accountId: string): void {
+  private rotateAgyRuntimesForLease(accountId: string): void {
     const store = this.mustStore();
     for (const bee of store.beesOnAccount(accountId)) {
       if (!this.isAgyAgent(bee.agent) || bee.activeMoveId || bee.activeHandoffId) continue;
       const rt = store.currentRuntime(bee.id);
-      if (!rt || rt.state !== "idle" || store.hasPendingStopCommand(bee.id, rt.generation)) continue;
-      store.enqueueCommand("stop", bee.id, { cause: "stopped_by_system", reason: "lease_rotated" });
-      this.log(`runtime.stop bee=${bee.id} gen=${rt.generation} account=${accountId} reason=lease_rotated`);
+      if (!rt || rt.state === "stopped" || store.hasPendingStopCommand(bee.id, rt.generation)) continue;
+      store.enqueueCommand("stop", bee.id, { cause: "stopped_by_system", reason: "lease_rotated", waitForIdle: true });
+      this.log(`runtime.stop bee=${bee.id} gen=${rt.generation} account=${accountId} reason=lease_rotated waitForIdle=1 state=${rt.state}`);
     }
   }
 

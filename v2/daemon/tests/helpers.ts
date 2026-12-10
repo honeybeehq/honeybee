@@ -108,6 +108,7 @@ export class FakeDriver implements RuntimeDriver {
   startErrorRetryable = true;
   /** Every start() call, in order (bee, generation) — how many revives happened. */
   readonly starts: Array<{ beeId: string; generation: number }> = [];
+  workChildren?: RuntimeDriver["workChildren"];
   private nextPid = 100;
   private readonly now: () => number;
 

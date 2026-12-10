@@ -375,6 +375,7 @@ const ACCEPT_POINT_TRANSITIONS: Readonly<Record<AcceptPoint, Partial<Record<Acce
   interrupting: { turn_ended: "open", exited: "open" },
 };
 const QUIET_GLOBAL_CHANGE_PREFIXES = ["account", "rpc.", "cell.retention.", "cell.pressure.", "cell.parked", "cell_op.", "node.capacity", "login_flow.", "template.", "selection_cursor.", "legacy_birth_bound", "auth_interruption.pruned", "champion"];
+const LEASE_ROTATE_DEFER_MS = 1_000;
 
 type StepSnapshot =
   | DaemonStepInputs
@@ -1193,6 +1194,35 @@ export class DaemonCore {
   // scale-to-zero — idle → stop(stopped_by_system) after the idle window
   // -------------------------------------------------------------------------
 
+  /**
+   * Shared idle-stop guards used by both scale-to-zero (`idle_window`) and
+   * deferred lease-rotation stops (`lease_rotated`): an idle runtime must not
+   * be stopped while mail is waiting, a delivery confirmation is in flight, a
+   * rate-limited turn is held, a reconnect/move/handoff is active, or
+   * background work children are still running.
+   */
+  private idleStopGuard(
+    rt: Pick<RuntimeRow, "beeId" | "generation" | "state">,
+    pendingCount: number,
+    opts: { checkPendingStop?: boolean } = {},
+  ): { reason: string; workChildren?: ReadonlyArray<{ pid: number; command: string }> } | null {
+    if (rt.state !== "idle") return { reason: `state_${rt.state}` };
+    if (pendingCount > 0) return { reason: "pending_mail" };
+    if (this.store.listDeliveryConfirmationIntents(rt.beeId).some((row) => row.generation === rt.generation)) {
+      return { reason: "delivery_confirmation_pending" };
+    }
+    if (this.store.heldRateLimitedTurn(rt.beeId)) return { reason: "held_rate_limited_turn" };
+    if (this.store.hasPendingReconnect(rt.beeId, rt.generation)) return { reason: "pending_reconnect" };
+    if (this.store.activeMoveOf(rt.beeId)) return { reason: "active_move" };
+    if (this.store.activeHandoffOf(rt.beeId)) return { reason: "active_handoff" };
+    if (opts.checkPendingStop && this.store.hasPendingStopCommand(rt.beeId, rt.generation)) {
+      return { reason: "pending_stop" };
+    }
+    const kept = this.driver.workChildren?.(rt.beeId, rt.generation, mcpHelperCommands(this.store.getBee(rt.beeId)?.args)) ?? null;
+    if (kept && kept.length > 0) return { reason: "work_children", workChildren: kept };
+    return null;
+  }
+
   private scaleToZeroPolicy(work: readonly DaemonWorkRow[]): void {
     const window = this.policy.idleWindowSteps;
     if (window == null) return;
@@ -1202,16 +1232,12 @@ export class DaemonCore {
       if (now - rt.updatedAt <= window) { this.scheduleBee(rt.beeId, rt.updatedAt + window + 1); continue; }
       // Pending mail means the delivery loop is about to use this runtime —
       // stopping it now would only bounce through revive-on-message.
-      if (pending.length > 0) continue;
-      if (this.store.heldRateLimitedTurn(rt.beeId)) continue;
-      if (this.store.hasPendingReconnect(rt.beeId, rt.generation)) continue;
-      if (this.store.activeMoveOf(rt.beeId)) continue;
-      if (this.store.activeHandoffOf(rt.beeId)) continue;
-      if (this.store.hasPendingStopCommand(rt.beeId, rt.generation)) continue;
-      const kept = this.driver.workChildren?.(rt.beeId, rt.generation, mcpHelperCommands(this.store.getBee(rt.beeId)?.args)) ?? null;
-      if (kept && kept.length > 0) {
-        this.noteIdleKept(rt.beeId, rt.generation, kept);
-        this.scheduleBee(rt.beeId, now + window + 1);
+      const blocked = this.idleStopGuard(rt, pending.length, { checkPendingStop: true });
+      if (blocked) {
+        if (blocked.workChildren) {
+          this.noteIdleKept(rt.beeId, rt.generation, blocked.workChildren);
+          this.scheduleBee(rt.beeId, now + window + 1);
+        }
         continue;
       }
       this.idleKept.delete(rt.beeId);
@@ -1406,6 +1432,15 @@ export class DaemonCore {
           if (rt.state !== "booting") { this.store.skipBootHangStop(cmd.id); return false; }
           const deadline = this.bootHangDeadline(rt);
           if (this.now() <= deadline) { this.store.deferBootHangStop(cmd.id, deadline + 1); return false; }
+        }
+        if (cmd.args.cause === "stopped_by_system" && cmd.args.reason === "lease_rotated") {
+          const blocked = this.idleStopGuard(rt, this.store.undeliveredMessages(cmd.beeId).length);
+          if (blocked) {
+            if (blocked.workChildren) this.noteIdleKept(rt.beeId, rt.generation, blocked.workChildren);
+            this.store.deferIdleStop(cmd.id, this.now() + LEASE_ROTATE_DEFER_MS, blocked.reason);
+            return false;
+          }
+          this.idleKept.delete(rt.beeId);
         }
         const { hadProcess } = this.driver.stop(cmd.beeId, gen, cause);
         if (!hadProcess) {

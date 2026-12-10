@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { composeSpawn } from "../src/daemon.ts";
@@ -266,6 +266,92 @@ test("leased agy: installing rotated lease material stops idle agy runtimes clea
     }, "revived generation resumed after lease rotation", 60_000);
     const resume = stubLog(log).find((m) => m.method === "session/resume");
     assert.equal((resume?.params as Record<string, unknown> | undefined)?.sessionId, sessionId);
+  } finally {
+    await daemon?.stop();
+    cleanup();
+  }
+});
+
+test("leased agy: mail landing in the same tick as lease rotation and mid-turn rotations both let the turn finish before restarting", { timeout: 180_000 }, async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  const log = join(dir, "agy-stub.ndjson");
+  const agents = { agy: { ...BUILTIN_AGENTS.agy!, command: wrapper(dir), env: { AGY_CLI_DISABLE_AUTO_UPDATE: "1", AGY_STUB_LOG: log } } };
+  const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as { agents?: Record<string, unknown> };
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ ...config, agents: { ...config.agents, ...agents } }));
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir, { env: { HIVE_GATEWAYS_DISABLE: "1" } });
+    const client = await daemon.client();
+    const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
+    const row = async (beeId: string) => (await client.request<ListResult>("list", {})).views.find((entry) => entry.bee?.id === beeId)?.bee;
+    const authFile = ".gemini/antigravity-cli/honeybee-auth.json";
+    const tokenFile = ".gemini/antigravity-cli/antigravity-oauth-token";
+    const b64 = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8").toString("base64");
+    const baseLease = {
+      id: "agy-shared-race",
+      harness: "agy",
+      label: "shared-race",
+      shareId: "share-agy-rotate2",
+      authorityNodeId: "authority-node",
+      epoch: 1,
+    };
+    const installGen = async (generation: number, suffix: string, ttlMs: number) =>
+      client.request<{ account: { id: string; homePath: string } }>("account.lease.install", {
+        ...baseLease,
+        generation,
+        expiresAt: Math.floor((Date.now() + ttlMs) / 1000),
+        files: [
+          { homeRelPath: authFile, contentB64: b64({ method: "oauth-personal" }), mode: 0o600 },
+          { homeRelPath: tokenFile, contentB64: b64({ access_token: `leased-token-${suffix}`, token_type: "Bearer", refresh_token: "", expiry: new Date(Date.now() + ttlMs).toISOString() }), mode: 0o600 },
+        ],
+      });
+
+    const installed1 = await installGen(1, "gen1", 3_600_000);
+    const holdFile = join(installed1.account.homePath, "agy-stub-hold-permission");
+    const { beeId } = await client.request<SpawnResult>("spawn", {
+      name: "agy-leased-race", agent: "agy", cwd: dir, account: installed1.account.id,
+      args: ["--dangerously-skip-permissions", "acp"],
+    });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "leased agy booted to idle", 60_000);
+    const gen1 = (await view(beeId)).view.generation!;
+    const sessionId = (await view(beeId)).bee?.providerSessionId;
+    assert.ok(sessionId);
+
+    // 1. Same-tick mail + lease install while idle: the turn must survive and complete on gen 1 before stopping.
+    writeFileSync(holdFile, "hold");
+    await Promise.all([
+      client.request("send", { beeId, body: "SLOW-PERMISSION same-tick" }),
+      installGen(2, "gen2", 5_400_000),
+    ]);
+    await waitFor(() => stubLog(log).some((m) => "permissionPending" in m) ? true : null, "same-tick turn started on gen 1", 30_000);
+    assert.equal((await view(beeId)).view.generation, gen1, "same-tick turn was not killed before starting");
+    assert.equal((await view(beeId)).view.runtimeState, "running", "runtime stays running through the turn despite pending lease rotation");
+    rmSync(holdFile, { force: true });
+    await waitFor(async () => (await row(beeId))?.turns === 1 ? true : null, "same-tick turn survived and completed", 30_000);
+    await waitFor(async () => {
+      const current = await view(beeId);
+      return current.view.runtimeState === "stopped" && current.runtime?.exitCause === "stopped_by_system" ? true : null;
+    }, "gen 1 stopped cleanly after same-tick turn ended", 30_000);
+
+    // 2. Next mail revives gen 2; rotating the lease MID-TURN lets the busy turn finish before stopping gen 2.
+    writeFileSync(holdFile, "hold");
+    await client.request("send", { beeId, body: "SLOW-PERMISSION mid-turn" });
+    await waitFor(async () => {
+      const current = await view(beeId);
+      return current.view.generation! > gen1 && current.view.runtimeState === "running"
+        && stubLog(log).filter((m) => "permissionPending" in m).length >= 2 ? true : null;
+    }, "gen 2 revived and entered mid-turn", 60_000);
+    const gen2 = (await view(beeId)).view.generation!;
+    await installGen(3, "gen3", 7_200_000);
+    assert.equal((await view(beeId)).view.generation, gen2, "busy gen 2 stays alive during mid-turn lease rotation");
+    assert.equal((await view(beeId)).view.runtimeState, "running");
+    rmSync(holdFile, { force: true });
+    await waitFor(async () => (await row(beeId))?.turns === 2 ? true : null, "mid-turn gen 2 turn completed", 30_000);
+    await waitFor(async () => {
+      const current = await view(beeId);
+      return current.view.generation === gen2 && current.view.runtimeState === "stopped" && current.runtime?.exitCause === "stopped_by_system" ? true : null;
+    }, "gen 2 stopped cleanly after its in-flight turn finished", 30_000);
+    assert.equal((await view(beeId)).bee?.providerSessionId, sessionId);
   } finally {
     await daemon?.stop();
     cleanup();
