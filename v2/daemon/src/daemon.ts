@@ -8780,14 +8780,31 @@ export class HiveDaemon {
     if (!seen.has(codec.primaryFile)) throw invalid();
     if (params.limits !== undefined && !validLeaseLimits(params.limits, Date.now())) throw new RpcError("invalid_request", "Lease limits require fetchedAt (epoch ms, not in the future), an optional plan, and fiveHour/weekly/fableWeekly windows of {usedPercent, resetsAt?, windowMinutes?}.");
     let restored: AccountCredentialsRestoredResult | undefined;
-    const installed = await this.mustAccounts().installLease(params as unknown as AccountLeaseInstallParams, (account, tokenCheck) => {
+    let materialChanged = false;
+    const installed = await this.mustAccounts().installLease(params as unknown as AccountLeaseInstallParams, (account, tokenCheck, changed) => {
       if (tokenCheck?.result === "revoked") {
         if (this.mustStore().setAccountStatus(account.id, "auth_needed", `lease token check: ${tokenCheck.detail ?? "provider refused the shipped token"}`).applied) this.log(`account.auth_needed account=${account.id} by=lease_token_check`);
         return;
       }
+      if (changed) materialChanged = true;
+      if (changed && account.harness === "agy" && account.source === "leased") {
+        this.stopIdleAgyRuntimesForLeaseRotation(account.id);
+      }
       restored = this.rpcAccountCredentialsRestored({ id: account.id });
     }, conn.ingress === "local_unix");
+    if (materialChanged || restored) this.requestTick();
     return { ...installed, account: restored?.account ?? this.mirrorAccount(this.mustStore().getAccount(installed.account.id)!), ...(restored ? { restored } : {}) };
+  }
+
+  private stopIdleAgyRuntimesForLeaseRotation(accountId: string): void {
+    const store = this.mustStore();
+    for (const bee of store.beesOnAccount(accountId)) {
+      if (!this.isAgyAgent(bee.agent) || bee.activeMoveId || bee.activeHandoffId) continue;
+      const rt = store.currentRuntime(bee.id);
+      if (!rt || rt.state !== "idle" || store.hasPendingStopCommand(bee.id, rt.generation)) continue;
+      store.enqueueCommand("stop", bee.id, { cause: "stopped_by_system", reason: "lease_rotated" });
+      this.log(`runtime.stop bee=${bee.id} gen=${rt.generation} account=${accountId} reason=lease_rotated`);
+    }
   }
 
   private rpcAccountLeaseRemove(params: Record<string, unknown>): Promise<AccountLeaseRemoveResult> {

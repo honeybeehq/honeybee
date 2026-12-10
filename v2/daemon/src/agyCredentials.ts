@@ -6,7 +6,8 @@ import { AGY_AUTH_FILE, AGY_OAUTH_TOKEN_FILE } from "../../core/src/index.ts";
 import { atomicWriteFileSync } from "./homeDefaults.ts";
 import { ACCOUNT_LABEL_MAX } from "./protocol.ts";
 
-export const AGY_MIN_SHIP_TTL_MS = 10 * 60_000;
+export const AGY_MIN_SHIP_TTL_MS = 20 * 60_000;
+export const AGY_EXPIRY_BUFFER_MS = 5 * 60_000;
 export const AGY_GENERATION_FILE = ".agy-generation.json";
 export const AGY_LEGACY_MARKER = `${JSON.stringify({ method: "oauth-personal" }, null, 2)}\n`;
 
@@ -122,6 +123,26 @@ export function advanceAgyGeneration(vaultDir: string, revision: string): AgyGen
 
 export type AgyRefreshRun = (env: Record<string, string>) => Promise<"signed_in" | "signed_out" | "unavailable">;
 
+function preserveAgyRefreshToken(inputRaw: string, nextRaw: string): string {
+  const inputToken = parseAgyOauthToken(inputRaw);
+  if (!inputToken?.refreshToken) return nextRaw;
+  const nextToken = parseAgyOauthToken(nextRaw);
+  if (!nextToken || nextToken.refreshToken) return nextRaw;
+  try {
+    const inputDoc = JSON.parse(inputRaw) as Record<string, unknown>;
+    const nextDoc = JSON.parse(nextRaw) as Record<string, unknown>;
+    const nextObj = tokenObject(nextDoc);
+    if (!nextObj) return nextRaw;
+    const inputObj = tokenObject(inputDoc);
+    const inputKey = inputObj ? REFRESH_KEYS.find((key) => typeof inputObj[key] === "string" && (inputObj[key] as string).length > 0) : undefined;
+    const nextKey = REFRESH_KEYS.find((key) => key in nextObj) ?? inputKey ?? "refresh_token";
+    nextObj[nextKey] = inputToken.refreshToken;
+    return `${JSON.stringify(nextDoc)}\n`;
+  } catch {
+    return nextRaw;
+  }
+}
+
 export async function refreshAgyOauthToken(raw: string, run: AgyRefreshRun, extraEnv: (home: string) => Record<string, string>, now: () => number): Promise<{ outcome: "refreshed"; raw: string } | { outcome: "signed_out" | "unavailable" }> {
   const home = mkdtempSync(join(tmpdir(), "hb-agy-refresh-"));
   try {
@@ -132,7 +153,8 @@ export async function refreshAgyOauthToken(raw: string, run: AgyRefreshRun, extr
     if (result !== "signed_in") return { outcome: result };
     const next = readFileSync(path, "utf8");
     const token = parseAgyOauthToken(next);
-    return token && token.expiresAt > now() ? { outcome: "refreshed", raw: next } : { outcome: "unavailable" };
+    if (!token || token.expiresAt - now() <= AGY_MIN_SHIP_TTL_MS) return { outcome: "unavailable" };
+    return { outcome: "refreshed", raw: preserveAgyRefreshToken(raw, next) };
   } catch {
     return { outcome: "unavailable" };
   } finally {

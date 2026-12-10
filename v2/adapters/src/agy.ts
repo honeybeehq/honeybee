@@ -203,15 +203,24 @@ export function agyReplyErrorSignals(reply: string): AdapterSignal[] | null {
   const text = reply.trim();
   if (text.length === 0 || text.length > AGY_REPLY_ERROR_MAX_CHARS) return null;
   const match = AGY_REPLY_ERROR_ENVELOPE.exec(text);
-  if (!match || !AGY_REPLY_ERROR_STATUSES.has(match[1]!)) return null;
-  const status = match[1]!;
-  const errorCode = Number(match[2]);
-  const detail = text.slice(0, 500);
-  if (status === "RESOURCE_EXHAUSTED" || errorCode === 429) {
-    return agyRateLimited({ reason: "rate_limited", stopReason: "end_turn", errorCode, detail: `matched reply error ${status} (code ${errorCode}): ${match[3]!.trim()}`.slice(0, 500) });
+  if (match && AGY_REPLY_ERROR_STATUSES.has(match[1]!)) {
+    const status = match[1]!;
+    const errorCode = Number(match[2]);
+    const detail = text.slice(0, 500);
+    if (status === "RESOURCE_EXHAUSTED" || errorCode === 429) {
+      return agyRateLimited({ reason: "rate_limited", stopReason: "end_turn", errorCode, detail: `matched reply error ${status} (code ${errorCode}): ${match[3]!.trim()}`.slice(0, 500) });
+    }
+    const auth: AdapterSignal[] = status === "UNAUTHENTICATED" || isAuthNeededMessage(text) ? [{ kind: "flag", flag: "auth_needed", action: "set", detail }] : [];
+    return [...auth, { kind: "turn_ended", stop: { reason: "provider_error", stopReason: "end_turn", errorCode, detail } }];
   }
-  const auth: AdapterSignal[] = status === "UNAUTHENTICATED" || isAuthNeededMessage(text) ? [{ kind: "flag", flag: "auth_needed", action: "set", detail }] : [];
-  return [...auth, { kind: "turn_ended", stop: { reason: "provider_error", stopReason: "end_turn", errorCode, detail } }];
+  if (/^(?:\u26a0\ufe0f?[ \t]*|agent executor error:)/u.test(text) && isAuthNeededMessage(text)) {
+    const detail = text.slice(0, 500);
+    return [
+      { kind: "flag", flag: "auth_needed", action: "set", detail },
+      { kind: "turn_ended", stop: { reason: "provider_error", stopReason: "end_turn", detail } },
+    ];
+  }
+  return null;
 }
 
 export function agyPromptEndSignals(row: Record<string, unknown>): AdapterSignal[] {

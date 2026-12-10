@@ -585,6 +585,69 @@ test("flows.agy-oauth: agy acp --login output requests a code; the token landing
   }
 });
 
+test("flows.agy-oauth.apy142: login keeps refresh_token in home + vault, and mintLease at 15m refreshes via stand-in agy while preserving refresh_token", async () => {
+  const r = rig({ agents: fakeAgyAgent({ FAKE_AGY_EXPECT: SENTINEL_CODE }) });
+  const prevGemini = process.env.GEMINI_API_KEY;
+  try {
+    const tokenFile = ".gemini/antigravity-cli/antigravity-oauth-token";
+    const refreshStub = join(r.dir, "fake-agy-refresher");
+    const envCapture = join(r.dir, "refresher-env.json");
+    writeFileSync(
+      refreshStub,
+      `#!${process.execPath}
+const { writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+writeFileSync(${JSON.stringify(envCapture)}, JSON.stringify({ GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null }));
+// Write a refreshed access token that omits refresh_token; Honeybee must preserve the original grant.
+const path = join(process.env.HOME, ${JSON.stringify(tokenFile)});
+writeFileSync(path, JSON.stringify({ access_token: "fresh-agy-access", token_type: "Bearer", expiry: new Date(Date.now() + 3600000).toISOString() }));
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+    const { accounts, flows } = services(r);
+    // Replace agySignInCheck by constructing an AccountsService wired to our stand-in agy binary.
+    const acct = account(r, "agy", "lease-refresh");
+    const { flow } = await flows.start(acct);
+    await waitFor(() => r.store.getLoginFlow(flow.id)?.phase === "waiting_input" ? true : null, "agy authorization code prompt", 5000, 20);
+    await flows.submit(flow.id, { code: SENTINEL_CODE });
+    await waitFor(() => {
+      flows.tick();
+      return r.store.getLoginFlow(flow.id)?.phase === "succeeded" ? true : null;
+    }, "agy credential landing", 5000, 20);
+
+    const homeStored = JSON.parse(readFileSync(join(acct.homePath, tokenFile), "utf8")) as Record<string, unknown>;
+    const vaultStored = JSON.parse(readFileSync(join(r.vault, "agy", acct.id, tokenFile), "utf8")) as Record<string, unknown>;
+    assert.equal(homeStored.refresh_token, "fake-agy-refresh", "home keeps refresh_token after login");
+    assert.equal(vaultStored.refresh_token, "fake-agy-refresh", "vault keeps refresh_token after login");
+
+    // Advance the stored token to 15 minutes remaining (below 20m ship floor) in both home and vault.
+    const nearExpiry = JSON.stringify({ ...homeStored, expiry: new Date(Date.now() + 15 * 60_000).toISOString() });
+    writeFileSync(join(acct.homePath, tokenFile), nearExpiry, { mode: 0o600 });
+    writeFileSync(join(r.vault, "agy", acct.id, tokenFile), nearExpiry, { mode: 0o600 });
+
+    process.env.GEMINI_API_KEY = "AIza-SHOULD-BE-SCRUBBED";
+    const leaseSvc = new AccountsService({
+      store: r.store,
+      cfg: { ...r.cfg, agents: { ...r.cfg.agents, agy: { ...r.cfg.agents.agy!, command: refreshStub } } },
+      log: (op) => r.log.push(op),
+      now: Date.now,
+    });
+    const lease = await leaseSvc.mintLease(r.store.getAccount(acct.id)!);
+    const shipped = JSON.parse(Buffer.from(lease.files[1]!.contentB64, "base64").toString("utf8")) as Record<string, unknown>;
+    assert.equal(shipped.access_token, "fresh-agy-access", "near-expiry token refreshed via stand-in agy");
+    assert.equal(shipped.refresh_token, "", "leased token blanks refresh_token");
+    assert.equal(JSON.parse(readFileSync(envCapture, "utf8")).GEMINI_API_KEY, "", "competing GEMINI_API_KEY scrubbed");
+    assert.equal(JSON.parse(readFileSync(join(acct.homePath, tokenFile), "utf8")).refresh_token, "fake-agy-refresh", "home preserved refresh_token");
+    assert.equal(JSON.parse(readFileSync(join(r.vault, "agy", acct.id, tokenFile), "utf8")).refresh_token, "fake-agy-refresh", "vault preserved refresh_token");
+    assert.equal(accounts.credentialState(r.store.getAccount(acct.id)!), "present");
+  } finally {
+    if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGemini;
+    r.cleanup();
+  }
+});
+
 test("flows.muse-device: `muse login` output → url + user code → waiting_device under the isolated XDG pair; the auth.json landing completes the flow", async () => {
   const r = rig({ agents: fakeMuseAgent({ FAKE_MUSE_APPROVE_MS: "400" }) });
   try {

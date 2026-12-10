@@ -154,7 +154,7 @@ export function agyVersionSupportsUsage(version: readonly [number, number, numbe
   return true;
 }
 
-interface RunResult {
+export interface AgyRunResult {
   code: number | null;
   signal: NodeJS.Signals | null;
   stdout: string;
@@ -184,7 +184,7 @@ function killGroup(child: ChildProcess): void {
  * run settles on the child's exit (plus a short drain for its output), never
  * on its pipes closing, which a surviving descendant could hold open forever.
  */
-function run(path: string, args: readonly string[], env: Record<string, string>, timeoutMs: number): Promise<RunResult> {
+export function runAgyProcess(path: string, args: readonly string[], env: Record<string, string>, timeoutMs: number): Promise<AgyRunResult> {
   return new Promise((resolvePromise) => {
     let stdout = "";
     let stderr = "";
@@ -193,7 +193,7 @@ function run(path: string, args: readonly string[], env: Record<string, string>,
     let drain: NodeJS.Timeout | undefined;
     let ceiling: NodeJS.Timeout | undefined;
     const child = spawn(path, [...args], { cwd: tmpdir(), env, stdio: ["ignore", "pipe", "pipe"], detached: true });
-    const finish = (result: Omit<RunResult, "stdout" | "stderr" | "timedOut">): void => {
+    const finish = (result: Omit<AgyRunResult, "stdout" | "stderr" | "timedOut">): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -242,7 +242,7 @@ export function defaultAgyUsageProbe(command: string, timeoutMs: number): AgyUsa
     const startedAt = Date.now();
     let versionLine = versions.get(identity);
     if (versionLine === undefined) {
-      const answered = await run(resolved, ["--version"], childEnv, Math.min(VERSION_TIMEOUT_MS, timeoutMs));
+      const answered = await runAgyProcess(resolved, ["--version"], childEnv, Math.min(VERSION_TIMEOUT_MS, timeoutMs));
       versionLine = answered.code === 0 ? answered.stdout.split("\n").map((line) => line.trim()).find(Boolean)?.slice(0, 120) ?? null : null;
       // A timed-out or failed version check is not cached: it may be transient.
       if (answered.code === 0) versions.set(identity, versionLine);
@@ -255,7 +255,7 @@ export function defaultAgyUsageProbe(command: string, timeoutMs: number): AgyUsa
     }
     // The version check spends from the same budget the caller bounds the whole probe with.
     const budgetMs = Math.max(1_000, timeoutMs - (Date.now() - startedAt));
-    const result = await run(resolved, AGY_USAGE_ARGS, childEnv, budgetMs);
+    const result = await runAgyProcess(resolved, AGY_USAGE_ARGS, childEnv, budgetMs);
     if (result.spawnError) return unreadable("provider_error", `agy /usage probe could not start (${result.spawnError.code ?? "error"})`);
     if (result.timedOut) return unreadable("timeout", `agy /usage probe timed out after ${timeoutMs}ms`);
     if (result.code !== 0) {

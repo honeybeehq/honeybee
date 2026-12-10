@@ -185,3 +185,89 @@ test("a live agy ACP bee maps tools, permission requests and usage, interrupts, 
     cleanup();
   }
 });
+
+test("leased agy: installing rotated lease material stops idle agy runtimes cleanly and revives with session/resume on next mail", { timeout: 180_000 }, async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  const log = join(dir, "agy-stub.ndjson");
+  const agents = { agy: { ...BUILTIN_AGENTS.agy!, command: wrapper(dir), env: { AGY_CLI_DISABLE_AUTO_UPDATE: "1", AGY_STUB_LOG: log } } };
+  const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as { agents?: Record<string, unknown> };
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ ...config, agents: { ...config.agents, ...agents } }));
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir, { env: { HIVE_GATEWAYS_DISABLE: "1" } });
+    const client = await daemon.client();
+    const view = async (beeId: string) => client.request<ViewResult>("view", { beeId });
+    const authFile = ".gemini/antigravity-cli/honeybee-auth.json";
+    const tokenFile = ".gemini/antigravity-cli/antigravity-oauth-token";
+    const b64 = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8").toString("base64");
+    const baseLease = {
+      id: "agy-shared",
+      harness: "agy",
+      label: "shared",
+      shareId: "share-agy-rotate1",
+      authorityNodeId: "authority-node",
+      epoch: 1,
+    };
+    const token1 = { access_token: "leased-token-gen1", token_type: "Bearer", refresh_token: "", expiry: new Date(Date.now() + 3_600_000).toISOString() };
+    const installed1 = await client.request<{ account: { id: string } }>("account.lease.install", {
+      ...baseLease,
+      generation: 1,
+      expiresAt: Math.floor((Date.now() + 3_600_000) / 1000),
+      files: [
+        { homeRelPath: authFile, contentB64: b64({ method: "oauth-personal" }), mode: 0o600 },
+        { homeRelPath: tokenFile, contentB64: b64(token1), mode: 0o600 },
+      ],
+    });
+    const { beeId } = await client.request<SpawnResult>("spawn", {
+      name: "agy-leased-bee", agent: "agy", cwd: dir, account: installed1.account.id,
+      args: ["--dangerously-skip-permissions", "acp"],
+    });
+    await waitFor(async () => (await view(beeId)).view.runtimeState === "idle" ? true : null, "leased agy booted to idle", 60_000);
+    const gen1 = (await view(beeId)).view.generation!;
+    const sessionId = (await view(beeId)).bee?.providerSessionId;
+    assert.ok(sessionId);
+
+    // Re-installing identical token bytes with an extended lease window keeps the idle runtime alive.
+    await client.request("account.lease.install", {
+      ...baseLease,
+      generation: 1,
+      expiresAt: Math.floor((Date.now() + 4_000_000) / 1000),
+      files: [
+        { homeRelPath: authFile, contentB64: b64({ method: "oauth-personal" }), mode: 0o600 },
+        { homeRelPath: tokenFile, contentB64: b64(token1), mode: 0o600 },
+      ],
+    });
+    assert.equal((await view(beeId)).view.runtimeState, "idle");
+    assert.equal((await view(beeId)).view.generation, gen1);
+
+    // Installing new rotated token bytes stops the idle agy runtime cleanly.
+    const token2 = { access_token: "leased-token-gen2", token_type: "Bearer", refresh_token: "", expiry: new Date(Date.now() + 7_200_000).toISOString() };
+    await client.request("account.lease.install", {
+      ...baseLease,
+      generation: 2,
+      expiresAt: Math.floor((Date.now() + 7_200_000) / 1000),
+      files: [
+        { homeRelPath: authFile, contentB64: b64({ method: "oauth-personal" }), mode: 0o600 },
+        { homeRelPath: tokenFile, contentB64: b64(token2), mode: 0o600 },
+      ],
+    });
+    await waitFor(async () => {
+      const current = await view(beeId);
+      return current.view.runtimeState === "stopped" && current.runtime?.exitCause === "stopped_by_system" ? true : null;
+    }, "idle agy runtime stopped after lease rotation", 30_000);
+
+    // Sending mail revives into generation 2 with session/resume.
+    await client.request("send", { beeId, body: "after lease rotation" });
+    await waitFor(async () => {
+      const current = await view(beeId);
+      return current.view.generation! > gen1 && current.view.runtimeState === "idle"
+        && stubLog(log).some((m) => m.method === "session/prompt" && JSON.stringify(m.params).includes("after lease rotation"))
+        ? true : null;
+    }, "revived generation resumed after lease rotation", 60_000);
+    const resume = stubLog(log).find((m) => m.method === "session/resume");
+    assert.equal((resume?.params as Record<string, unknown> | undefined)?.sessionId, sessionId);
+  } finally {
+    await daemon?.stop();
+    cleanup();
+  }
+});

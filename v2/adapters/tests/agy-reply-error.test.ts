@@ -36,6 +36,22 @@ test("agy reply error: an envelope for a limit is rate_limited and one for sign-
   assert.equal(agyReplyErrorSignals("⚠️ INTERNAL (code 500): An internal error has occurred.")?.length, 1);
 });
 
+test("agy reply error: expired leased OAuth agent executor error flags auth_needed instead of clearing it", () => {
+  const realExpired = "⚠ agent executor error: generating and executing: request failed: Post \"https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent\": oauth2: token expired and refresh token is not set";
+  const signals = turn([realExpired]);
+  assert.deepEqual(signals, [
+    { kind: "flag", flag: "auth_needed", action: "set", detail: realExpired },
+    { kind: "turn_ended", stop: { reason: "provider_error", stopReason: "end_turn", detail: realExpired } },
+  ]);
+  const bareExecutor = "agent executor error: generating and executing: oauth2: token expired and refresh token is not set";
+  assert.deepEqual(agyReplyErrorSignals(bareExecutor), [
+    { kind: "flag", flag: "auth_needed", action: "set", detail: bareExecutor },
+    { kind: "turn_ended", stop: { reason: "provider_error", stopReason: "end_turn", detail: bareExecutor } },
+  ]);
+  const quoted = `Earlier I saw: ${realExpired}`;
+  assert.equal(agyReplyErrorSignals(quoted), null, "prose quoting the error is not reclassified");
+});
+
 test("agy reply error: ordinary prose, including prose that quotes the error, ends the turn normally", () => {
   const prose = [
     "Hello! How can I help you today?",

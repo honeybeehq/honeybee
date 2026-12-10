@@ -113,7 +113,7 @@ import type { ResolvedNodeConfig } from "./config.ts";
 import { readClaudeKeychain, readClaudeKeychainState, writeClaudeKeychainEntry, claudeKeychainService, removeClaudeKeychainEntry, type KeychainRemover, type KeychainState, type KeychainStateReader, type KeychainReader, type KeychainWriter } from "./keychain.ts";
 import { atomicWriteFileSync } from "./homeDefaults.ts";
 import { withClaudeRefreshLock } from "./claudeRefreshLock.ts";
-import { AGY_LEGACY_MARKER, AGY_MIN_SHIP_TTL_MS, advanceAgyGeneration, repairAgyMarker, parseAgyOauthEmail, parseAgyOauthToken, refreshAgyOauthToken, type AgyGeneration } from "./agyCredentials.ts";
+import { AGY_EXPIRY_BUFFER_MS, AGY_LEGACY_MARKER, AGY_MIN_SHIP_TTL_MS, advanceAgyGeneration, repairAgyMarker, parseAgyOauthEmail, parseAgyOauthToken, refreshAgyOauthToken, type AgyGeneration, type AgyOauthToken } from "./agyCredentials.ts";
 import { serviceAccountKey } from "./login/agyKey.ts";
 import { createLeaseMaterialCodecs, hasRefreshGrant, type LeaseMaterialCodec } from "./leaseMaterial.ts";
 import { LEASE_FENCE_FIELDS, RpcError, type AccountLeaseExportResult, type AccountLeaseInstallParams, type AccountLeaseInstallResult, type AccountLeaseLimits, type AccountLeaseTokenCheck, type AccountLeaseRemoveResult, type AccountLeaseRemoveParams } from "./protocol.ts";
@@ -124,7 +124,7 @@ import {
   type ProviderLimitsHttp,
   ProviderHttpError,
 } from "./providerLimits.ts";
-import { defaultAgyUsageProbe, type AgyUsageProbe } from "./agyLimits.ts";
+import { defaultAgyUsageProbe, runAgyProcess, type AgyUsageProbe } from "./agyLimits.ts";
 import {
   cursorIdentityVerdict,
   cursorLoginDocument,
@@ -684,15 +684,19 @@ export type AgySignInCheck = (env: Record<string, string>) => Promise<AgySignInR
 
 export function defaultAgySignInCheck(command: string, timeoutMs: number): AgySignInCheck {
   return async (env) => {
-    const childEnv = { ...(process.env as Record<string, string>), ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+    const childEnv: Record<string, string> = {
+      ...(process.env as Record<string, string>),
+      ...AGY_COMPETING_AUTH_ENV_SCRUB,
+      ...env,
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+    };
     const resolved = resolveExecutable(command, { env: childEnv })?.path ?? command;
-    try {
-      await execFileP(resolved, ["models"], { cwd: tmpdir(), env: childEnv, timeout: Math.max(timeoutMs, 30_000), maxBuffer: 1 << 20 });
-      return "signed_in";
-    } catch (error) {
-      const output = `${(error as { stdout?: unknown }).stdout ?? ""}\n${(error as { stderr?: unknown }).stderr ?? ""}`;
-      return /\bsign in\b|not logged in|not signed in|unauthenticated|invalid_grant/i.test(output) ? "signed_out" : "unavailable";
-    }
+    const result = await runAgyProcess(resolved, ["models"], childEnv, Math.max(timeoutMs, 30_000));
+    if (!result.spawnError && !result.timedOut && result.code === 0) return "signed_in";
+    if (result.spawnError || result.timedOut) return "unavailable";
+    const output = `${result.stdout}\n${result.stderr}`;
+    return /\bsign in\b|not logged in|not signed in|unauthenticated|invalid_grant/i.test(output) ? "signed_out" : "unavailable";
   };
 }
 
@@ -1745,7 +1749,7 @@ export class AccountsService {
     });
   }
 
-  installLease(input: AccountLeaseInstallParams, onInstalled: (account: AccountRow, tokenCheck?: AccountLeaseTokenCheck) => void = () => {}, localIngress = true): Promise<Omit<AccountLeaseInstallResult, "account" | "restored"> & { account: AccountRow }> {
+  installLease(input: AccountLeaseInstallParams, onInstalled: (account: AccountRow, tokenCheck?: AccountLeaseTokenCheck, materialChanged?: boolean) => void = () => {}, localIngress = true): Promise<Omit<AccountLeaseInstallResult, "account" | "restored"> & { account: AccountRow }> {
     const explicit = input.adopt === "explicit";
     const forwarded = LEASE_FENCE_FIELDS.some(key => input[key] !== undefined);
     if (forwarded) {
@@ -1844,19 +1848,20 @@ export class AccountsService {
           const tokenCheck = lostLogin ? await this.reinstallTokenCheck(input, codec) : undefined;
           const checked = tokenCheck ? { tokenCheck } : {};
           if (adopted && !explicit && target.status !== "auth_needed" && state.status === "present" && this.validPrimaryCredential(target.harness, codec.primaryFile, state.raw)) throw new RpcError("account_adopt_refused", "The native account has a Keychain credential; it cannot be adopted.");
+          const filesUnchanged = input.files.every(file => {
+            const raw = JSON.stringify(JSON.parse(Buffer.from(file.contentB64, "base64").toString("utf8")));
+            return readIfFile(this.leaseFilePath(target.homePath, file.homeRelPath)) === raw
+              && readIfFile(this.leaseFilePath(this.vaultDirOf(target), file.homeRelPath)) === raw;
+          });
           const unchanged = target.source === "leased" && JSON.stringify(knownAccountLease(target)) === JSON.stringify(origin)
-            && input.files.every(file => {
-              const raw = JSON.stringify(JSON.parse(Buffer.from(file.contentB64, "base64").toString("utf8")));
-              return readIfFile(this.leaseFilePath(target.homePath, file.homeRelPath)) === raw
-                && readIfFile(this.leaseFilePath(this.vaultDirOf(target), file.homeRelPath)) === raw;
-            })
+            && filesUnchanged
             && (!codec.keychain || state.status === "unavailable" || state.status === "present" && codec.keychain.matchesMaterial(state.raw, readIfFile(this.leaseFilePath(this.vaultDirOf(target), codec.primaryFile))!));
           if (unchanged) {
             this.recordLeasePublication(id, input.files, codec);
             this.store.transact(() => {
               if (input.generation === undefined) this.store.releaseAuthDeathRecoveryToLegacy(id);
               if (input.limits) this.acceptLeaseLimits(id, input.limits);
-              onInstalled(this.store.getAccount(id)!, tokenCheck);
+              onInstalled(this.store.getAccount(id)!, tokenCheck, false);
             });
             return { account: this.store.getAccount(id)!, ...(enrolment ? { enrolment } : {}), ...checked, adopted: false, backupPath: null, backupAt: null, replacedWorkingLogin: false, keychainPublished: state.status === "present" };
           }
@@ -1908,7 +1913,7 @@ export class AccountsService {
             if (input.generation !== undefined || enrolment) this.store.setAccountLease(id, origin);
             if (input.generation === undefined) this.store.releaseAuthDeathRecoveryToLegacy(id);
             if (input.limits) this.acceptLeaseLimits(id, input.limits);
-            onInstalled(this.store.getAccount(id)!, tokenCheck);
+            onInstalled(this.store.getAccount(id)!, tokenCheck, !filesUnchanged);
           });
           return { account: this.store.getAccount(id)!, ...(enrolment ? { enrolment } : {}), ...checked, adopted, backupPath, backupAt, replacedWorkingLogin, keychainPublished };
         };
@@ -2158,12 +2163,14 @@ export class AccountsService {
     return null;
   }
 
-  private agyDocumentState(dir: string): CredentialState {
+  private agyDocumentState(dir: string, source: AccountRow["source"] = "local"): CredentialState {
     if (this.agyMissingMaterial(dir) !== null) return "invalid";
     const doc = this.agyAuthDocument(dir)!;
     if (!agyAuthUsesOauth(doc)) return "present";
     const token = parseAgyOauthToken(readIfFile(join(dir, AGY_OAUTH_TOKEN_FILE)));
-    return token && !token.refreshToken && token.expiresAt <= this.now() ? "expired" : "present";
+    if (!token) return "invalid";
+    if (source !== "leased") return token.refreshToken ? "present" : "expired";
+    return token.expiresAt <= this.now() + AGY_EXPIRY_BUFFER_MS ? "expired" : "present";
   }
 
   private agyCredentialEnv(account: AccountRow): Record<string, string> {
@@ -2320,7 +2327,7 @@ export class AccountsService {
     if (source === null) return this.nativeKeychainOwned(account) ? "present" : "absent";
     if (account.harness === "muse") return this.museDocumentState(readIfFile(join(source, primary)), this.isNative(account));
     if (account.harness === "cursor") return this.cursorAdmissionRefusal(account) ? "expired" : "present";
-    if (account.harness === "agy") return this.agyDocumentState(source);
+    if (account.harness === "agy") return this.agyDocumentState(source, account.source);
     if (account.harness !== "claude") return "present";
     return this.claudeDocumentState(readIfFile(join(source, primary)));
   }
@@ -2461,6 +2468,10 @@ export class AccountsService {
       const state = this.museDocumentState(raw, this.isNative(account));
       return state === "present" ? "usable" : state === "expired" ? "expired" : "absent";
     }
+    if (account.harness === "agy") {
+      const state = this.agyDocumentState(account.homePath, account.source);
+      return state === "present" ? "usable" : state === "expired" ? "expired" : "absent";
+    }
     if (account.harness !== "claude") return "usable";
     const parsed = parseClaudeCredentials(raw);
     if (!parsed) return "absent";
@@ -2480,6 +2491,10 @@ export class AccountsService {
     if (accountLeaseUnknown(account)) return "unverified";
     if (!this.credentialed(account)) return "absent";
     if (this.centralCredentialInDoubt(account)) return "unverified";
+    if (account.harness === "agy") {
+      const state = this.credentialState(account);
+      if (state === "expired" || state === "invalid") return "unverified";
+    }
     if (account.lastLoginAt != null) return "verified";
     if (this.store.getAccountLimits(account.id)?.readable === true) return "verified";
     return "unverified";
@@ -3645,8 +3660,12 @@ export class AccountsService {
     const doc = this.agyAuthDocument(dir)!;
     if (!agyAuthUsesOauth(doc)) return { readable: false, unreadableReason: "unsupported", error: `agy reports quota only for a Google sign-in, not ${doc.method}` };
     if (!inHome || this.isNative(account) || account.source !== "local") return { readable: false, unreadableReason: "unsupported", error: "agy has no limits source" };
-    if (this.agyDocumentState(dir) === "expired") {
+    const docState = this.agyDocumentState(dir, account.source);
+    if (docState === "expired") {
       return { readable: false, unreadableReason: "auth_expired", error: `agy sign-in expired without a refresh token; log in: hive account login ${account.id}` };
+    }
+    if (docState === "invalid") {
+      return { readable: false, unreadableReason: "auth_failed", error: `agy OAuth token file is unreadable; log in: hive account login ${account.id}` };
     }
     const joined = this.secondaryProviderFetches.get(account.id);
     if (joined) return joined;
@@ -4251,7 +4270,7 @@ export class AccountsService {
       case "cursor":
         return this.mintCursorLease(account);
       case "agy":
-        return this.mintAgyLease(account);
+        return this.mintAgyLease(account, opts);
       default:
         // Every unmodeled harness has no defensible lease artifact — a durable, typed refusal.
         throw new LeaseRefusal(
@@ -4762,7 +4781,7 @@ export class AccountsService {
    */
   agyGeneration(account: AccountRow): AgyGeneration | null {
     if (account.harness !== "agy" || account.source !== "local" || this.isNative(account)) return null;
-    if (this.agyAuthDocument(account.homePath) === null) return null;
+    if (this.agyAuthDocument(account.homePath) === null && this.agyAuthDocument(this.vaultDirOf(account)) === null) return null;
     const advanced = advanceAgyGeneration(this.vaultDirOf(account), this.credentialRevision(account));
     if (advanced.changed) {
       this.log(`account.agy.generation account=${account.id} generation=${advanced.generation}`);
@@ -4772,27 +4791,34 @@ export class AccountsService {
   }
 
   agyCredentialExpiresAt(account: AccountRow): number | null {
-    const doc = this.agyAuthDocument(account.homePath);
+    const doc = this.agyAuthDocument(account.homePath) ?? this.agyAuthDocument(this.vaultDirOf(account));
     if (!doc || !agyAuthUsesOauth(doc)) return null;
-    return parseAgyOauthToken(readIfFile(join(account.homePath, AGY_OAUTH_TOKEN_FILE)))?.expiresAt ?? null;
+    let best: number | null = null;
+    for (const dir of [account.homePath, this.vaultDirOf(account)]) {
+      const exp = parseAgyOauthToken(readIfFile(join(dir, AGY_OAUTH_TOKEN_FILE)))?.expiresAt ?? null;
+      if (exp !== null && (best === null || exp > best)) best = exp;
+    }
+    return best;
   }
 
-  private async mintAgyLease(account: AccountRow): Promise<EphemeralCredential> {
+  private async mintAgyLease(account: AccountRow, opts: LeaseOptions = {}): Promise<EphemeralCredential> {
     const login = `log in: hive account login ${account.id}`;
-    const authRaw = readIfFile(join(account.homePath, AGY_AUTH_FILE));
+    const authDir = [account.homePath, this.vaultDirOf(account)].find((dir) => this.agyAuthDocument(dir) !== null);
+    const authRaw = authDir ? readIfFile(join(authDir, AGY_AUTH_FILE)) : null;
     const doc = parseAgyAuthDocument(authRaw);
-    if (!doc || authRaw === null) throw new LeaseRefusal("lease_unavailable", `no agy sign-in in the home of ${account.id}; ${login}`);
+    if (!doc || authRaw === null || !authDir) throw new LeaseRefusal("lease_unavailable", `no agy sign-in in the home or vault of ${account.id}; ${login}`);
     const file = (rel: string, raw: string): EphemeralCredentialFile => ({ homeRelPath: rel, contentB64: Buffer.from(raw, "utf8").toString("base64"), mode: 0o600 });
     const auth = file(AGY_AUTH_FILE, authRaw);
     if (doc.method === "gemini-api-key") {
       return { files: [auth], generation: this.agyGeneration(account)?.generation, kindNote: "agy: shipped the account's Gemini API key auth file" };
     }
     if (doc.method === "agent-platform") {
-      const key = serviceAccountKey(readIfFile(join(account.homePath, AGY_ADC_FILE)) ?? "");
+      const adcRaw = readIfFile(join(account.homePath, AGY_ADC_FILE)) ?? readIfFile(join(this.vaultDirOf(account), AGY_ADC_FILE)) ?? "";
+      const key = serviceAccountKey(adcRaw);
       if (!key) throw new LeaseRefusal("lease_unsupported", `agy account ${account.id} has no service account key; Agent Platform accounts lease only with a service account key`);
       return { files: [auth, file(AGY_ADC_FILE, `${JSON.stringify(key, null, 2)}\n`)], generation: this.agyGeneration(account)?.generation, kindNote: "agy: shipped the Agent Platform project settings and service account key" };
     }
-    const tokenRaw = await this.freshAgyOauthToken(account);
+    const tokenRaw = await this.freshAgyOauthToken(account, opts);
     const token = parseAgyOauthToken(tokenRaw)!;
     const shipped = `${JSON.stringify(blankRefreshTokens(JSON.parse(tokenRaw)))}\n`;
     return {
@@ -4803,30 +4829,53 @@ export class AccountsService {
     };
   }
 
-  private async freshAgyOauthToken(account: AccountRow): Promise<string> {
-    const path = join(account.homePath, AGY_OAUTH_TOKEN_FILE);
-    const raw = readIfFile(path);
-    const token = parseAgyOauthToken(raw);
-    if (raw === null) throw new LeaseRefusal("lease_unavailable", `agy account ${account.id} has no Google sign-in; log in: hive account login ${account.id}`);
-    if (!token) throw new LeaseRefusal("lease_unsupported", `agy account ${account.id} keeps its sign-in in a form Honeybee cannot lease`);
-    if (token.expiresAt - this.now() >= AGY_MIN_SHIP_TTL_MS) return raw;
-    if (!token.refreshToken) throw new LeaseRefusal("lease_unavailable", `agy account ${account.id}'s sign-in is near expiry and has no refresh path on this node`);
-    const result = await refreshAgyOauthToken(raw, this.agySignInCheck, (home) => recipeEnvFor("agy", home), this.now);
+  private async freshAgyOauthToken(account: AccountRow, opts: LeaseOptions = {}): Promise<string> {
+    const homePath = join(account.homePath, AGY_OAUTH_TOKEN_FILE);
+    const vaultPath = join(this.vaultDirOf(account), AGY_OAUTH_TOKEN_FILE);
+    const readCandidates = (): { sawAnyRaw: boolean; candidates: Array<{ path: string; raw: string; token: AgyOauthToken }> } => {
+      let sawAnyRaw = false;
+      const candidates: Array<{ path: string; raw: string; token: AgyOauthToken }> = [];
+      for (const candidatePath of [homePath, vaultPath]) {
+        const raw = readIfFile(candidatePath);
+        if (raw === null) continue;
+        sawAnyRaw = true;
+        const token = parseAgyOauthToken(raw);
+        if (token) candidates.push({ path: candidatePath, raw, token });
+      }
+      candidates.sort((a, b) => b.token.expiresAt - a.token.expiresAt);
+      return { sawAnyRaw, candidates };
+    };
+    const { sawAnyRaw, candidates } = readCandidates();
+    if (!sawAnyRaw) throw new LeaseRefusal("lease_unavailable", `agy account ${account.id} has no Google sign-in; log in: hive account login ${account.id}`);
+    if (candidates.length === 0) throw new LeaseRefusal("lease_unsupported", `agy account ${account.id} keeps its sign-in in a form Honeybee cannot lease`);
+    const thresholdMs = Math.max(AGY_MIN_SHIP_TTL_MS, Math.min(opts.minTtlMs ?? 0, 45 * 60_000));
+    const best = candidates[0]!;
+    if (best.token.expiresAt - this.now() > thresholdMs) return best.raw;
+    const refreshSource = best.token.refreshToken ? best : candidates.find((candidate) => Boolean(candidate.token.refreshToken));
+    if (!refreshSource) throw new LeaseRefusal("lease_unavailable", `agy account ${account.id}'s sign-in is near expiry and has no refresh path on this node`);
+    const homeBefore = readIfFile(homePath);
+    const vaultBefore = readIfFile(vaultPath);
+    const result = await refreshAgyOauthToken(
+      refreshSource.raw,
+      this.agySignInCheck,
+      (home) => ({ ...AGY_COMPETING_AUTH_ENV_SCRUB, ...recipeEnvFor("agy", home) }),
+      this.now,
+    );
     if (result.outcome === "signed_out") {
       const current = this.store.getAccount(account.id) ?? account;
       this.store.setAccountStatus(account.id, current.status === "paused" ? "paused" : "auth_needed", "agy refresh: Google refused the sign-in");
       throw new LeaseRefusal("credential_login_required", `agy account ${account.id} is signed out; log in: hive account login ${account.id}`);
     }
     if (result.outcome !== "refreshed") throw new LeaseRefusal("lease_unavailable", `agy could not refresh the sign-in of ${account.id}; retry shortly`);
-    if (readIfFile(path) !== raw) {
-      const landed = readIfFile(path);
-      const current = parseAgyOauthToken(landed);
-      if (landed !== null && current && current.expiresAt - this.now() >= AGY_MIN_SHIP_TTL_MS) return landed;
+    if (readIfFile(homePath) !== homeBefore || readIfFile(vaultPath) !== vaultBefore) {
+      const landed = readCandidates().candidates[0];
+      if (landed && landed.token.expiresAt - this.now() > AGY_MIN_SHIP_TTL_MS) return landed.raw;
       throw new LeaseRefusal("lease_unavailable", `agy account ${account.id}'s sign-in changed during refresh; retry shortly`);
     }
-    mkdirSync(dirname(join(this.vaultDirOf(account), AGY_OAUTH_TOKEN_FILE)), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(join(this.vaultDirOf(account), AGY_OAUTH_TOKEN_FILE), result.raw, 0o600);
-    atomicWriteFileSync(path, result.raw, 0o600);
+    mkdirSync(dirname(vaultPath), { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(vaultPath, result.raw, 0o600);
+    mkdirSync(dirname(homePath), { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(homePath, result.raw, 0o600);
     this.log(`account.agy.refreshed account=${account.id}`);
     return result.raw;
   }
@@ -5198,6 +5247,13 @@ export class AccountsService {
     }
     if (!this.validPrimaryCredential(account.harness, primaryFile, primaryRaw)) {
       return { ok: false, reason: "invalid_primary" };
+    }
+    if (account.harness === "agy") {
+      const authDoc = parseAgyAuthDocument(primaryRaw);
+      if (authDoc && agyAuthUsesOauth(authDoc)) {
+        const oauthRaw = overrides[AGY_OAUTH_TOKEN_FILE] ?? readIfFile(join(account.homePath, AGY_OAUTH_TOKEN_FILE));
+        if (!parseAgyOauthToken(oauthRaw)) return { ok: false, reason: "invalid_primary" };
+      }
     }
     if (account.harness === "cursor") {
       // Honeybee keeps Cursor's access token only. These exact bytes are

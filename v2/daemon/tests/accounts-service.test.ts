@@ -34,7 +34,7 @@ import type { ClaudeRefreshResult, RefreshedClaudeToken } from "../src/claudeRef
 const granted = (token: RefreshedClaudeToken): ClaudeRefreshResult => ({ kind: "success", token });
 const refused: ClaudeRefreshResult = { kind: "rejected", httpStatus: 400, error: "invalid_grant", description: "Refresh token not found or invalid" };
 import { CredentialAuthorityError } from "../src/claudeCredentialAuthority.ts";
-import { AccountsService, LeaseRefusal, ResetLimitsRefusal, defaultCodexRateLimits, defaultCodexResetLimits } from "../src/accountsService.ts";
+import { AccountsService, LeaseRefusal, ResetLimitsRefusal, defaultAgySignInCheck, defaultCodexRateLimits, defaultCodexResetLimits } from "../src/accountsService.ts";
 import { activateHomeIfEmpty } from "../src/activation.ts";
 import { loadNodeConfig, type NodeConfigFile, type ResolvedNodeConfig } from "../src/config.ts";
 import { recipeFingerprint } from "../src/activation.ts";
@@ -1097,6 +1097,152 @@ test("lease.agy: a signed-out refresh sets auth_needed and refuses the lease; AP
     assert.doesNotMatch(r.log.join("\n"), /SENTINEL/);
   } finally {
     r.cleanup();
+  }
+});
+
+test("lease.agy.apy142: 20m ship floor, minTtlMs refresh threshold, refresh_token preservation, vault fallback, and home/health honesty", async () => {
+  const r = rig();
+  try {
+    let refreshCalls = 0;
+    let nextExpiryMs = 0;
+    let omitRefreshOnWrite = false;
+    const seenEnvs: Array<Record<string, string>> = [];
+    const svc = service(r, {
+      agySignInCheck: async (env) => {
+        refreshCalls += 1;
+        seenEnvs.push(env);
+        const path = join(env.HOME!, AGY_TOKEN);
+        const body = omitRefreshOnWrite
+          ? JSON.stringify({ access_token: `agy-access-${nextExpiryMs}`, token_type: "Bearer", expiry: new Date(nextExpiryMs).toISOString() })
+          : agyToken(nextExpiryMs);
+        writeFileSync(path, body);
+        return "signed_in";
+      },
+    });
+
+    // 1. At 15 min remaining (below 20m floor), mintLease refreshes and preserves refresh_token even when refresher omits it.
+    const account = addAccount(r, "agy", "personal", { vault: { [AGY_AUTH]: '{"method":"oauth-personal"}' } });
+    agyHome(account, { [AGY_AUTH]: '{"method":"oauth-personal"}', [AGY_TOKEN]: agyToken(r.now() + 15 * 60_000) });
+    omitRefreshOnWrite = true;
+    nextExpiryMs = r.now() + 60 * 60_000;
+    const at15m = await svc.mintLease(account);
+    assert.equal(refreshCalls, 1, "15 min remaining must refresh before shipping");
+    assert.equal(seenEnvs[0]?.GEMINI_API_KEY, "", "competing Google key is scrubbed");
+    assert.equal(at15m.expiresAt, Math.floor(nextExpiryMs / 1000));
+    const shipped15m = JSON.parse(Buffer.from(at15m.files[1]!.contentB64, "base64").toString("utf8")) as Record<string, unknown>;
+    assert.equal(shipped15m.refresh_token, "", "shipped lease blanks refresh_token");
+    assert.equal(JSON.parse(readFileSync(join(account.homePath, AGY_TOKEN), "utf8")).refresh_token, "agy-refresh-SENTINEL", "home preserves refresh_token even when refresher omitted it");
+    assert.equal(JSON.parse(readFileSync(join(r.vault, "agy", account.id, AGY_TOKEN), "utf8")).refresh_token, "agy-refresh-SENTINEL", "vault preserves refresh_token");
+
+    // 2. At 25 min remaining with minTtlMs=30m, mintLease honors minTtlMs and refreshes.
+    omitRefreshOnWrite = false;
+    agyHome(account, { [AGY_TOKEN]: agyToken(r.now() + 25 * 60_000) });
+    writeFileSync(join(r.vault, "agy", account.id, AGY_TOKEN), agyToken(r.now() + 25 * 60_000));
+    nextExpiryMs = r.now() + 60 * 60_000;
+    const withMinTtl = await svc.mintLease(account, { minTtlMs: 30 * 60_000 });
+    assert.equal(refreshCalls, 2, "minTtlMs=30m triggers refresh at 25m remaining");
+    assert.equal(withMinTtl.expiresAt, Math.floor(nextExpiryMs / 1000));
+
+    // 3. Refresher returning a token <= 20m TTL is rejected as unavailable.
+    agyHome(account, { [AGY_TOKEN]: agyToken(r.now() + 10 * 60_000) });
+    writeFileSync(join(r.vault, "agy", account.id, AGY_TOKEN), agyToken(r.now() + 10 * 60_000));
+    nextExpiryMs = r.now() + 15 * 60_000;
+    await assert.rejects(() => svc.mintLease(account), (error: Error & { code?: string }) => error.code === "lease_unavailable");
+
+    // 4. Vault holds a fresher valid OAuth token than home -> mintLease picks the fresher vault copy without refreshing.
+    const vaultFresher = addAccount(r, "agy", "vault-fresher", {
+      vault: { [AGY_AUTH]: '{"method":"oauth-personal"}', [AGY_TOKEN]: agyToken(r.now() + 50 * 60_000) },
+    });
+    agyHome(vaultFresher, { [AGY_AUTH]: '{"method":"oauth-personal"}', [AGY_TOKEN]: agyToken(r.now() + 10 * 60_000) });
+    const callsBeforeVault = refreshCalls;
+    const fromVault = await svc.mintLease(vaultFresher);
+    assert.equal(refreshCalls, callsBeforeVault, "fresher vault copy satisfies floor without refresh");
+    assert.equal(fromVault.expiresAt, Math.floor((r.now() + 50 * 60_000) / 1000));
+
+    // 5. Local agy OAuth account with no refresh_token (even with future expiry) is expired + unverified + attention set.
+    const noRefresh = addAccount(r, "agy", "local-norefresh", { vault: { [AGY_AUTH]: '{"method":"oauth-personal"}' } });
+    r.store.recordAccountLogin(noRefresh.id, r.now() - 1000);
+    agyHome(noRefresh, { [AGY_AUTH]: '{"method":"oauth-personal"}', [AGY_TOKEN]: agyToken(r.now() + 40 * 60_000, "") });
+    const localRow = r.store.getAccount(noRefresh.id)!;
+    assert.equal(svc.credentialState(localRow), "expired");
+    assert.equal(svc.homeCredentialState(localRow), "expired");
+    assert.equal(svc.credentialHealthOf(localRow), "unverified");
+    assert.equal(svc.mirrorRow(localRow).attention?.code, "account_credential_expired");
+
+    // 6. Corrupt/unparseable agy OAuth token file is invalid + unverified + attention set.
+    const corrupt = addAccount(r, "agy", "corrupt", { vault: { [AGY_AUTH]: '{"method":"oauth-personal"}' } });
+    r.store.recordAccountLogin(corrupt.id, r.now() - 1000);
+    agyHome(corrupt, { [AGY_AUTH]: '{"method":"oauth-personal"}', [AGY_TOKEN]: "{not-valid-json" });
+    const corruptRow = r.store.getAccount(corrupt.id)!;
+    assert.equal(svc.credentialState(corruptRow), "invalid");
+    assert.equal(svc.homeCredentialState(corruptRow), "absent");
+    assert.equal(svc.credentialHealthOf(corruptRow), "unverified");
+    assert.equal(svc.mirrorRow(corruptRow).attention?.code, "account_credential_invalid");
+
+    // 7. Leased agy OAuth account: usable at +10m, expired within 5m buffer (+4m) even before lease window ends.
+    const leased = await svc.installLease({
+      id: "agy-leased",
+      harness: "agy",
+      label: "leased",
+      shareId: "share-agy-0001",
+      authorityNodeId: "authority-test",
+      epoch: 1,
+      expiresAt: Math.floor((r.now() + 30 * 60_000) / 1000),
+      files: [
+        { homeRelPath: AGY_AUTH, contentB64: Buffer.from('{"method":"oauth-personal"}', "utf8").toString("base64"), mode: 0o600 },
+        { homeRelPath: AGY_TOKEN, contentB64: Buffer.from(agyToken(r.now() + 10 * 60_000, ""), "utf8").toString("base64"), mode: 0o600 },
+      ],
+    }, (account) => { r.store.setAccountStatus(account.id, "ok"); });
+    const leasedOk = r.store.getAccount(leased.account.id)!;
+    assert.equal(svc.homeCredentialState(leasedOk), "usable");
+    assert.equal(svc.credentialState(leasedOk), "present");
+    r.setNow(r.now() + 6 * 60_000); // 4 min remaining (inside 5m buffer)
+    assert.equal(svc.homeCredentialState(leasedOk), "expired");
+    assert.equal(svc.credentialState(leasedOk), "expired");
+    assert.equal(svc.credentialHealthOf(leasedOk), "unverified");
+    assert.equal(svc.mirrorRow(leasedOk).attention?.code, "account_credential_expired");
+  } finally {
+    r.cleanup();
+  }
+});
+
+test("agy.signInCheck.apy142: scrubs competing Google env and does not hang when a child helper holds stdio open", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hb-agy-signin-"));
+  const prevGemini = process.env.GEMINI_API_KEY;
+  try {
+    const script = join(dir, "fake-agy");
+    const envLog = join(dir, "env.json");
+    writeFileSync(
+      script,
+      `#!${process.execPath}
+const { writeFileSync } = require("node:fs");
+const { spawn } = require("node:child_process");
+writeFileSync(${JSON.stringify(envLog)}, JSON.stringify({
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null,
+  GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS ?? null,
+  AGY_CLI_FORCE_FILE_TOKEN_STORAGE: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ?? null,
+}));
+// Spawn a lingering child holding inherited stdout/stderr open (the execFileP hang bug).
+const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["ignore", 1, 2] });
+child.unref();
+process.exit(0);
+`,
+      { mode: 0o755 },
+    );
+    process.env.GEMINI_API_KEY = "AIza-COMPETING-SENTINEL";
+    const check = defaultAgySignInCheck(script, 5_000);
+    const started = Date.now();
+    const result = await check({ HOME: dir });
+    const elapsed = Date.now() - started;
+    assert.equal(result, "signed_in");
+    assert.ok(elapsed < 5_000, `sign-in check should settle on exit without waiting for lingering helper (took ${elapsed}ms)`);
+    const observed = JSON.parse(readFileSync(envLog, "utf8")) as Record<string, string | null>;
+    assert.equal(observed.GEMINI_API_KEY, "", "competing GEMINI_API_KEY from process.env is scrubbed");
+    assert.equal(observed.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
+  } finally {
+    if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGemini;
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
