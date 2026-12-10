@@ -60,7 +60,7 @@ test("cli.accounts.1: account verbs over RPC + spawn --account + bee swap-accoun
     const agyHome = join(dir, "agy-home");
     const agyToken = join(agyHome, ".gemini", "antigravity-cli", "antigravity-oauth-token");
     mkdirSync(join(agyHome, ".gemini", "antigravity-cli"), { recursive: true });
-    writeFileSync(agyToken, "agy-oauth-token");
+    writeFileSync(agyToken, JSON.stringify({ access_token: "fake-access", refresh_token: "fake-refresh", expiry: new Date(Date.now() + 3_600_000).toISOString() }));
     const agyAdd = capture();
     assert.equal(await runV2Cli(["account", "add", "agy", "personal", "--home", agyHome, "--import-existing", ...base], agyAdd.io), 0);
     assert.match(agyAdd.out[0] ?? "", /checking the required credential file/);
