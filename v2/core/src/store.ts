@@ -24,7 +24,17 @@ import { EffectKeyError, EffectLedger, type EffectVerb, type EffectResolution } 
 import { currentRpcCaller } from "./rpcAuditContext.ts";
 import type { QuestionDismissedEvent } from "./mirror.ts";
 import type { AccountObservationMetadata, LimitsObserverProvenance } from "./types.ts";
-import { isAccountId } from "./accountRecipes.ts";
+import { homeEnvFor, isAccountId } from "./accountRecipes.ts";
+import { resolve as resolvePath } from "node:path";
+import { realpathSync } from "node:fs";
+
+/** Launch credential-home records before this version (unshipped) are treated as unknown. */
+const LAUNCH_HOME_RECORD_VERSION = 2;
+
+/** A credential home as compared across launch and removal: symlinks resolved where the path exists. */
+function credentialHomeKey(path: string): string {
+  try { return realpathSync(resolvePath(path)); } catch { return resolvePath(path); }
+}
 import type { ReconnectToolsReceipt, ReconnectToolsError } from "./reconnectTools.ts";
 import { beeFlagDetail } from "./startFloor.ts";
 import type { BeeFlagDetail } from "./types.ts";
@@ -6473,6 +6483,17 @@ export class CoreStore {
              AND NOT (verb = 'stop' AND json_extract(args, '$.waitForIdle') IS 1
                AND EXISTS (SELECT 1 FROM runtimes r WHERE r.bee_id = commands.bee_id
                  AND r.generation = commands.target_generation AND r.state IN ('booting', 'running')))
+             AND NOT (verb = 'stop' AND json_extract(args, '$.waitForTurnEnd') IS 1
+               AND EXISTS (SELECT 1 FROM runtimes r WHERE r.bee_id = commands.bee_id
+                 AND r.generation = commands.target_generation AND r.state != 'stopped')
+               AND (EXISTS (SELECT 1 FROM bees b WHERE b.id = commands.bee_id
+                   AND json_extract(b.last_turn_trigger, '$.generation') = commands.target_generation
+                   AND json_extract(b.last_turn_trigger, '$.endedAt') IS NULL
+                   AND b.last_turn_trigger IS NOT NULL)
+                 OR EXISTS (SELECT 1 FROM delivery_confirmation_intents i WHERE i.bee_id = commands.bee_id
+                   AND json_extract(i.row_json, '$.generation') = commands.target_generation
+                   AND (json_extract(i.row_json, '$.state') = 'awaiting_confirmation'
+                     OR json_extract(i.row_json, '$.reason') = 'unknown'))))
              AND NOT (
                verb IN ('spawn', 'send_wake')
                AND EXISTS (
@@ -8264,15 +8285,242 @@ export class CoreStore {
   }
 
   /**
-   * v7/v28 — remove an account. REFUSES (typed AccountReferencedError) while
-   * any bee or live admission claim references it. The limits row cascades.
+   * Everything that still depends on the account, for removal guards
+   * (`account.remove`, `account.lease.remove {ifUnreferenced}`):
+   * - bees (any lifecycle) bound to it;
+   * - unbound legacy bees whose harness home env is the account home (what
+   *   `account.backfill` would bind);
+   * - bees whose live runtime generation still runs on it: credential-stamped
+   *   at admission, or retiring after a swap (`retiringAccount` on the swap's
+   *   stop) until that generation is stopped;
+   * - bees with an in-flight handoff to it (or, while the source stops, from it);
+   * - live admission claims (`claimIds`).
    */
-  removeAccount(id: string): AccountRow {
+  accountReferences(id: string): { beeIds: string[]; claimIds: string[] } {
+    const beeIds = new Set(this.beesOnAccount(id).map(bee => bee.id));
+    const account = this.getAccount(id);
+    const homeKey = account ? homeEnvFor(account.harness) : undefined;
+    if (account && homeKey) {
+      const home = credentialHomeKey(account.homePath);
+      for (const row of this.stmt("SELECT id, env FROM bees WHERE account IS NULL AND agent = ?").all(account.harness) as Row[]) {
+        let env: Record<string, unknown> = {};
+        try { env = JSON.parse(String(row.env ?? "{}")) as Record<string, unknown>; } catch { /* unreadable env: no home claim */ }
+        const value = env[homeKey];
+        if (typeof value === "string" && value.length > 0 && credentialHomeKey(value) === home) beeIds.add(String(row.id));
+      }
+    }
+    for (const beeId of this.liveAccountRuntimes(id)) beeIds.add(beeId);
+    const handoffs = this.stmt(`SELECT DISTINCT bee_id FROM bee_handoffs
+      WHERE (to_account = ? AND phase IN ('stopping','summarizing','starting'))
+         OR (from_account = ? AND phase = 'stopping')`).all(id, id) as Row[];
+    for (const row of handoffs) beeIds.add(String(row.bee_id));
+    const claimIds = this.listUnreconciledAccountAdmissions(this.now(), { account: id }).map(claim => claim.id);
+    return { beeIds: [...beeIds].sort(), claimIds };
+  }
+
+  /**
+   * Bees whose live (not yet stopped) runtime generation still uses the
+   * account's credential: bound to it, credential-stamped on it at admission,
+   * retiring from it after a swap (`retiringAccount` on the swap's stop), or
+   * launched with its home as the effective credential home (recorded at
+   * launch from the resolved spawn env, so an agent alias, a symlinked or
+   * agent-configured home, or a later bee.setEnv does not hide it). Each
+   * holds until the generation's exit is observed.
+   */
+  liveAccountRuntimes(id: string): string[] {
+    const beeIds = new Set<string>();
+    const live = this.stmt(`SELECT DISTINCT r.bee_id AS bee_id FROM runtimes r
+      WHERE r.state != 'stopped' AND (
+        EXISTS (SELECT 1 FROM bees b WHERE b.id = r.bee_id AND b.account = ?)
+        OR json_extract(r.credential_stamp, '$.account') = ?
+        OR EXISTS (SELECT 1 FROM commands c WHERE c.bee_id = r.bee_id AND c.verb = 'stop'
+          AND c.target_generation = r.generation AND json_extract(c.args, '$.retiringAccount') = ?))`).all(id, id, id) as Row[];
+    for (const row of live) beeIds.add(String(row.bee_id));
+    const account = this.getAccount(id);
+    if (account && homeEnvFor(account.harness)) {
+      const home = credentialHomeKey(account.homePath);
+      for (const row of this.stmt("SELECT bee_id, generation FROM runtimes WHERE state != 'stopped'").all() as Row[]) {
+        const record = this.launchHomeRecord(String(row.bee_id), Number(row.generation));
+        // A current record names the home, or (`unknown`) marks a generation
+        // adopted without one whose process the daemon proved alive: it could
+        // be using any account home. No current record counts for nothing;
+        // the daemon settles those (settleUnknownLaunchHomes).
+        if (record && (record.home === home || record.unknown)) beeIds.add(String(row.bee_id));
+      }
+    }
+    return [...beeIds].sort();
+  }
+
+  /**
+   * Record the credential home a launching generation actually runs with
+   * (the resolved home env of its spawn, symlinks resolved). Kept per bee
+   * until the next launch replaces it; it counts only while that generation
+   * is not stopped (liveAccountRuntimes).
+   */
+  recordRuntimeCredentialHome(beeId: string, generation: number, home: string | null, cwd: string): void {
+    // A relative home resolves against the process's launch cwd, as the
+    // harness resolves it; null records "no home variable" (known).
+    this.writeLaunchHomeRecord(beeId, { v: LAUNCH_HOME_RECORD_VERSION, generation, home: home === null ? null : credentialHomeKey(resolvePath(cwd, home)) });
+  }
+
+  /**
+   * Settle a live generation that has no current launch record (launched by
+   * an older daemon, or recorded before the record was versioned): `alive`
+   * (its process proven to be the launched one) makes it count for every
+   * account home until its exit is observed; otherwise it counts for none.
+   */
+  recordUnknownLaunchHome(beeId: string, generation: number, alive: boolean): void {
+    const current = this.launchHomeRecord(beeId, generation);
+    if (current && current.home === null && current.unknown === alive) return;
+    this.writeLaunchHomeRecord(beeId, { v: LAUNCH_HOME_RECORD_VERSION, generation, home: null, unknown: alive });
+  }
+
+  /** Live generations whose launch home is unknown: no current record, or one marked `unknown` (re-proven while it lasts). */
+  unknownLaunchHomes(): Array<{ beeId: string; generation: number }> {
+    return (this.stmt("SELECT bee_id, generation FROM runtimes WHERE state != 'stopped' ORDER BY bee_id").all() as Row[])
+      .map(row => ({ beeId: String(row.bee_id), generation: Number(row.generation) }))
+      .filter(({ beeId, generation }) => { const record = this.launchHomeRecord(beeId, generation); return !record || record.unknown; });
+  }
+
+  private launchHomeRecord(beeId: string, generation: number): { home: string | null; unknown: boolean } | null {
+    const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(`runtime_credential_home:${beeId}`) as Row | undefined;
+    if (!row) return null;
+    try {
+      const record = JSON.parse(String(row.value)) as { v?: unknown; generation?: unknown; home?: unknown; unknown?: unknown };
+      // Records from before the version stamp (never shipped) are not trusted.
+      if (record.v !== LAUNCH_HOME_RECORD_VERSION || record.generation !== generation) return null;
+      return { home: typeof record.home === "string" ? record.home : null, unknown: record.unknown === true };
+    } catch { return null; }
+  }
+
+  private writeLaunchHomeRecord(beeId: string, record: Record<string, unknown>): void {
+    this.tx(() => {
+      this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(`runtime_credential_home:${beeId}`, JSON.stringify(record));
+    });
+  }
+
+  /**
+   * Why the bee is not quiet right now, or null. Quiet = its current runtime
+   * is idle or stopped, no turn is open on it (a delivery opens the turn in
+   * the same transaction that marks the message delivered, before the
+   * runtime reports it), no delivery is written-but-unconfirmed or of unknown
+   * outcome, and no lifecycle command is queued or running for it.
+   */
+  beeBusyReason(beeId: string): { reason: "runtime_working" | "turn_open" | "delivery_in_flight" | "lifecycle_pending" | "stopping"; runtimeState: RuntimeState | null } | null {
+    const runtime = this.currentRuntime(beeId);
+    const runtimeState = runtime?.state ?? null;
+    if (runtimeState === "booting" || runtimeState === "running") return { reason: "runtime_working", runtimeState };
+    if (runtime && runtime.state !== "stopped" && this.openTurnOf(beeId, runtime.generation) !== null) return { reason: "turn_open", runtimeState };
+    if (runtime && runtime.state !== "stopped" && this.listDeliveryConfirmationIntents(beeId).some(intent => intent.generation === runtime.generation
+      && (intent.state === "awaiting_confirmation" || (intent as { reason?: string }).reason === "unknown"))) return { reason: "delivery_in_flight", runtimeState };
+    const pending = this.stmt(`SELECT 1 FROM commands WHERE bee_id = ? AND status IN ('queued','running')
+      AND verb IN ('stop','revive','spawn','send_wake','archive','delete') LIMIT 1`).get(beeId);
+    if (pending) return { reason: "lifecycle_pending", runtimeState };
+    // A dispatched stop settles before the runtime's exit is observed: the
+    // generation stays busy until that exit lands.
+    if (runtime && runtime.state !== "stopped" && this.stmt(`SELECT 1 FROM commands WHERE bee_id = ? AND verb = 'stop'
+      AND status = 'done' AND target_generation = ? LIMIT 1`).get(beeId, runtime.generation)) return { reason: "stopping", runtimeState };
+    return null;
+  }
+
+  /**
+   * A whenIdle swap's stop fences new turns on the generation it stops: no
+   * mail is delivered to it, so nothing is appended to the transcript the
+   * swap already carried; the mail waits for the next generation.
+   */
+  turnsFencedByStop(beeId: string, generation: number): boolean {
+    return this.stmt(`SELECT 1 FROM commands WHERE bee_id = ? AND verb = 'stop' AND target_generation = ?
+      AND json_extract(args, '$.fenceNewTurns') IS 1 LIMIT 1`).get(beeId, generation) !== undefined;
+  }
+
+  /**
+   * Durable intent to forget a removed account's disabled credential backup.
+   * Written in the transaction that deletes the row, so a crash or failed
+   * cleanup never leaves the row restored with its backup gone: the daemon
+   * finishes the forget later, keyed by the removed incarnation (`addedAt`).
+   */
+  listAccountCredentialForgets(): Array<{ account: AccountRow; removedAt: number }> {
+    return (this.stmt("SELECT value FROM meta WHERE key LIKE 'account_credential_forget:%' ORDER BY key").all() as Row[])
+      .map(row => JSON.parse(String(row.value)) as { account: AccountRow; removedAt: number });
+  }
+
+  clearAccountCredentialForget(id: string, addedAt: number): void {
+    this.tx(() => {
+      const key = `account_credential_forget:${id}`;
+      const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(key) as Row | undefined;
+      if (!row || (JSON.parse(String(row.value)) as { account: AccountRow }).account.addedAt !== addedAt) return;
+      this.stmt("DELETE FROM meta WHERE key = ?").run(key);
+    });
+  }
+
+  /**
+   * A guarded lease removal retires the share's grant on this node: a later
+   * install of the same share at a lower epoch, or at the same epoch without
+   * a later expiry, is a replay of a retired grant.
+   */
+  leaseRetirement(shareId: string): { shareId: string; epoch: number; expiresAt: number | null } | null {
+    const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(`lease_retired_share:${shareId}`) as Row | undefined;
+    return row ? JSON.parse(String(row.value)) as { shareId: string; epoch: number; expiresAt: number | null } : null;
+  }
+
+  /** The floor is per share (the authority-minted, node-independent identity), never per local row id; it only rises. */
+  private applyLeaseRetirement(retired: { shareId: string; epoch: number; expiresAt: number | null }): void {
+    const previous = this.leaseRetirement(retired.shareId);
+    if (previous && (previous.epoch > retired.epoch
+      || previous.epoch === retired.epoch && (previous.expiresAt === null || retired.expiresAt !== null && previous.expiresAt >= retired.expiresAt))) return;
+    this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(`lease_retired_share:${retired.shareId}`, JSON.stringify(retired));
+  }
+
+  /**
+   * Guarded lease removal commits its revocation before deleting material;
+   * this journal records the cleanup still owed. Row deletion and lease
+   * reinstall are fenced while it is pending; boot resumes it.
+   */
+  leaseCleanupPending(id: string): boolean {
+    return this.stmt("SELECT 1 FROM meta WHERE key = ?").get(`lease_cleanup:${id}`) !== undefined;
+  }
+
+  listLeaseCleanups(): string[] {
+    return (this.stmt("SELECT key FROM meta WHERE key LIKE 'lease_cleanup:%' ORDER BY key").all() as Row[]).map(row => String(row.key).slice("lease_cleanup:".length));
+  }
+
+  clearLeaseCleanup(id: string): void {
+    this.tx(() => { this.stmt("DELETE FROM meta WHERE key = ?").run(`lease_cleanup:${id}`); });
+  }
+
+  /**
+   * `account.lease.remove {ifUnreferenced}`: in ONE transaction, refuse while
+   * anything references the leased copy (typed AccountReferencedError), else
+   * revoke it and record its retirement. Material cleanup runs after commit.
+   */
+  retireAccountLeaseIfUnreferenced(id: string): AccountRow {
+    return this.tx(() => {
+      const references = this.accountReferences(id);
+      if (references.beeIds.length > 0 || references.claimIds.length > 0) throw new AccountReferencedError(id, references.beeIds, references.claimIds);
+      const revoked = this.revokeAccountLease(id);
+      const lease = knownAccountLease(revoked);
+      if (lease) this.applyLeaseRetirement({ shareId: lease.shareId, epoch: lease.epoch, expiresAt: lease.expiresAt ?? null });
+      this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(`lease_cleanup:${id}`, JSON.stringify({ since: this.now() }));
+      return revoked;
+    });
+  }
+
+  /**
+   * v7/v28 — remove an account. REFUSES (typed AccountReferencedError) while
+   * anything in `accountReferences` depends on it. The limits row cascades.
+   * `forgetCredentialBackup` journals the backup forget with the deletion.
+   */
+  removeAccount(id: string, opts: { forgetCredentialBackup?: boolean; expectedAddedAt?: number } = {}): AccountRow {
     return this.tx(() => {
       const account = this.mustGetAccount(id);
-      const referenced = this.beesOnAccount(id).map((b) => b.id);
-      const claims = this.listUnreconciledAccountAdmissions(this.now(), { account: id }).map((claim) => claim.id);
+      if (opts.expectedAddedAt !== undefined && account.addedAt !== opts.expectedAddedAt) throw new AccountNotFoundError(id);
+      const { beeIds: referenced, claimIds: claims } = this.accountReferences(id);
       if (referenced.length > 0 || claims.length > 0) throw new AccountReferencedError(id, referenced, claims);
+      if (opts.forgetCredentialBackup) {
+        this.stmt("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+          .run(`account_credential_forget:${id}`, JSON.stringify({ account, removedAt: this.now() }));
+      }
       // v16: login flows belong to the account; audit each removal explicitly
       // so mirrors fold them without re-deriving the cascade.
       for (const flow of this.listLoginFlows({ account: id })) {
@@ -11216,6 +11464,11 @@ export class CoreStore {
       const rt = this.currentRuntime(previous.beeId);
       if (!rt || rt.generation !== previous.sourceGeneration || rt.state !== "stopped") {
         throw new IllegalTransitionError(`switchBeeHandoff: source generation ${previous.sourceGeneration} is not stopped`);
+      }
+      if (previous.to.account !== null) {
+        const destination = this.getAccount(previous.to.account);
+        if (!destination) throw new IllegalTransitionError(`switchBeeHandoff: destination account ${previous.to.account} was removed`);
+        if (knownAccountLease(destination)?.revokedAt != null) throw new IllegalTransitionError(`switchBeeHandoff: destination account ${previous.to.account} lease was revoked`);
       }
       const at = this.now();
       const sourceSegment = this.mustTranscriptSegment(previous.from.segmentId);

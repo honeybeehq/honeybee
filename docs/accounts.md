@@ -598,6 +598,192 @@ hive account lease export <id> --json
   the account home outside the daemon, such as a leased credential on a
   satellite. It checks that the credential is present and unexpired, then
   resumes the account's interrupted bees (see below).
+- `account.lease.remove {id, ifUnreferenced: true}` refuses with
+  `account_referenced` while anything still depends on the leased copy (see
+  [what counts as a reference](#what-counts-as-a-reference)), and deletes
+  nothing. The check runs at the start, and again in the same transaction
+  that revokes the lease. That transaction commits before any Keychain item
+  or file is removed. Without the flag, removal works as before. Daemons that
+  have it advertise `account.lease.remove.ifUnreferenced.v1`.
+- A guarded removal also retires the grant on this node. A later
+  `account.lease.install` of the same share at a lower epoch, or at the same
+  epoch without a later expiry, refuses with `account_lease_conflict`
+  (`details.reason: "lease_retired"`). A replayed grant therefore never
+  restores the credential. A newer grant (later expiry or higher epoch) from
+  the authority still lends again: stopping renewals is the authority's job,
+  not the satellite's. Capability `account.lease.remove.retiresGrant.v1`.
+  The retired floor is kept per share id, so reinstalling the share under
+  another local id is refused too, and retiring a second share never moves
+  the first one's floor. The floor only rises. Installs and removals of one
+  share run one at a time across local rows, so an install that checked the
+  floor never publishes after a removal retired the share in the meantime
+  (capability `account.lease.shareSerialized.v1`).
+- The guarded removal records the cleanup it owes (Keychain item and files)
+  in the same transaction that revokes the lease. If the cleanup fails or a
+  crash cuts it off, the daemon retries it at the next boot. Until it is
+  done, `account.remove` and `account.lease.install` of that id refuse with
+  `lease_unavailable` (`details.reason: "lease_cleanup_pending"`), so the
+  row is neither deleted nor reused under half-removed material.
+  Capability `account.lease.remove.cleanupJournal.v1`.
+- `account.backfill` never binds a bee to a leased account whose lease is
+  revoked, unknown or being written. Such matches are listed in `refused`
+  with a code. Capability `account.backfill.leaseFenced.v1`.
+
+## Removing an account and moving a session
+
+`account.remove {id}` refuses with `account_referenced` while anything still
+depends on the account. The error's `details` are
+`{beeIds: string[], claimIds: string[]}`, so callers never parse the message
+(capability `account.referenced.data.v1`).
+
+### What counts as a reference
+
+`account.remove` and the guarded lease removal use one query. It counts:
+
+- bees in any lifecycle bound to the account;
+- unbound older bees whose harness home is the account home (the bees
+  `account.backfill` would bind);
+- bees whose live runtime generation still runs on the account: one admitted
+  on its credential, one that a swap moved away and that has not exited yet,
+  or one launched with the account home as its credential home. The home is
+  recorded at launch from the spawn spec the process receives, with a
+  relative home resolved against the launch cwd, so an agent alias, a
+  symlinked, relative or agent-configured home, or a later `bee.setEnv` does
+  not hide it. A generation adopted from a daemon that kept no current
+  (version-stamped) launch record counts for every account with a home
+  variable, but only while its process is proven to be the launched one: the
+  bound process identity matches, or for an older row the pid is live with
+  the recorded start time and its command line is this generation's HSR
+  runner, so an unrelated process that reused the pid never counts. The daemon checks at boot and every second; a
+  dead or unproven generation counts for none, so it never blocks removal
+  (capability `account.references.effectiveHome.v1`). Central credential
+  `enable` and `disable` refuse while any such generation is live;
+- bees with a handoff in flight to the account, or from it while the source
+  stops (a handoff also checks, when it switches, that its destination still
+  exists and its lease is not revoked);
+- live admission claims (`claimIds`);
+- a `bee.import` that has resolved the account and not yet committed its bee
+  (in `beeIds`, capability `bee.import.accountHold.v1`). The imported bee
+  and its admission claim commit in one transaction, so an import never
+  leaves a bee without its claim.
+
+Daemons that count all of these advertise `account.references.inflight.v1`.
+
+### The credential backup
+
+The account row is deleted in the same transaction that records the intent
+to forget its disabled central credential backup. The backup files are
+touched only after that commit. A refusal keeps the backup. A forget that
+fails or is cut off by a crash stays recorded. The daemon finishes it at the
+next boot, unless an account added later under the same id has its own
+credential authority (capabilities `account.remove.keepsBackupOnRefusal.v1`
+and `account.remove.journaledBackupForget.v1`).
+
+With an `idempotencyKey`, the removal and its receipt commit together and
+the forget runs after that commit. A retry with the same key after the row
+is gone returns the stored receipt (`deduped: true`), not
+`account_not_found`. The delete transaction re-reads the account row (the
+same incarnation) and its lease state, so an account replaced, or a lease
+changed, while the login worker shut down is never deleted on stale checks.
+Capability `account.remove.receiptReplay.v1`.
+
+### Exact ids for cleanup
+
+`account.credentials.enable`, `account.credentials.disable`,
+`account.credentials.refresh`, `account.remove` and `account.lease.remove`
+take `exactId: true`. With it, `id` must equal an existing account id
+exactly; a label or alias never matches, and anything else is
+`account_not_found`. `account.remove` also refuses if the row was removed
+and added again during the call. `account.lease.remove` with `exactId`
+refuses a missing id instead of reporting `disposition: "absent"`. Use it
+for automated cleanup and rollback (including `enable` as a rollback), so a
+job never acts on a different account that now answers to the same
+selector. Capability `account.exactId.v1`.
+
+### Pinned incarnation
+
+`account.remove`, `account.credentials.enable` and
+`account.credentials.disable` take `ifAddedAt: <addedAt>`, the row's
+`addedAt` as `account.get` returns it. Unless the row is still that
+incarnation, they refuse with `account_not_found`, with `details: {id, addedAt}`
+holding the row's actual `addedAt` (`null` if there is none), and change
+nothing. `account.remove` checks it in the delete transaction. The credential
+verbs check it as the credential operation starts, and `account.remove`
+refuses while that operation runs, so the row cannot be replaced under it.
+Record `addedAt` when a removal job starts: a retry after a lost reply then
+never touches an account re-created under the same id. Capability
+`account.ifAddedAt.v1`.
+
+### Removing a slot that was never signed in
+
+`account.remove {ifNeverSignedIn: true}` removes the account only if it was
+never signed in. Inside the delete transaction it refuses with
+`account_signed_in` (`details: {id, reason}`) when:
+
+- the account has a `lastLoginAt` (`last_login`);
+- it holds any credential: files in its home or vault, a native or leased
+  login, or a central credential authority (`credential`);
+- anything references it (`referenced`, with `beeIds` and `claimIds`).
+
+Use it to clean up abandoned sign-in slots. A sign-in that completes while
+the removal runs makes it refuse instead of deleting the new login.
+Capability `account.remove.ifNeverSignedIn.v1`.
+
+### Expected source
+
+`bee.swapAccount {ifAccount: <id> | null}` refuses with `account_changed`
+(`details: {beeId, account}`, the account the bee is actually on) unless the
+bee is bound to exactly that account (`null`: unbound). The check runs up front
+and again inside the rebind transaction; the bee is left untouched. A batch
+move therefore never overwrites a single-session switch or automatic recovery
+that landed after it read the bee. Capability `bee.swapAccount.ifAccount.v1`.
+
+### Swapping only between turns
+
+`bee.swapAccount {beeId, account, whenIdle: true}` refuses with `bee_busy`
+(`details: {beeId, runtimeState, reason}`) unless the bee is quiet. The bee
+is left untouched and nothing is rebound. Quiet means:
+
+- the current runtime is idle or stopped (`runtime_working`);
+- no turn is open: a delivery opens the turn when the message is marked
+  delivered, before the runtime reports it (`turn_open`);
+- no delivery is written but unconfirmed, or of unknown outcome
+  (`delivery_in_flight`);
+- no stop, revive, spawn, wake, archive or delete is queued or running
+  (`lifecycle_pending`).
+
+The daemon first applies the driver observations it has not processed yet.
+It checks again inside the rebind transaction. The stop that follows waits
+for the turn to end, so a turn that starts after the swap is never cut off.
+Without the flag, a swap works as before. Daemons advertise
+`bee.swapAccount.whenIdle.v1`, and `bee.swapAccount.whenIdle.fencedStop.v1`
+for the quiet rules and the waiting stop.
+
+Once the stop is dispatched, the bee stays `bee_busy`
+(`details.reason: "stopping"`) until the daemon observes the old
+generation exit, so a second swap cannot be admitted on top of the first.
+The stop also fences new turns: mail that arrives after the swap carried
+the session is held for the next generation instead of being delivered to
+the one being retired, so no turn is lost from the resumed history. A bee
+that was never bound but uses an account home (a legacy bee) has that
+account captured before the rebind and recorded as the retiring account,
+so it stays referenced until the old generation exits (in any swap). Capability
+`bee.swapAccount.whenIdle.fencedTurns.v1`.
+
+### Follow-ups
+
+Known gaps, none of them blocking:
+
+- A lease cleanup or credential forget cut off by SIGKILL needs a second boot
+  to finish.
+- A shadow import can race a removal that is waiting; the import is refused
+  safely.
+- A reverted model change can leave a stale `stopping` state.
+- `account.remove {ifNeverSignedIn}` leaves the Antigravity (agy) token file
+  behind.
+- Two incarnations added in the same millisecond share an `addedAt`, so
+  `ifAddedAt` cannot tell them apart.
+- Runtime generations are kept for 30 days.
 
 ## Credential status and central ownership
 

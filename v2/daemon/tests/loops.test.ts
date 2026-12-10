@@ -4159,3 +4159,22 @@ test("z01.j: huge pending metadata with a tiny tracked set probes O(tracked), ne
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a whenIdle swap's queued stop fences new turns on the generation it retires", () => {
+  const rig = makeRig();
+  try {
+    spawnIdleBee(rig);
+    rig.store.enqueueCommand("stop", "bee-1", {
+      cause: "stopped_by_system", reason: "swap_account:operator", thenRevive: true,
+      waitForIdle: true, waitForTurnEnd: true, fenceNewTurns: true,
+    }, { notBefore: Date.now() + 3_600_000 });
+    const late = rig.store.send("bee-1", "arrives after the transcript was carried").message;
+    rig.core.step();
+    rig.core.step();
+    rig.core.step();
+    assert.deepEqual(rig.driver.deliveredIds, [], "no late turn lands on the retiring generation");
+    assert.equal(rig.store.getMessage(late.id)?.deliveredAt, null, "the mail waits for the next generation");
+  } finally {
+    rig.cleanup();
+  }
+});

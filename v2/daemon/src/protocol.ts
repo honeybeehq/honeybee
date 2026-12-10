@@ -372,6 +372,121 @@ export const DAEMON_CAPABILITIES = [
   "bee.setEnv.v1",
   /** `account.rename {id, label}` — trimmed, 1..200 characters; changes only the label (emits `account.put`). */
   "account.rename.v1",
+  /** `account.lease.remove {ifUnreferenced: true}` — under the lease write lock, refuses `account_referenced` (`details: {beeIds, claimIds: []}`) while any bee of any lifecycle is bound to the leased copy, deleting nothing. */
+  "account.lease.remove.ifUnreferenced.v1",
+  /** `account.remove` forgets the disabled credential backup only after the account row is removed; an `account_referenced` refusal keeps it. */
+  "account.remove.keepsBackupOnRefusal.v1",
+  /** `account_referenced` errors carry `details: {beeIds: string[], claimIds: string[]}`. */
+  "account.referenced.data.v1",
+  /** `bee.swapAccount {whenIdle: true}` — refuses `bee_busy` (`details: {beeId, runtimeState}`), bee untouched, while the current runtime is booting/running (the view's `working`), checked synchronously with the rebind. */
+  "bee.swapAccount.whenIdle.v1",
+  /**
+   * `account.remove` journals the credential-backup forget in the transaction
+   * that deletes the row and finishes it after commit (or at boot, keyed by
+   * the removed incarnation); a refusal, failed forget or crash keeps the backup.
+   */
+  "account.remove.journaledBackupForget.v1",
+  /**
+   * `account_referenced` (account.remove and lease.remove {ifUnreferenced}) also
+   * counts: unbound legacy bees using the account home, live generations still
+   * running on it (credential-stamped, or retiring after a swap until they
+   * exit), in-flight handoffs to it, and live admission claims (`claimIds`).
+   */
+  "account.references.inflight.v1",
+  /**
+   * `account.lease.remove {ifUnreferenced}` revokes and retires the grant in
+   * the reference-checked transaction BEFORE material cleanup; a later
+   * `account.lease.install` of the same share at a lower epoch, or the same
+   * epoch without a later expiry, refuses `account_lease_conflict`
+   * (`details.reason: "lease_retired"`). Node-local: the authority must stop
+   * re-granting itself.
+   */
+  "account.lease.remove.retiresGrant.v1",
+  /** `account.backfill` leaves home matches on a revoked, unknown or mid-write lease unbound (`refused`). */
+  "account.backfill.leaseFenced.v1",
+  /**
+   * `bee.swapAccount {whenIdle}` drains driver observations, re-checks inside
+   * the rebind transaction, and also refuses `bee_busy` for an open turn, a
+   * written-but-unconfirmed delivery or a pending lifecycle command
+   * (`details.reason`); its stop waits for the turn to end (`waitForTurnEnd`).
+   */
+  "bee.swapAccount.whenIdle.fencedStop.v1",
+  /**
+   * `exactId: true` on `account.credentials.enable|disable|refresh`,
+   * `account.remove` and `account.lease.remove`: `id` must equal an existing
+   * account id exactly (never a label or alias), else `account_not_found`;
+   * `account.remove` also refuses if the row was replaced mid-call.
+   */
+  "account.exactId.v1",
+  /**
+   * `bee.swapAccount {ifAccount: <id> | null}`: unless the bee is bound to
+   * exactly that account when the rebind transaction runs, refuse
+   * `account_changed` (`details: {beeId, account}`) with the bee untouched.
+   */
+  "bee.swapAccount.ifAccount.v1",
+  /**
+   * A keyed `account.remove` replays its receipt (`deduped: true`) after the
+   * row is gone, and forgets the credential backup only after the receipt
+   * transaction commits; the delete re-reads the account incarnation and lease
+   * state inside its transaction.
+   */
+  "account.remove.receiptReplay.v1",
+  /**
+   * `bee.swapAccount {whenIdle}`: the retired generation stays `bee_busy`
+   * (`details.reason: "stopping"`) from stop dispatch until its exit is
+   * observed; its stop fences new turns (mail waits for the next generation);
+   * a legacy home-matched source is captured and retired by account.
+   */
+  "bee.swapAccount.whenIdle.fencedTurns.v1",
+  /**
+   * `account.lease.remove {ifUnreferenced}` journals its material cleanup in
+   * the revoking transaction and resumes it at boot; until it finishes,
+   * `account.remove` and `account.lease.install` of that id refuse
+   * `lease_unavailable` (`details.reason: "lease_cleanup_pending"`). The
+   * retirement floor is kept per share id and only rises.
+   */
+  "account.lease.remove.cleanupJournal.v1",
+  /**
+   * `bee.import` holds its account from resolution until the bee and its claim
+   * commit together; `account.remove` and `account.lease.remove
+   * {ifUnreferenced}` refuse `account_referenced` meanwhile.
+   */
+  "bee.import.accountHold.v1",
+  /**
+   * `account.remove {ifNeverSignedIn: true}`: inside the delete transaction,
+   * refuse `account_signed_in` (`details: {id, reason: "last_login" |
+   * "credential" | "referenced", beeIds?, claimIds?}`) unless the account has
+   * no lastLoginAt, no credential and no references. Nothing is removed.
+   */
+  "account.remove.ifNeverSignedIn.v1",
+  /**
+   * `ifAddedAt: <addedAt>` on `account.remove`, `account.credentials.enable`
+   * and `account.credentials.disable`: unless the row is that incarnation,
+   * refuse `account_not_found` (`details: {id, addedAt}`, the row's actual
+   * addedAt or null). Checked with the mutation. `account.get` returns
+   * `account.addedAt`.
+   */
+  "account.ifAddedAt.v1",
+  /**
+   * A launching generation records the credential home it actually runs with
+   * (the spawn spec it receives, after agent aliasing and the Cell rewrite; a
+   * relative home resolved against its launch cwd; symlinks resolved;
+   * version-stamped). A generation adopted with no current record counts for
+   * every account with a home variable only while its process is proven to
+   * be the launched one (bound identity, or a legacy pid with a matching
+   * start time whose argv is that generation's HSR runner); otherwise for none. Until its
+   * exit is observed it references that account for `account.remove` and
+   * `account.lease.remove {ifUnreferenced}`, whatever bee.env says later; the
+   * same live-generation set (bound, stamped, retiring after a swap, or
+   * launched on the home) refuses central credential enable/disable.
+   */
+  "account.references.effectiveHome.v1",
+  /**
+   * Lease installs and removals of one share run one at a time across local
+   * rows: an install's retirement-floor check and its publication never
+   * straddle a guarded removal's retirement of that share.
+   */
+  "account.lease.shareSerialized.v1",
 ] as const;
 export type DaemonCapability = (typeof DAEMON_CAPABILITIES)[number];
 
@@ -495,8 +610,13 @@ export const RPC_ERROR_CODES = [
   "account_pause_owned",
   /** The account's harness differs from the bee's agent (spawn / swap). */
   "harness_mismatch",
-  /** `account.remove` while bees still reference the account. */
+  /** `account.remove` (or `account.lease.remove {ifUnreferenced}`) while bees or admission claims still reference the account; `details: {beeIds, claimIds}`. */
   "account_referenced",
+  /** `bee.swapAccount {whenIdle: true}` while the bee's current runtime is mid-turn (booting/running); the bee is untouched. */
+  "bee_busy",
+  /** `bee.swapAccount {ifAccount}` when the bee is no longer bound to that account; the bee is untouched (`details: {beeId, account}`). */
+  "account_changed",
+  "account_signed_in",
   /** `auto` found no usable account (none registered/credentialed, all paused, or none untried). */
   "account_unavailable",
   "agy_account_required",
@@ -1474,6 +1594,8 @@ export interface AccountBackfillResult extends DedupMarkers {
   dryRun: boolean;
   bound: Array<{ beeId: string; account: string; home: string }>;
   unmatched: Array<{ beeId: string; home: string }>;
+  /** `account.backfill.leaseFenced.v1`: home matches on a leased account that is revoked, unknown or mid lease write stay unbound. */
+  refused?: Array<{ beeId: string; account: string; home: string; code: string }>;
 }
 
 export interface AccountNativeBackupStatus {
@@ -1568,6 +1690,10 @@ export interface AccountLeaseRemoveParams {
   checkOnly?: boolean;
   discardNative?: boolean;
   confirm?: boolean;
+  /** Refuse `account_referenced` (`details: {beeIds, claimIds: []}`), deleting nothing, while any bee (any lifecycle) is bound to this account. */
+  ifUnreferenced?: boolean;
+  /** account.exactId.v1: a missing row refuses `account_not_found` instead of `disposition: "absent"`. */
+  exactId?: boolean;
 }
 
 export interface AccountLeaseRemoveResult {
@@ -1772,6 +1898,13 @@ export interface SwapAccountParams {
   onlyAccountIds?: string[];
   allocationClaim?: AccountAdmissionClaim;
   quotaRecoveryId?: string;
+  /**
+   * Refuse `bee_busy` (`details: {beeId, runtimeState, reason}`), nothing rebound, unless the bee is quiet:
+   * runtime idle/stopped, no open turn, no unconfirmed delivery, no pending lifecycle command.
+   */
+  whenIdle?: boolean;
+  /** Expected current account (null = unbound); otherwise `account_changed` (`details: {beeId, account}`), bee untouched. */
+  ifAccount?: string | null;
 }
 
 export interface AccountPinListResult {

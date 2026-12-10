@@ -2344,6 +2344,8 @@ export class DaemonCore {
         // that jumped the queue).
         const handoff = this.store.activeHandoffOf(rt.beeId);
         if (handoff && handoffFencesSource(handoff.phase)) continue;
+        // A whenIdle swap's stop fences new turns on the generation it retires.
+        if (this.store.turnsFencedByStop(rt.beeId, rt.generation)) continue;
         const handoffSeedId = this.store.pendingHandoffSeedMessageId(rt.beeId);
         const seedId = handoffSeedId ?? humanState.seed;
         const seedCandidate = seedId == null ? null : pending.find((m) => m.id === seedId) ?? null;

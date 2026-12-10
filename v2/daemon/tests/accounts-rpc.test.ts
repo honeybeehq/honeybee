@@ -21,14 +21,15 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn as spawnChild } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DAEMON_CAPABILITIES, RpcError, type ListResult, type MailboxResult, type SendRpcResult, type SnapshotResult, type SpawnResult, type ViewResult, type WatchFrame } from "../src/protocol.ts";
+import { DAEMON_CAPABILITIES, RpcError, type HealthResult, type ListResult, type MailboxResult, type SendRpcResult, type SnapshotResult, type SpawnResult, type ViewResult, type WatchFrame } from "../src/protocol.ts";
 import type {
   AccountAddResult,
   AccountBackfillResult,
@@ -50,6 +51,7 @@ import { openCoreStore, type MirrorAccountRow } from "../../core/src/index.ts";
 import type { RpcClient } from "../../cli/src/client.ts";
 import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helpers.ts";
 import { claudeProjectKey } from "../../adapters/src/claude.ts";
+import { inspectProcess } from "../../harness/src/processIdentity.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE_CLAUDE = join(here, "..", "..", "driver-hsr", "test-agent", "fake-claude.mjs");
@@ -178,6 +180,10 @@ test("rpc.accounts.1: CRUD verbs, typed errors, idempotent add, spawn binding (e
     await client.request("account.unpause", { id: "stub-alpha-one" });
     // remove refused while referenced; ok after the bees are deleted
     await rejects(() => client.request("account.remove", { id: "stub-alpha-one" }), "account_referenced");
+    assert.ok(client.capabilities.includes("account.referenced.data.v1"));
+    await assert.rejects(client.request("account.remove", { id: "stub-alpha-one" }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced"
+      && JSON.stringify(error.details) === JSON.stringify({ beeIds: [explicit.beeId, auto.beeId].sort(), claimIds: [] }));
     const gotRef = await client.request<AccountGetResult>("account.get", { id: "stub-alpha-one" });
     assert.deepEqual(gotRef.bees.sort(), [explicit.beeId, auto.beeId].sort());
     const removed = await client.request<AccountRemoveResult>("account.remove", { id: "stub-two" });
@@ -1347,10 +1353,78 @@ test("rpc central credentials: per-account opt-in/status/lease/disable, idempote
     assert.equal(disabled.phase, "disabled");
     assert.ok(readFileSync(join(dir, "vault", "claude", "claude-pilot", ".credentials.json"), "utf8").includes("ROTATED_REFRESH_1"));
     assert.equal((await client.request<{ phase: string }>("account.credentials.status", { id: "claude-second" }))!.phase, "ready", "disabling one account leaves the other enrolled");
+    // A claim-only `account_referenced` refusal keeps the disabled backup; it is
+    // forgotten only once the row is really removed.
+    assert.ok(existsSync(authorityPath), "disable keeps the authority as the credential backup");
+    client.close();
+    await daemon.stop();
+    daemon = null;
+    const offline = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    offline.reserveAccountAdmission({
+      id: "claim-keeps-backup", requestKey: "claim-keeps-backup-key", scope: "claude:provider-accounts", account: "claude-pilot",
+      operation: "spawn", units: 1, expiresAt: Date.now() + 3_600_000, reconcileAfterGeneration: 0, receipt: { version: 1 },
+    });
+    offline.close();
+    daemon = await startDaemon(dir, { env: { HIVE_CLAUDE_OAUTH_TOKEN_URL: oauth.url } });
+    const after = await daemon.client();
+    assert.ok(after.capabilities.includes("account.remove.keepsBackupOnRefusal.v1"));
+    await assert.rejects(after.request("account.remove", { id: "claude-pilot" }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced"
+      && JSON.stringify(error.details) === JSON.stringify({ beeIds: [], claimIds: ["claim-keeps-backup"] }));
+    assert.ok(existsSync(authorityPath), "a claim-only refusal keeps the credential backup");
+    assert.equal((await after.request<AccountGetResult>("account.get", { id: "claude-pilot" })).account.id, "claude-pilot");
+    after.close();
+    await daemon.stop();
+    daemon = null;
+    const releasing = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    releasing.releaseAccountAdmission("claim-keeps-backup");
+    releasing.close();
+    daemon = await startDaemon(dir, { env: { HIVE_CLAUDE_OAUTH_TOKEN_URL: oauth.url } });
+    const last = await daemon.client();
+    // A keyed removal runs inside its receipt transaction; the forget waits for
+    // that commit, so the backup is gone when the call returns, and a replay
+    // after the row is gone returns the receipt instead of account_not_found.
+    assert.ok(last.capabilities.includes("account.remove.receiptReplay.v1"));
+    assert.equal((await last.request<AccountRemoveResult>("account.remove", { id: "claude-pilot", exactId: true, idempotencyKey: "remove-pilot" })).account.id, "claude-pilot");
+    assert.ok(!existsSync(authorityPath), "the backup is forgotten once the row is removed");
+    const replayed = await last.request<AccountRemoveResult & { deduped?: boolean }>("account.remove", { id: "claude-pilot", exactId: true, idempotencyKey: "remove-pilot" });
+    assert.equal(replayed.account.id, "claude-pilot");
+    assert.equal(replayed.deduped, true, "a lost response replays from its receipt");
+    assert.ok(last.capabilities.includes("account.remove.journaledBackupForget.v1"));
+    // A forget that fails part-way (the main backup unlinked, the previous copy
+    // not) used to roll the row back with the backup gone. Now the row deletion
+    // and the forget intent commit first; the daemon finishes the forget later.
+    await last.request("account.credentials.disable", { id: "claude-second", idempotencyKey: "central-disable-second" });
+    const secondAuthority = join(dir, "vault", ".credential-authorities", "claude-second.json");
+    const secondPrevious = join(dir, "vault", ".credential-authorities", "claude-second.previous.json");
+    assert.ok(existsSync(secondAuthority));
+    rmSync(secondPrevious, { force: true });
+    mkdirSync(join(secondPrevious, "blocker"), { recursive: true });
+    assert.equal((await last.request<AccountRemoveResult>("account.remove", { id: "claude-second" })).account.id, "claude-second");
+    await rejects(() => last.request("account.get", { id: "claude-second" }), "account_not_found");
+    assert.match(readFileSync(join(dir, "hived.log"), "utf8"), /account\.remove\.backup_forget_pending account=claude-second/);
+    last.close();
+    await daemon.stop();
+    daemon = null;
+    const journal = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    assert.deepEqual(journal.listAccountCredentialForgets().map(row => row.account.id), ["claude-second"], "the forget stays journaled");
+    journal.close();
+    rmSync(secondPrevious, { recursive: true, force: true });
+    daemon = await startDaemon(dir, { env: { HIVE_CLAUDE_OAUTH_TOKEN_URL: oauth.url } });
+    const booted = await daemon.client();
+    await waitFor(() => readFileSync(join(dir, "hived.log"), "utf8").includes("account.remove.backup_forgotten account=claude-second") ? true : null, "boot finishes the journaled forget");
+    assert.ok(!existsSync(secondAuthority), "the backup is forgotten after boot");
+    booted.close();
+    await daemon.stop();
+    daemon = null;
+    const cleared = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    assert.deepEqual(cleared.listAccountCredentialForgets(), []);
+    cleared.close();
+    daemon = await startDaemon(dir, { env: { HIVE_CLAUDE_OAUTH_TOKEN_URL: oauth.url } });
     for (const secret of ["CENTRAL_REFRESH_FIXTURE", "SECOND_REFRESH_FIXTURE", "EXPIRED_REFRESH_FIXTURE", "REFUSED_REFRESH_FIXTURE", "ROTATED_REFRESH_"]) {
       assert.ok(!daemon.output().includes(secret), `daemon output must not carry ${secret}`);
+      assert.ok(!readFileSync(join(dir, "hived.log"), "utf8").includes(secret), `no daemon log across restarts carries ${secret}`);
     }
-    client.close();
   } finally { if (daemon) await daemon.stop(); await oauth.close(); cleanup(); }
 });
 
@@ -1503,6 +1577,585 @@ test("rpc.accounts.2c: bee.swapAccount (fake-claude) recovers a lost session id 
   } finally {
     if (process.env.HB_DEBUG && existsSync(join(dir, "hived.log"))) process.stderr.write(readFileSync(join(dir, "hived.log"), "utf8"));
     if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.lease-ifUnreferenced: guarded lease removal counts bees, legacy home users and live claims, deletes nothing when refused, retires the grant; backfill never binds a revoked lease", async () => {
+  const { dir, cleanup } = makeDaemonDir({
+    agents: { claude: { command: process.execPath, args: [FAKE_CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], adapter: "claude" } },
+  });
+  let daemon: DaemonHandle | null = null;
+  let client: RpcClient | null = null;
+  const restart = async (offline?: (store: ReturnType<typeof openCoreStore>) => void) => {
+    client?.close();
+    await daemon?.stop();
+    if (offline) { const store = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true }); try { offline(store); } finally { store.close(); } }
+    daemon = await startDaemon(dir);
+    client = await daemon.client();
+    return client;
+  };
+  try {
+    let c = await restart();
+    for (const capability of ["account.lease.remove.ifUnreferenced.v1", "account.references.inflight.v1", "account.lease.remove.retiresGrant.v1", "account.backfill.leaseFenced.v1"]) assert.ok(c.capabilities.includes(capability), capability);
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const raw = JSON.stringify({ claudeAiOauth: { accessToken: "FAKE-UNREFERENCED-ACCESS", refreshToken: "", expiresAt: expiresAt * 1000 } });
+    const grant = (id: string, shareId: string, at = expiresAt) => ({ id, harness: "claude", label: id, shareId, authorityNodeId: "dummy-authority", epoch: 1, expiresAt: at, files: [{ homeRelPath: ".credentials.json", contentB64: Buffer.from(raw).toString("base64"), mode: 0o600 }] });
+    const installed = await c.request<any>("account.lease.install", grant("claude-borrowed", "share-unreferenced"));
+    const other = await c.request<any>("account.lease.install", grant("claude-other", "share-other"));
+    const id = installed.account.id as string;
+    const material = join(installed.account.homePath, ".credentials.json");
+    const refusal = (beeIds: string[], claimIds: string[]) => (error: unknown) => error instanceof RpcError && error.code === "account_referenced"
+      && JSON.stringify(error.details) === JSON.stringify({ beeIds: [...beeIds].sort(), claimIds });
+
+    // 1. A bee of any lifecycle (archived here) holds the copy.
+    const spawned = await c.request<SpawnResult>("spawn", { name: "borrower", agent: "claude", cwd: dir, account: id });
+    await c.request("archive", { beeId: spawned.beeId });
+    await rejects(() => c.request("account.lease.remove", { id, ifUnreferenced: "yes" }), "invalid_request");
+    for (const checkOnly of [false, true]) await assert.rejects(c.request("account.lease.remove", { id, ifUnreferenced: true, checkOnly }), refusal([spawned.beeId], []));
+    await c.request("delete", { beeId: spawned.beeId });
+    await waitFor(async () => (await c.request<AccountGetResult>("account.get", { id })).bees.length === 0 ? true : null, "borrower deleted");
+
+    // 2. A live admission claim and an unbound legacy bee on the leased home hold it too.
+    let legacyId = "", legacyOtherId = "";
+    c = await restart(store => {
+      store.reserveAccountAdmission({ id: "claim-lent", requestKey: "claim-lent-key", scope: "claude:provider-accounts", account: id,
+        operation: "spawn", units: 1, expiresAt: Date.now() + 3_600_000, reconcileAfterGeneration: 0, receipt: { version: 1 } });
+      legacyId = store.createBee({ name: "legacy", agent: "claude", substrate: "hsr", cwd: dir, env: { CLAUDE_CONFIG_DIR: installed.account.homePath } }).bee.id;
+      legacyOtherId = store.createBee({ name: "legacy-other", agent: "claude", substrate: "hsr", cwd: dir, env: { CLAUDE_CONFIG_DIR: other.account.homePath } }).bee.id;
+    });
+    await assert.rejects(c.request("account.lease.remove", { id, ifUnreferenced: true }), refusal([legacyId], ["claim-lent"]));
+    assert.equal(readFileSync(material, "utf8"), raw, "refused: nothing deleted");
+    assert.equal((await c.request<AccountGetResult>("account.get", { id })).account.leasedFrom?.revokedAt, null, "refused: not revoked");
+
+    // 3. Backfill never binds a legacy bee to a revoked lease (an unguarded removal revoked it).
+    await c.request("account.lease.remove", { id: other.account.id });
+    const backfill = await c.request<AccountBackfillResult>("account.backfill", {});
+    assert.ok(!backfill.bound.some(row => row.beeId === legacyOtherId), "not bound to the revoked lease");
+    assert.ok(backfill.bound.some(row => row.beeId === legacyId && row.account === id), "the live lease still binds its legacy user");
+    assert.deepEqual(backfill.refused?.find(row => row.beeId === legacyOtherId), { beeId: legacyOtherId, account: other.account.id, home: other.account.homePath, code: "account_lease_revoked" });
+
+    // 4. Unreferenced: revoked and retired before cleanup; the grant's replay never restores it.
+    c = await restart(store => {
+      store.releaseAccountAdmission("claim-lent");
+      store.setBeeAccount(legacyId, null);
+      store.setBeeEnv(legacyId, {});
+    });
+    const revoked = await c.request<any>("account.lease.remove", { id, ifUnreferenced: true });
+    assert.equal(revoked.disposition, "revoked");
+    assert.equal(existsSync(material), false);
+    await assert.rejects(c.request("account.lease.install", grant("claude-borrowed", "share-unreferenced")), (error: unknown) => error instanceof RpcError
+      && error.code === "account_lease_conflict" && error.details?.reason === "lease_retired");
+    assert.equal(existsSync(material), false, "the replay restored nothing");
+    assert.notEqual((await c.request<AccountGetResult>("account.get", { id })).account.leasedFrom?.revokedAt, null);
+    const renewed = await c.request<any>("account.lease.install", grant("claude-borrowed", "share-unreferenced", expiresAt + 600));
+    assert.equal(renewed.account.leasedFrom.revokedAt, null, "a newer grant from the authority re-lends");
+    c.close();
+  } finally {
+    (client as RpcClient | null)?.close();
+    if (daemon) await (daemon as DaemonHandle).stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.whenIdle: bee.swapAccount {whenIdle} refuses bee_busy mid-turn with the bee untouched, and swaps once the turn ends", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const client = await daemon.client();
+    assert.ok(client.capabilities.includes("bee.swapAccount.whenIdle.v1"));
+    assert.ok(client.capabilities.includes("bee.swapAccount.whenIdle.fencedStop.v1"));
+    await client.request("account.add", { harness: "stub", label: "from", id: "stub-from" });
+    await client.request("account.add", { harness: "stub", label: "to", id: "stub-to" });
+    const spawned = await client.request<SpawnResult>("spawn", { name: "busy", agent: "stub", cwd: dir, account: "stub-from" });
+    await waitState(client, spawned.beeId, "idle", "idle after boot");
+    const release = join(dir, "turn-release");
+    await client.request("send", { beeId: spawned.beeId, body: `@wait-file:${release}` });
+    await waitState(client, spawned.beeId, "running", "mid-turn");
+    await rejects(() => client.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", whenIdle: "yes" }), "invalid_request");
+    await assert.rejects(client.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", whenIdle: true, idempotencyKey: "swap-when-idle" }), (error: unknown) => error instanceof RpcError
+      && error.code === "bee_busy" && error.details?.beeId === spawned.beeId && error.details?.runtimeState === "running" && error.details?.reason === "runtime_working");
+    const untouched = await client.request<ViewResult>("view", { beeId: spawned.beeId });
+    assert.equal(untouched.bee?.account, "stub-from", "nothing rebound");
+    assert.equal(untouched.view.runtimeState, "running", "the turn is not interrupted");
+    writeFileSync(release, "");
+    await waitState(client, spawned.beeId, "idle", "turn ended");
+    const swapped = await client.request<SwapAccountResult>("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", whenIdle: true, idempotencyKey: "swap-when-idle" });
+    assert.equal(swapped.to, "stub-to");
+    assert.equal(swapped.action, "stop_then_revive");
+    client.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.exactId: destructive account verbs with exactId never resolve a label or alias, and refuse a missing id", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const client = await daemon.client();
+    assert.ok(client.capabilities.includes("account.exactId.v1"));
+    await client.request("account.add", { harness: "stub", label: "gmail", id: "stub-personal" });
+    await client.request("account.add", { harness: "stub", label: "doomed", id: "stub-doomed" });
+    // "gmail" resolves to stub-personal as a selector, but is not an account id.
+    assert.equal((await client.request<AccountGetResult>("account.get", { id: "gmail" })).account.id, "stub-personal");
+    for (const verb of ["account.remove", "account.credentials.enable", "account.credentials.disable", "account.credentials.refresh"] as const) {
+      await rejects(() => client.request(verb, { id: "gmail", exactId: true, idempotencyKey: `exact-${verb}` }), "account_not_found");
+    }
+    await rejects(() => client.request("account.remove", { id: "stub-personal", exactId: "yes" }), "invalid_request");
+    assert.equal((await client.request<AccountGetResult>("account.get", { id: "stub-personal" })).account.label, "gmail", "nothing was resolved by label");
+    // lease.remove: a missing id is a refusal with exactId, not `absent`.
+    assert.equal((await client.request<any>("account.lease.remove", { id: "stub-gone" })).disposition, "absent");
+    await rejects(() => client.request("account.lease.remove", { id: "stub-gone", exactId: true }), "account_not_found");
+    // The exact id itself still works.
+    assert.equal((await client.request<AccountRemoveResult>("account.remove", { id: "stub-doomed", exactId: true })).account.id, "stub-doomed");
+    await rejects(() => client.request("account.remove", { id: "stub-doomed", exactId: true }), "account_not_found");
+    client.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.ifAccount: bee.swapAccount {ifAccount} refuses account_changed with the bee untouched unless the bee is still on that account", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const client = await daemon.client();
+    assert.ok(client.capabilities.includes("bee.swapAccount.ifAccount.v1"));
+    for (const id of ["stub-from", "stub-to", "stub-batch"]) await client.request("account.add", { harness: "stub", label: id, id });
+    const spawned = await client.request<SpawnResult>("spawn", { name: "moved", agent: "stub", cwd: dir, account: "stub-from" });
+    await waitState(client, spawned.beeId, "idle", "idle after boot");
+    await rejects(() => client.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", ifAccount: 7 }), "invalid_request");
+    // A single-session switch lands first...
+    const single = await client.request<SwapAccountResult>("bee.swapAccount", { beeId: spawned.beeId, account: "stub-to", ifAccount: "stub-from" });
+    assert.equal(single.to, "stub-to");
+    // ...so a batch move that read the bee on stub-from must not overwrite it.
+    await assert.rejects(client.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-batch", ifAccount: "stub-from", idempotencyKey: "batch-1" }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_changed" && error.details?.beeId === spawned.beeId && error.details?.account === "stub-to");
+    await rejects(() => client.request("bee.swapAccount", { beeId: spawned.beeId, account: "stub-batch", ifAccount: null }), "account_changed");
+    const untouched = await client.request<ViewResult>("view", { beeId: spawned.beeId });
+    assert.equal(untouched.bee?.account, "stub-to", "the refused batch move rebound nothing");
+    const batch = await client.request<SwapAccountResult>("bee.swapAccount", { beeId: spawned.beeId, account: "stub-batch", ifAccount: "stub-to", idempotencyKey: "batch-2" });
+    assert.equal(batch.to, "stub-batch");
+    client.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.legacySource: swapping a legacy home-matched bee records its source account as retiring, so it stays referenced until the old generation exits", async () => {
+  const { dir, cleanup } = makeDaemonDir({
+    agents: { claude: { command: process.execPath, args: [FAKE_CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], adapter: "claude" } },
+  });
+  let daemon: DaemonHandle | null = null;
+  try {
+    seedVault(dir, "claude", "claude-a", ".credentials.json", '{"claudeAiOauth":{"accessToken":"a","expiresAt":4102444800000}}');
+    seedVault(dir, "claude", "claude-b", ".credentials.json", '{"claudeAiOauth":{"accessToken":"b","expiresAt":4102444800000}}');
+    daemon = await startDaemon(dir);
+    const client = await daemon.client();
+    assert.ok(client.capabilities.includes("bee.swapAccount.whenIdle.fencedTurns.v1"));
+    await client.request("account.add", { harness: "claude", label: "a", importExisting: true });
+    await client.request("account.add", { harness: "claude", label: "b", importExisting: true });
+    const homeA = join(dir, "homes", "claude-a");
+    // An older, unbound bee whose env names account a's home (what backfill would bind).
+    const spawned = await client.request<SpawnResult>("spawn", { name: "legacy", agent: "claude", cwd: dir, account: null, env: { CLAUDE_CONFIG_DIR: homeA } });
+    const first = await client.request<SendRpcResult>("send", { beeId: spawned.beeId, body: "hello" });
+    await waitDelivered(client, spawned.beeId, first.messageId, "first delivered");
+    await waitState(client, spawned.beeId, "idle", "idle after hello");
+    assert.equal((await client.request<ViewResult>("view", { beeId: spawned.beeId })).bee?.account ?? null, null, "unbound");
+    const swapped = await client.request<SwapAccountResult>("bee.swapAccount", { beeId: spawned.beeId, account: "claude-b" });
+    assert.equal(swapped.from, null);
+    assert.equal(swapped.action, "stop_then_revive");
+    client.close();
+    await daemon.stop();
+    daemon = null;
+    const store = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    try {
+      const stop = store.getCommand(swapped.commandId!);
+      assert.equal(stop?.args.retiringAccount, "claude-a", "the legacy source is captured before the rebind replaced its home env");
+    } finally { store.close(); }
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.leaseCleanup: a guarded lease removal whose cleanup fails stays journaled, fences removal and reinstall, and finishes at boot; the retired floor follows the share", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  let home = "";
+  try {
+    daemon = await startDaemon(dir);
+    let c = await daemon.client();
+    for (const capability of ["account.lease.remove.cleanupJournal.v1", "account.remove.receiptReplay.v1", "bee.import.accountHold.v1"]) assert.ok(c.capabilities.includes(capability), capability);
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const raw = JSON.stringify({ claudeAiOauth: { accessToken: "FAKE-CLEANUP-ACCESS", refreshToken: "", expiresAt: expiresAt * 1000 } });
+    const grant = (id: string, at = expiresAt) => ({ id, harness: "claude", label: id, shareId: "share-cleanup", authorityNodeId: "dummy-authority", epoch: 1, expiresAt: at, files: [{ homeRelPath: ".credentials.json", contentB64: Buffer.from(raw).toString("base64"), mode: 0o600 }] });
+    const installed = await c.request<any>("account.lease.install", grant("claude-lent"));
+    const id = installed.account.id as string;
+    home = join(dir, "vault", "claude", id);
+    const material = join(home, ".credentials.json");
+    assert.ok(existsSync(material), "the vault holds a copy");
+    chmodSync(home, 0o500); // the vault copy cannot be unlinked: cleanup fails after the revoke committed
+    await rejects(() => c.request("account.lease.remove", { id, ifUnreferenced: true }), "account_lease_remove_unavailable");
+    assert.ok(existsSync(material));
+    const pending = (error: unknown) => error instanceof RpcError && error.code === "lease_unavailable" && error.details?.reason === "lease_cleanup_pending";
+    await assert.rejects(c.request("account.remove", { id }), pending, "the row is not deleted under half-removed material");
+    await assert.rejects(c.request("account.lease.install", grant("claude-lent", expiresAt + 600)), pending, "nor reused by a newer grant");
+    c.close();
+    await daemon.stop();
+    daemon = null;
+    const journal = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    try { assert.deepEqual(journal.listLeaseCleanups(), [id], "the cleanup survives the restart"); } finally { journal.close(); }
+    chmodSync(home, 0o700);
+    daemon = await startDaemon(dir);
+    c = await daemon.client();
+    await waitFor(() => readFileSync(join(dir, "hived.log"), "utf8").includes(`account.lease.cleanup_resumed account=${id}`) ? true : null, "boot finishes the cleanup");
+    assert.equal(existsSync(material), false, "the material is gone");
+    // The floor is the share's, not the row's: the same grant under another id is still retired.
+    await assert.rejects(c.request("account.lease.install", grant("claude-renamed")), (error: unknown) => error instanceof RpcError
+      && error.code === "account_lease_conflict" && error.details?.reason === "lease_retired");
+    assert.equal((await c.request<AccountRemoveResult>("account.remove", { id })).account.id, id, "removable once the cleanup is done");
+    c.close();
+    await daemon.stop();
+    daemon = null;
+    const cleared = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    try { assert.deepEqual(cleared.listLeaseCleanups(), []); } finally { cleared.close(); }
+  } finally {
+    if (home) try { chmodSync(home, 0o700); } catch { /* removed */ }
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.ifNeverSignedIn: account.remove {ifNeverSignedIn} removes only a slot that was never signed in, holds no credential and nothing references", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    seedVault(dir, "claude", "claude-cred", ".credentials.json", '{"claudeAiOauth":{"accessToken":"c","expiresAt":4102444800000}}');
+    daemon = await startDaemon(dir);
+    let c = await daemon.client();
+    assert.ok(c.capabilities.includes("account.remove.ifNeverSignedIn.v1"));
+    await c.request("account.add", { harness: "claude", label: "cred", importExisting: true });
+    for (const label of ["clean", "login", "claimed"]) await c.request("account.add", { harness: "claude", label });
+    c.close();
+    await daemon.stop();
+    daemon = null;
+    const offline = openCoreStore(join(dir, "core.sqlite3"), { ephemeral: true });
+    try {
+      offline.recordAccountLogin("claude-login");
+      offline.reserveAccountAdmission({ id: "claim-slot", requestKey: "claim-slot-key", scope: "claude:provider-accounts", account: "claude-claimed",
+        operation: "spawn", units: 1, expiresAt: Date.now() + 3_600_000, reconcileAfterGeneration: 0, receipt: { version: 1 } });
+    } finally { offline.close(); }
+    daemon = await startDaemon(dir);
+    c = await daemon.client();
+    const signedIn = (reason: string, extra: Record<string, unknown> = {}) => (error: unknown) => error instanceof RpcError && error.code === "account_signed_in"
+      && JSON.stringify(error.details) === JSON.stringify({ id: (error.details as { id: string }).id, reason, ...extra });
+    await rejects(() => c.request("account.remove", { id: "claude-clean", ifNeverSignedIn: "yes" }), "invalid_request");
+    await assert.rejects(c.request("account.remove", { id: "claude-cred", exactId: true, ifNeverSignedIn: true }), signedIn("credential"));
+    await assert.rejects(c.request("account.remove", { id: "claude-login", exactId: true, ifNeverSignedIn: true }), signedIn("last_login"));
+    await assert.rejects(c.request("account.remove", { id: "claude-claimed", exactId: true, ifNeverSignedIn: true }), signedIn("referenced", { beeIds: [], claimIds: ["claim-slot"] }));
+    for (const id of ["claude-cred", "claude-login", "claude-claimed"]) assert.equal((await c.request<AccountGetResult>("account.get", { id })).account.id, id, `${id} kept`);
+    const removed = await c.request<AccountRemoveResult>("account.remove", { id: "claude-clean", exactId: true, ifNeverSignedIn: true, idempotencyKey: "remove-slot" });
+    assert.equal(removed.account.id, "claude-clean");
+    await rejects(() => c.request("account.get", { id: "claude-clean" }), "account_not_found");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.ifAddedAt: account.remove and credentials enable/disable pinned to an incarnation refuse account_not_found {id, addedAt} for any other row", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    assert.ok(c.capabilities.includes("account.ifAddedAt.v1"));
+    await c.request("account.add", { harness: "claude", label: "pin" });
+    const first = (await c.request<AccountGetResult>("account.get", { id: "claude-pin" })).account;
+    assert.equal(typeof first.addedAt, "number", "account.get returns addedAt");
+    const stale = (addedAt: number | null) => (error: unknown) => error instanceof RpcError && error.code === "account_not_found"
+      && JSON.stringify(error.details) === JSON.stringify({ id: "claude-pin", addedAt });
+    await rejects(() => c.request("account.remove", { id: "claude-pin", ifAddedAt: "1" }), "invalid_request");
+    for (const verb of ["account.remove", "account.credentials.enable", "account.credentials.disable"] as const) {
+      await assert.rejects(c.request(verb, { id: "claude-pin", exactId: true, ifAddedAt: first.addedAt + 1 }), stale(first.addedAt), verb);
+    }
+    assert.ok((await c.request<AccountGetResult>("account.get", { id: "claude-pin" })).account, "nothing removed");
+    // A removal job pinned to the first incarnation never touches a row re-created under the same id.
+    await c.request("account.remove", { id: "claude-pin", exactId: true, ifAddedAt: first.addedAt });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await assert.rejects(c.request("account.remove", { id: "claude-pin", exactId: true, ifAddedAt: first.addedAt }), stale(null), "absent");
+    await c.request("account.add", { harness: "claude", label: "pin" });
+    const second = (await c.request<AccountGetResult>("account.get", { id: "claude-pin" })).account;
+    assert.notEqual(second.addedAt, first.addedAt);
+    await assert.rejects(c.request("account.remove", { id: "claude-pin", exactId: true, ifAddedAt: first.addedAt }), stale(second.addedAt), "re-created");
+    assert.ok((await c.request<AccountGetResult>("account.get", { id: "claude-pin" })).account, "the new incarnation is kept");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.effectiveHome: a live generation holds the credential home it launched with (symlinked home, later bee.setEnv) against guarded lease removal and credential ownership changes until its exit", async () => {
+  const { dir, cleanup } = makeDaemonDir({
+    agents: { claude: { command: process.execPath, args: [FAKE_CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], adapter: "claude" } },
+  });
+  let daemon: DaemonHandle | null = null;
+  try {
+    seedVault(dir, "claude", "claude-local", ".credentials.json", '{"claudeAiOauth":{"accessToken":"l","refreshToken":"LOCAL_REFRESH_FIXTURE","expiresAt":4102444800000}}');
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    await c.request("account.add", { harness: "claude", label: "local", importExisting: true });
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const raw = JSON.stringify({ claudeAiOauth: { accessToken: "FAKE-EFFECTIVE-ACCESS", refreshToken: "", expiresAt: expiresAt * 1000 } });
+    const installed = await c.request<any>("account.lease.install", { id: "claude-lent", harness: "claude", label: "lent", shareId: "share-effective", authorityNodeId: "dummy-authority", epoch: 1, expiresAt,
+      files: [{ homeRelPath: ".credentials.json", contentB64: Buffer.from(raw).toString("base64"), mode: 0o600 }] });
+    const lentId = installed.account.id as string;
+    const material = join(installed.account.homePath, ".credentials.json");
+    const launch = async (name: string, home: string) => {
+      const link = join(dir, `${name}-home-link`);
+      mkdirSync(home, { recursive: true });
+      symlinkSync(home, link);
+      const spawned = await c.request<SpawnResult>("spawn", { name, agent: "claude", cwd: dir, account: null, env: { CLAUDE_CONFIG_DIR: link } });
+      await waitState(c, spawned.beeId, "idle", `${name} idle`);
+      // The env no longer names the home the live process uses.
+      await c.request("bee.setEnv", { beeId: spawned.beeId, set: { CLAUDE_CONFIG_DIR: join(dir, "elsewhere") } });
+      return spawned.beeId;
+    };
+    const borrower = await launch("borrower", installed.account.homePath);
+    await assert.rejects(c.request("account.lease.remove", { id: lentId, ifUnreferenced: true }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced" && JSON.stringify((error.details as { beeIds: string[] }).beeIds) === JSON.stringify([borrower]));
+    assert.equal(readFileSync(material, "utf8"), raw, "the live credential is kept");
+    const user = await launch("user", join(dir, "homes", "claude-local"));
+    await assert.rejects(c.request("account.credentials.enable", { id: "claude-local", exactId: true, idempotencyKey: "enable-live" }), (error: unknown) => error instanceof RpcError
+      && error.message.includes("Stop this account's local Claude"), "ownership does not change under a live generation");
+    // Held until the generation's exit is observed.
+    await c.request("stop", { beeId: borrower });
+    await waitState(c, borrower, "stopped", "borrower stopped");
+    assert.equal((await c.request<any>("account.lease.remove", { id: lentId, ifUnreferenced: true })).disposition, "revoked");
+    await c.request("stop", { beeId: user });
+    await waitState(c, user, "stopped", "user stopped");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.shareSerialized: an install of a share under another local id waiting on its home lock never publishes past a guarded removal that retires the share", async () => {
+  const { dir, cleanup } = makeDaemonDir();
+  let daemon: DaemonHandle | null = null;
+  const lock = { path: "" };
+  try {
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    const c2 = await daemon.client();
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const raw = JSON.stringify({ claudeAiOauth: { accessToken: "FAKE-SHARE-ACCESS", refreshToken: "", expiresAt: expiresAt * 1000 } });
+    const grant = (id: string) => ({ id, harness: "claude", label: id, shareId: "share-serial", authorityNodeId: "dummy-authority", epoch: 1, expiresAt,
+      files: [{ homeRelPath: ".credentials.json", contentB64: Buffer.from(raw).toString("base64"), mode: 0o600 }] });
+    const first = await c.request<any>("account.lease.install", grant("claude-one"));
+    // Another holder of the second row's credential lock (a harness refresh).
+    const secondHome = join(dir, "homes", `claude-two@${"share-serial".slice(0, 8)}`);
+    mkdirSync(secondHome, { recursive: true });
+    lock.path = join(secondHome, ".oauth_refresh.lock");
+    mkdirSync(lock.path);
+    const settled: string[] = [];
+    const install = c2.request<any>("account.lease.install", grant("claude-two")).then(
+      result => { settled.push("install"); return { ok: true as const, result }; },
+      error => { settled.push("install"); return { ok: false as const, error }; });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const removal = c.request<any>("account.lease.remove", { id: first.account.id, ifUnreferenced: true }).then(
+      result => { settled.push("remove"); return result; });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    rmSync(lock.path, { recursive: true, force: true });
+    const [installed, removed] = await Promise.all([install, removal]);
+    assert.equal(removed.disposition, "revoked");
+    if (settled[0] === "remove") {
+      assert.ok(!installed.ok && installed.error instanceof RpcError && installed.error.code === "account_lease_conflict"
+        && installed.error.details?.reason === "lease_retired", "an install that finishes after the retirement must be refused");
+    } else {
+      assert.ok(installed.ok, "the install published before the retirement");
+    }
+    assert.deepEqual(settled, ["install", "remove"], "the removal waits for the in-flight install of its share");
+    c.close();
+    c2.close();
+  } finally {
+    if (lock.path) rmSync(lock.path, { recursive: true, force: true });
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+const leaseGrant = (id: string, shareId: string) => {
+  const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+  const raw = JSON.stringify({ claudeAiOauth: { accessToken: `FAKE-${shareId}-ACCESS`, refreshToken: "", expiresAt: expiresAt * 1000 } });
+  return { raw, grant: { id, harness: "claude", label: id, shareId, authorityNodeId: "dummy-authority", epoch: 1, expiresAt,
+    files: [{ homeRelPath: ".credentials.json", contentB64: Buffer.from(raw).toString("base64"), mode: 0o600 }] } };
+};
+
+test("rpc.accounts.relativeHome: an agent-configured relative credential home resolves against the bee's launch cwd, so its live generation holds the leased copy", async () => {
+  const { dir, cleanup } = makeDaemonDir({
+    agents: { claude: { command: process.execPath, args: [FAKE_CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"], adapter: "claude", env: { CLAUDE_CONFIG_DIR: "home-link" } } },
+  });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(dir);
+    const c = await daemon.client();
+    const { raw, grant } = leaseGrant("claude-rel", "share-relative");
+    const installed = await c.request<any>("account.lease.install", grant);
+    const work = join(dir, "work");
+    mkdirSync(work, { recursive: true });
+    symlinkSync(installed.account.homePath, join(work, "home-link"));
+    const spawned = await c.request<SpawnResult>("spawn", { name: "relative", agent: "claude", cwd: work, account: null });
+    await waitState(c, spawned.beeId, "idle", "idle");
+    await assert.rejects(c.request("account.lease.remove", { id: installed.account.id, ifUnreferenced: true }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced" && JSON.stringify((error.details as { beeIds: string[] }).beeIds) === JSON.stringify([spawned.beeId]));
+    assert.equal(readFileSync(join(installed.account.homePath, ".credentials.json"), "utf8"), raw, "the live credential is kept");
+    await c.request("stop", { beeId: spawned.beeId });
+    await waitState(c, spawned.beeId, "stopped", "stopped");
+    assert.equal((await c.request<any>("account.lease.remove", { id: installed.account.id, ifUnreferenced: true })).disposition, "revoked");
+    c.close();
+  } finally {
+    if (daemon) await daemon.stop();
+    cleanup();
+  }
+});
+
+test("rpc.accounts.adoptedUnknownHome: a live generation adopted with an untrusted (unversioned) launch record counts for every home-bearing account until it exits", { timeout: 120_000 }, async () => {
+  const { dir, cleanup } = makeDaemonDir({ stubEnv: { STUB_SURVIVE_STDIN_CLOSE: "1" } });
+  let daemon = await startDaemon(dir);
+  let pid = 0;
+  try {
+    let c = await daemon.client();
+    const { raw, grant } = leaseGrant("claude-adopt", "share-adoption");
+    const installed = await c.request<any>("account.lease.install", grant);
+    const { beeId } = await c.request<SpawnResult>("spawn", { name: "survivor", agent: "stub", cwd: dir, account: null });
+    await waitState(c, beeId, "idle", "idle");
+    pid = (await c.request<ViewResult>("view", { beeId })).runtime?.pid as number;
+    c.close();
+    await daemon.kill();
+    // The generation was launched by a daemon whose launch record is not
+    // trusted: an unversioned record (as a85290fc wrote) naming another home.
+    const db = new DatabaseSync(join(dir, "core.sqlite3"));
+    try { db.prepare("UPDATE meta SET value = ? WHERE key = ?").run(JSON.stringify({ generation: 1, home: join(dir, "not-the-lease") }), `runtime_credential_home:${beeId}`); } finally { db.close(); }
+    daemon = await startDaemon(dir);
+    c = await daemon.client();
+    assert.equal((await c.request<HealthResult>("health")).lastBoot?.adopted, 1);
+    const rt = (await c.request<ViewResult>("view", { beeId })).runtime;
+    assert.equal(rt?.generation, 1);
+    assert.equal(rt?.pid, pid, "the same process was adopted");
+    await assert.rejects(c.request("account.lease.remove", { id: installed.account.id, ifUnreferenced: true }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced" && JSON.stringify((error.details as { beeIds: string[] }).beeIds) === JSON.stringify([beeId]));
+    assert.equal(readFileSync(join(installed.account.homePath, ".credentials.json"), "utf8"), raw, "the credential is kept");
+    await c.request("stop", { beeId });
+    await waitState(c, beeId, "stopped", "stopped");
+    assert.equal((await c.request<any>("account.lease.remove", { id: installed.account.id, ifUnreferenced: true })).disposition, "revoked");
+    c.close();
+  } finally {
+    await daemon.stop().catch(() => {});
+    if (pid > 0) {
+      try { process.kill(-pid, "SIGKILL"); } catch {}
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+    cleanup();
+  }
+});
+
+test("rpc.accounts.mainEraRow: a dead main-era generation (no launch record, legacy null identity) never blocks guarded removal, across boots", { timeout: 120_000 }, async () => {
+  const { dir, cleanup } = makeDaemonDir({ stubEnv: { STUB_SURVIVE_STDIN_CLOSE: "1" } });
+  let daemon = await startDaemon(dir);
+  let pid = 0;
+  try {
+    let c = await daemon.client();
+    const { raw, grant } = leaseGrant("claude-main", "share-main-era");
+    const installed = await c.request<any>("account.lease.install", grant);
+    const { beeId } = await c.request<SpawnResult>("spawn", { name: "main-era", agent: "stub", cwd: dir, account: null });
+    await waitState(c, beeId, "idle", "idle");
+    pid = (await c.request<ViewResult>("view", { beeId })).runtime?.pid as number;
+    c.close();
+    await daemon.kill();
+    try { process.kill(-pid, "SIGKILL"); } catch {}
+    try { process.kill(pid, "SIGKILL"); } catch {}
+    await waitFor(() => { try { process.kill(pid, 0); return null; } catch { return true; } }, "runner gone");
+    // What a row written by main looks like: no launch record, legacy null identity.
+    const db = new DatabaseSync(join(dir, "core.sqlite3"));
+    try {
+      db.prepare("DELETE FROM meta WHERE key = ?").run(`runtime_credential_home:${beeId}`);
+      db.prepare("UPDATE runtimes SET process_identity = NULL WHERE bee_id = ?").run(beeId);
+    } finally { db.close(); }
+    for (const boot of [1, 2]) {
+      daemon = await startDaemon(dir);
+      c = await daemon.client();
+      assert.match(readFileSync(join(dir, "hived.log"), "utf8"), new RegExp(`account\\.launch_home\\.settled bee=${beeId} gen=1 alive=false`), `boot ${boot} settled it`);
+      const check = await c.request<any>("account.lease.remove", { id: installed.account.id, ifUnreferenced: true, checkOnly: true });
+      assert.equal(check.disposition, "remove_allowed", `boot ${boot}: the dead generation is not a reference`);
+      c.close();
+      await daemon.stop();
+    }
+    daemon = await startDaemon(dir);
+    c = await daemon.client();
+    assert.equal(readFileSync(join(installed.account.homePath, ".credentials.json"), "utf8"), raw);
+    assert.equal((await c.request<any>("account.lease.remove", { id: installed.account.id, ifUnreferenced: true })).disposition, "revoked");
+    c.close();
+  } finally {
+    await daemon.stop().catch(() => {});
+    if (pid > 0) { try { process.kill(-pid, "SIGKILL"); } catch {} try { process.kill(pid, "SIGKILL"); } catch {} }
+    cleanup();
+  }
+});
+
+test("rpc.accounts.reusedPid: a NULL-identity generation counts only while its pid is still its own HSR runner, not an unrelated process that reused the pid", { timeout: 120_000 }, async () => {
+  const { dir, cleanup } = makeDaemonDir({ stubEnv: { STUB_SURVIVE_STDIN_CLOSE: "1" } });
+  let daemon = await startDaemon(dir);
+  const pids: number[] = [];
+  let sleeper: ReturnType<typeof spawnChild> | null = null;
+  try {
+    let c = await daemon.client();
+    const { grant } = leaseGrant("claude-reuse", "share-reused-pid");
+    const installed = await c.request<any>("account.lease.install", grant);
+    const runner = await c.request<SpawnResult>("spawn", { name: "legacy-runner", agent: "stub", cwd: dir, account: null });
+    const reused = await c.request<SpawnResult>("spawn", { name: "reused-pid", agent: "stub", cwd: dir, account: null });
+    for (const { beeId } of [runner, reused]) await waitState(c, beeId, "idle", "idle");
+    for (const { beeId } of [runner, reused]) pids.push((await c.request<ViewResult>("view", { beeId })).runtime?.pid as number);
+    c.close();
+    await daemon.kill();
+    const reusedPid = pids[1]!;
+    try { process.kill(-reusedPid, "SIGKILL"); } catch {}
+    try { process.kill(reusedPid, "SIGKILL"); } catch {}
+    await waitFor(() => { try { process.kill(reusedPid, 0); return null; } catch { return true; } }, "runner gone");
+    // An unrelated process now holds a pid whose start time matches the row.
+    sleeper = spawnChild("sleep", ["60"], { stdio: "ignore" });
+    const observed = inspectProcess(sleeper.pid!);
+    assert.equal(observed.kind, "present");
+    const db = new DatabaseSync(join(dir, "core.sqlite3"));
+    try {
+      for (const { beeId } of [runner, reused]) {
+        db.prepare("DELETE FROM meta WHERE key = ?").run(`runtime_credential_home:${beeId}`);
+        db.prepare("UPDATE runtimes SET process_identity = NULL WHERE bee_id = ?").run(beeId);
+      }
+      db.prepare("UPDATE runtimes SET pid = ?, pid_started_at = ? WHERE bee_id = ?").run(sleeper.pid!, (observed as { startedAtMs: number }).startedAtMs, reused.beeId);
+    } finally { db.close(); }
+    daemon = await startDaemon(dir);
+    c = await daemon.client();
+    await waitFor(() => readFileSync(join(dir, "hived.log"), "utf8").includes(`account.launch_home.settled bee=${reused.beeId} gen=1 alive=false`) ? true : null, "reused pid settled");
+    await assert.rejects(c.request("account.lease.remove", { id: installed.account.id, ifUnreferenced: true, checkOnly: true }), (error: unknown) => error instanceof RpcError
+      && error.code === "account_referenced" && JSON.stringify((error.details as { beeIds: string[] }).beeIds) === JSON.stringify([runner.beeId]),
+      "only the generation whose own runner is live holds the account");
+    c.close();
+  } finally {
+    sleeper?.kill("SIGKILL");
+    await daemon.stop().catch(() => {});
+    for (const pid of pids) { try { process.kill(-pid, "SIGKILL"); } catch {} try { process.kill(pid, "SIGKILL"); } catch {} }
     cleanup();
   }
 });
