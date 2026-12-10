@@ -10,7 +10,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openCoreStore } from "../../core/src/index.ts";
-import { makeDaemonDir, startDaemon, type DaemonHandle } from "../../daemon/tests/helpers.ts";
+import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "../../daemon/tests/helpers.ts";
+import type { ViewResult } from "../../daemon/src/protocol.ts";
 import { runV2Cli, type CliIo } from "../src/main.ts";
 import { stripAnsi } from "../src/style.ts";
 
@@ -112,6 +113,20 @@ test("cli.accounts.1: account verbs over RPC + spawn --account + bee swap-accoun
     const swapped = JSON.parse(swap.out[0] ?? "{}") as { to: string; from: string; action: string };
     assert.equal(swapped.to, "stub-two");
     assert.equal(swapped.from, "stub-one");
+    assert.equal(swapped.action, "stop_then_revive");
+    // The live generation keeps running on stub-one until it exits, so the
+    // source stays referenced: removal is refused until then.
+    const early = capture();
+    assert.equal(await runV2Cli(["account", "remove", "stub-one", ...base], early.io), 1);
+    assert.match(early.err[0] ?? "", /account_referenced/);
+    const client = await daemon.client();
+    try {
+      const revived = await waitFor(async () => {
+        const value = await client.request<ViewResult>("view", { beeId: spawned.beeId });
+        return value.runtime?.generation === 2 && value.runtime.state !== "stopped" ? value : null;
+      }, "generation 2 on stub-two", 20_000);
+      assert.equal(revived.bee?.account, "stub-two");
+    } finally { client.close(); }
     const rm2 = capture();
     assert.equal(await runV2Cli(["account", "remove", "stub-one", ...base], rm2.io), 0);
     assert.match(rm2.out[0] ?? "", /removed account stub-one/);
