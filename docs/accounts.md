@@ -371,9 +371,10 @@ These are `readable: false`:
   send `/usage` to the model), or an answer with no quota buckets (Business
   and Enterprise sign-ins). agy is not run for the first four.
 - `auth_failed`: agy says the account is signed out. The account becomes
-  `auth_needed`, as after a failed sign-in check.
-- `auth_expired`: the stored token has expired and has no refresh token. agy
-  is not run.
+  `auth_needed`, as after a failed sign-in check. A token file Honeybee cannot
+  read also reports `auth_failed`; agy is not run for it.
+- `auth_expired`: the stored Google sign-in has no refresh token. agy is not
+  run.
 - `timeout` / `provider_error`: agy timed out, is not installed, exited
   non-zero, or printed something that is not JSON. The last readable row is
   kept.
@@ -503,8 +504,10 @@ entire reply is one such envelope, it ends the turn with
 `(code NNN):`, and the reply is at most 4,000 characters. The stop carries
 `errorCode` and the text in `detail`, and nothing is held. A
 `RESOURCE_EXHAUSTED` or 429 envelope is `rate_limited` instead, and
-`UNAUTHENTICATED` also flags `auth_needed`. Prose that merely mentions such an
-error, or a reply with anything around the envelope, is a normal turn.
+`UNAUTHENTICATED` or sign-in wording also flags `auth_needed`. A reply of at
+most 4,000 characters that starts with ⚠ or `agent executor error:` and has
+sign-in wording (for example `refresh token`) is also a `provider_error` and
+flags `auth_needed`. Prose that merely mentions an error is a normal turn.
 
 #### agy RPC shapes
 
@@ -585,10 +588,17 @@ hive account lease export <id> --json
   a later expiry renews the lease.
 - A lease never carries the refresh token. For Claude and Cursor it carries an
   access token. For agy it carries the Google sign-in with its refresh token
-  blanked, or the API key, or the service account key. A Google sign-in that is
-  less than 10 minutes from expiry is first refreshed by agy itself, in a
-  scratch home. Agent Platform accounts that use user ADC (a refresh grant) are
-  not leased.
+  blanked, or the API key, or the service account key. A Google sign-in with 20
+  minutes or less left is first refreshed by agy itself, in a scratch home.
+  `account.lease {minTtlMs}` can raise that floor, up to 45 minutes. A refresh
+  that does not give more than 20 minutes is refused with `lease_unavailable`.
+  Agent Platform accounts that use user ADC (a refresh grant) are not leased.
+- When `lease install` brings changed files for a leased agy account, the
+  satellite stops that account's live agy runtimes (`stopped_by_system`, reason
+  `lease_rotated`) so that they restart on the new token. The stop waits until
+  the bee is idle with no waiting mail, unconfirmed delivery, held turn,
+  pending reconnect or background work. A bee in a move or handoff is left
+  alone. The next message starts the bee again.
 - A leased account cannot log in, capture or be granted on the satellite.
   Those are refused with `account_leased`; ask the authority for a renewal
   instead.
@@ -783,7 +793,6 @@ Known gaps, none of them blocking:
   behind.
 - Two incarnations added in the same millisecond share an `addedAt`, so
   `ifAddedAt` cannot tell them apart.
-- Runtime generations are kept for 30 days.
 
 ## Credential status and central ownership
 
@@ -823,6 +832,8 @@ accounts are skipped:
 - an empty or malformed credential document;
 - a Claude token past expiry whose refresh token is blanked (a stale satellite
   lease);
+- an agy Google sign-in whose token file cannot be read, a local one with no
+  refresh token, or a leased one within 5 minutes of expiry;
 - a local Cursor sign-in whose `exp` cannot be read;
 - a local Cursor sign-in past its `exp`, once a re-capture from Cursor's login on
   this computer has failed (`account_credential_expired`). A Cursor token that
