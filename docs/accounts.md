@@ -115,6 +115,24 @@ The RPC verb is `account.rename {id, label, idempotencyKey?}`. It returns
 new label. Daemons that have it advertise the capability `account.rename.v1`.
 Renaming a leased copy changes the label on this node only.
 
+An account whose label is still Apiary's placeholder (one matching
+`/^new-[a-z0-9]{1,8}$/`) is renamed to the signed-in email when a sign-in or
+capture succeeds. The email comes from:
+
+- Claude: the token response's `account.email_address`, else the profile's
+  `account.email`, else Claude Code's `.claude.json` `oauthAccount.emailAddress`
+  in the account home.
+- Codex: the `email` claim of `tokens.id_token` in `auth.json`, else its
+  `https://api.openai.com/profile` claim's `email`. The token is decoded for
+  this, not verified.
+- agy: `id_token_email` beside the OAuth token (see agy below).
+
+Only a trimmed email with an `@`, no control characters and at most 200
+characters is used; anything else, or no email, leaves the label as it is. A
+label that does not match the placeholder pattern is never replaced. The id,
+home and credentials stay the same, the daemon logs
+`account.login.relabeled account=<id>` and emits `account.put`.
+
 ## Per-harness notes
 
 ### Claude
@@ -193,11 +211,9 @@ Each agy account keeps its sign-in in its own home, under
 its login there; without it agy would use one macOS Keychain item for every
 sign-in.
 
-When an agy account still has a placeholder label (one matching `/^new-[a-z0-9]{1,8}$/`) and finishes
-a Google sign-in or capture whose `antigravity-oauth-token` names the signed-in
-email (`id_token_email`), Honeybee renames the account to that email. Its id,
-home and credentials stay the same. A label that does not match the placeholder
-pattern is never replaced.
+A placeholder-labelled agy account that finishes a Google sign-in or capture
+takes the email its `antigravity-oauth-token` names (`id_token_email`) as its
+label, as described in [Renaming an account](#renaming-an-account).
 
 A session runs as `agy acp --gemini-dir <account home>/.gemini` with the
 person's own `HOME`. agy then keeps all of its own files (sign-in, config,

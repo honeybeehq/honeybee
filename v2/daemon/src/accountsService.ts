@@ -119,6 +119,7 @@ import { serviceAccountKey } from "./login/agyKey.ts";
 import { createLeaseMaterialCodecs, hasRefreshGrant, type LeaseMaterialCodec } from "./leaseMaterial.ts";
 import { LEASE_FENCE_FIELDS, RpcError, type AccountLeaseExportResult, type AccountLeaseInstallParams, type AccountLeaseInstallResult, type AccountLeaseLimits, type AccountLeaseTokenCheck, type AccountLeaseRemoveResult, type AccountLeaseRemoveParams } from "./protocol.ts";
 import { checkClaudeAccessToken, fetchClaudeIdentity, type ClaudeIdentity } from "./login/transports.ts";
+import { accountLabelEmail, claudeHomeEmail, codexAuthEmail, isPlaceholderAccountLabel } from "./accountEmail.ts";
 import {
   defaultProviderLimitsHttp,
   fetchSecondaryProviderLimits,
@@ -444,9 +445,6 @@ export interface VerifyOutcome {
   probe: "limits" | "credential_file" | "none";
   limits: AccountLimitsRow | null;
 }
-
-/** Apiary's pre-sign-in label for a new account slot (its `PLACEHOLDER_LABEL`). */
-const PLACEHOLDER_ACCOUNT_LABEL = /^new-[a-z0-9]{1,8}$/;
 
 /** Harnesses with either an authenticated limits read or an explicit credential-file probe. */
 const PROBE_CAPABLE_HARNESSES: ReadonlySet<string> = new Set(["claude", "codex", "grok", "kimi", "cursor", "opencode", "agy", "muse"]);
@@ -5282,7 +5280,7 @@ export class AccountsService {
     primaryFile: string,
     primaryRaw: string | null,
     overrides: Record<string, string>,
-    opts: { allowDifferentAccount?: boolean } = {},
+    opts: { allowDifferentAccount?: boolean; email?: string | null } = {},
   ):
     | { ok: true; account: AccountRow; captured: string[]; at: number }
     | { ok: false; reason: "invalid_primary" | "primary_not_captured" }
@@ -5335,24 +5333,39 @@ export class AccountsService {
     this.store.recordAccountLogin(account.id, at);
     const refreshTokenExpiresAt = account.harness === "claude" ? parseClaudeCredentials(primaryRaw)?.refreshTokenExpiresAt ?? null : null;
     const updated = this.store.setAccountRefreshTokenExpiry(account.id, refreshTokenExpiresAt, "credential captured").account;
-    return { ok: true, account: this.relabelPlaceholderAgy(updated, primaryRaw, overrides), captured, at };
+    return { ok: true, account: this.relabelPlaceholder(updated, () => accountLabelEmail(opts.email) ?? this.signedInEmail(updated, primaryRaw, overrides)), captured, at };
   }
 
   /**
-   * An agy account still wearing Apiary's placeholder label (`new-<hash>`)
-   * takes the Google email its OAuth token names. Only the label changes; a
-   * label anyone chose is never overwritten, and a missing email changes nothing.
+   * An account still wearing Apiary's placeholder label (`new-<hash>`) takes
+   * the email its sign-in names. Only the label changes; a label anyone chose
+   * is never overwritten, and a missing or malformed email changes nothing.
    */
-  private relabelPlaceholderAgy(account: AccountRow, primaryRaw: string | null, overrides: Record<string, string>): AccountRow {
-    if (account.harness !== "agy" || !PLACEHOLDER_ACCOUNT_LABEL.test(account.label)) return account;
-    const authDoc = parseAgyAuthDocument(primaryRaw);
-    if (!authDoc || !agyAuthUsesOauth(authDoc)) return account;
-    const oauthRaw = overrides[AGY_OAUTH_TOKEN_FILE] ?? readIfFile(join(account.homePath, AGY_OAUTH_TOKEN_FILE)) ?? readIfFile(join(this.vaultDirOf(account), AGY_OAUTH_TOKEN_FILE));
-    const email = parseAgyOauthEmail(oauthRaw);
-    if (email === null) return account;
-    const relabeled = this.store.updateAccountFields(account.id, { label: email }).account;
-    this.log(`account.login.relabeled account=${account.id}`);
+  relabelPlaceholder(account: AccountRow, email: () => string | null): AccountRow {
+    const current = this.store.getAccount(account.id);
+    if (!current || !isPlaceholderAccountLabel(current.label)) return current ?? account;
+    const label = accountLabelEmail(email());
+    if (label === null) return current;
+    const relabeled = this.store.updateAccountFields(current.id, { label }).account;
+    this.log(`account.login.relabeled account=${current.id}`);
     return relabeled;
+  }
+
+  /** The email a captured sign-in names: agy's OAuth token, Codex's id_token, or Claude Code's `.claude.json`. */
+  private signedInEmail(account: AccountRow, primaryRaw: string | null, overrides: Record<string, string>): string | null {
+    switch (account.harness) {
+      case "agy": {
+        const authDoc = parseAgyAuthDocument(primaryRaw);
+        if (!authDoc || !agyAuthUsesOauth(authDoc)) return null;
+        return parseAgyOauthEmail(overrides[AGY_OAUTH_TOKEN_FILE] ?? readIfFile(join(account.homePath, AGY_OAUTH_TOKEN_FILE)) ?? readIfFile(join(this.vaultDirOf(account), AGY_OAUTH_TOKEN_FILE)));
+      }
+      case "codex":
+        return codexAuthEmail(primaryRaw);
+      case "claude":
+        return claudeHomeEmail(overrides[".claude.json"] ?? readIfFile(join(account.homePath, ".claude.json")));
+      default:
+        return null;
+    }
   }
 
   private cursorStaleRefusal(account: AccountRow, accessToken: string): { reason: "credential_stale"; message: string } | null {

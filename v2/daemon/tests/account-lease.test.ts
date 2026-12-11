@@ -37,6 +37,7 @@ const refused: ClaudeRefreshResult = { kind: "rejected", httpStatus: 400, error:
 import { AuthResume } from "../src/authResume.ts";
 import { AccountsService, CLAUDE_KEYCHAIN_REPAIR_RETRY_MS, CLAUDE_MIN_SHIP_TTL_MS, CLAUDE_REFRESH_DEFERRAL_DEADLINE_MS, CODEX_MIN_SHIP_TTL_MS, LeaseRefusal, type EphemeralCredential } from "../src/accountsService.ts";
 import { CredentialAuthorityError } from "../src/claudeCredentialAuthority.ts";
+import { LoginFlowService } from "../src/loginFlows.ts";
 import { CLAUDE_REFRESH_LOCK_STALE_MS, claudeRefreshLockPaths } from "../src/claudeRefreshLock.ts";
 import { loadNodeConfig, type NodeConfigFile, type ResolvedNodeConfig } from "../src/config.ts";
 import { RpcError, type AccountAddResult, type AccountLeaseResult, type AuditTailResult, type DeployInfoResult } from "../src/protocol.ts";
@@ -1822,6 +1823,30 @@ test("central.claude relogin: login_required logs in place — generation +1, re
     assert.ok(!existsSync(previousFile(r, account.id)), "the previous generation is dropped after the new chain's first refresh");
     for (const secret of [RELOGIN_REFRESH, AFTER_RELOGIN_REFRESH]) assert.ok(!r.log.join("\n").includes(secret));
   } finally { r.cleanup(); }
+});
+
+test("central.claude relogin: an in-place Claude sign-in renames a placeholder account to the grant's email; a chosen label stays", async () => {
+  for (const [label, expected] of [["new-c3ntra1", "central@example.com"], ["chosen", "chosen"]] as const) {
+    const r = rig();
+    try {
+      const { account, svc } = await loginRequiredAccount(r, label);
+      const flows = new LoginFlowService({ store: r.store, cfg: r.cfg, accounts: svc, log: (op) => r.log.push(op), now: r.now, transports: {
+        claudeTokenExchange: async () => ({ accessToken: "login-access", refreshToken: RELOGIN_REFRESH, expiresAt: r.now() + 8 * HOUR, scopes: ["user:inference"], identity: { ...ACCOUNT_A, email: "central@example.com" } }),
+        claudeTokenCheck: async () => true,
+        claudeSubscriptionType: async () => "max",
+        claudeIdentity: async () => { throw new Error("the grant already named the email"); },
+      } });
+      try {
+        const { flow } = await flows.start(account);
+        const done = await flows.submit(flow.id, { code: "FIXTURE-CODE" });
+        assert.equal(done.phase, "succeeded");
+        assert.equal(svc.centralCredentials.status(account)!.phase, "ready");
+        assert.equal(r.store.getAccount(account.id)!.label, expected);
+        assert.equal(r.log.includes(`account.login.relabeled account=${account.id}`), expected !== "chosen");
+        assert.ok(!r.log.join("\n").includes(RELOGIN_REFRESH));
+      } finally { await flows.shutdown(); }
+    } finally { r.cleanup(); }
+  }
 });
 
 test("central.claude relogin: another Anthropic account or an unknown one is refused with nothing changed; replaceAccount allows it", async () => {

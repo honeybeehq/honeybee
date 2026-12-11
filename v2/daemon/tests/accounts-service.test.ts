@@ -43,6 +43,8 @@ import { parseCursorAuth } from "../src/cursorAuth.ts";
 import { waitFor } from "./helpers.ts";
 import { seedGatewayMcp } from "../src/gatewayMcpSeed.ts";
 import { parseAgyOauthEmail } from "../src/agyCredentials.ts";
+import { accountLabelEmail, claudeHomeEmail, codexAuthEmail } from "../src/accountEmail.ts";
+import { claudeIdentityOf } from "../src/login/transports.ts";
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -3141,6 +3143,129 @@ test("agy.relabel: a placeholder agy account that completes an OAuth capture tak
       assert.ok(result.ok, `${doc.method} capture succeeds`);
       assert.equal(result.account.label, `new-${suffix}1`, `${doc.method} keeps its placeholder`);
     }
+  } finally {
+    r.cleanup();
+  }
+});
+
+function fakeIdToken(claims: unknown): string {
+  return ["eyJhbGciOiJub25lIn0", Buffer.from(JSON.stringify(claims)).toString("base64url"), "SENTINEL-SIG"].join(".");
+}
+
+function codexAuth(idToken: unknown): string {
+  return JSON.stringify({ OPENAI_API_KEY: null, tokens: { id_token: idToken, access_token: "codex-access-SENTINEL", refresh_token: "codex-refresh-SENTINEL", account_id: "acct-SENTINEL" }, last_refresh: "2026-12-01T00:00:00Z" });
+}
+
+test("account.email: only a clean email from Codex's id_token, Claude Code's .claude.json or Claude's token/profile response is taken", () => {
+  assert.equal(accountLabelEmail("  person@example.com "), "person@example.com");
+  for (const bad of ["", "   ", "no-at-sign", "a@b.c\nx", "a\u0000@b.c", `${"a".repeat(196)}@b.co`, 42, null, undefined, { email: "a@b.c" }]) assert.equal(accountLabelEmail(bad), null, JSON.stringify(bad));
+  assert.equal(accountLabelEmail(`${"a".repeat(195)}@b.co`), `${"a".repeat(195)}@b.co`);
+
+  assert.equal(codexAuthEmail(codexAuth(fakeIdToken({ email: "coder@example.com", sub: "user-SENTINEL" }))), "coder@example.com");
+  assert.equal(codexAuthEmail(codexAuth(fakeIdToken({ "https://api.openai.com/profile": { email: " nested@example.com " } }))), "nested@example.com");
+  assert.equal(codexAuthEmail(codexAuth(fakeIdToken({ email: "top@example.com", "https://api.openai.com/profile": { email: "nested@example.com" } }))), "top@example.com");
+  assert.equal(codexAuthEmail(codexAuth(fakeIdToken({ email: "not-an-email", "https://api.openai.com/profile": { email: "nested@example.com" } }))), "nested@example.com");
+  assert.equal(codexAuthEmail(codexAuth(fakeIdToken({ sub: "user-SENTINEL" }))), null);
+  assert.equal(codexAuthEmail(codexAuth(fakeIdToken(["a@b.c"]))), null);
+  assert.equal(codexAuthEmail(codexAuth("not.a-jwt")), null);
+  assert.equal(codexAuthEmail(codexAuth("a.%%%.c")), null);
+  assert.equal(codexAuthEmail(codexAuth("only-one-part")), null);
+  assert.equal(codexAuthEmail(codexAuth(42)), null);
+  assert.equal(codexAuthEmail(JSON.stringify({ OPENAI_API_KEY: "sk-SENTINEL" })), null);
+  assert.equal(codexAuthEmail("{not json"), null);
+  assert.equal(codexAuthEmail(null), null);
+
+  assert.equal(claudeHomeEmail(JSON.stringify({ oauthAccount: { accountUuid: "u", emailAddress: "claude@example.com" } })), "claude@example.com");
+  assert.equal(claudeHomeEmail(JSON.stringify({ oauthAccount: { accountUuid: "u" } })), null);
+  assert.equal(claudeHomeEmail(JSON.stringify({ oauthAccount: { emailAddress: "bad\nlabel@example.com" } })), null);
+  assert.equal(claudeHomeEmail(JSON.stringify({ hasCompletedOnboarding: true })), null);
+  assert.equal(claudeHomeEmail("[]"), null);
+  assert.equal(claudeHomeEmail(null), null);
+
+  assert.deepEqual(claudeIdentityOf({ account: { uuid: "acct", email_address: "token@example.com" }, organization: { uuid: "org" } }), { accountUuid: "acct", organizationUuid: "org", email: "token@example.com" });
+  assert.deepEqual(claudeIdentityOf({ account: { uuid: "acct", email: "profile@example.com" } }), { accountUuid: "acct", organizationUuid: null, email: "profile@example.com" });
+  assert.deepEqual(claudeIdentityOf({ account: { uuid: "acct", email_address: "no-at" } }), { accountUuid: "acct", organizationUuid: null });
+  assert.equal(claudeIdentityOf({ account: { email_address: "orphan@example.com" } }), null);
+});
+
+test("account.relabel: placeholder Codex and Claude accounts take the signed-in email on capture; chosen labels and missing or malformed emails stay put", () => {
+  const r = rig();
+  try {
+    const svc = service(r);
+    const placeholder = (harness: string, suffix: string, label: string) => r.store.updateAccountFields(addAccount(r, harness, suffix, { vault: {} }).id, { label }).account;
+
+    const codex = placeholder("codex", "a", "new-8hcvrm");
+    const raw = codexAuth(fakeIdToken({ email: " coder@example.com ", sub: "user-SENTINEL", "https://api.openai.com/auth": { chatgpt_account_id: "acct-SENTINEL" } }));
+    agyHome(codex, { "auth.json": raw });
+    const seq = r.store.lastAuditSeq();
+    const captured = svc.persistCredentialCapture(codex, "auth.json", raw, {});
+    assert.ok(captured.ok);
+    assert.equal(captured.account.label, "coder@example.com");
+    assert.equal(captured.account.id, codex.id);
+    assert.equal(captured.account.homePath, codex.homePath);
+    assert.equal(r.store.getAccount(codex.id)?.label, "coder@example.com");
+    const puts = r.store.auditRows(seq).filter((row) => row.kind === "account.put" && (row.payload.account as { id: string }).id === codex.id);
+    assert.equal((puts.at(-1)?.payload.account as { label: string }).label, "coder@example.com");
+    assert.ok(r.log.includes(`account.login.relabeled account=${codex.id}`));
+    assert.equal(readFileSync(join(r.vault, "codex", codex.id, "auth.json"), "utf8"), raw, "credentials are captured untouched");
+
+    const nested = placeholder("codex", "b", "new-b1");
+    const nestedRaw = codexAuth(fakeIdToken({ "https://api.openai.com/profile": { email: "nested@example.com", email_verified: true } }));
+    agyHome(nested, { "auth.json": nestedRaw });
+    const nestedCaptured = svc.persistCredentialCapture(nested, "auth.json", nestedRaw, {});
+    assert.ok(nestedCaptured.ok);
+    assert.equal(nestedCaptured.account.label, "nested@example.com");
+
+    const chosen = addAccount(r, "codex", "work", { vault: {} });
+    agyHome(chosen, { "auth.json": raw });
+    const kept = svc.persistCredentialCapture(chosen, "auth.json", raw, {});
+    assert.ok(kept.ok);
+    assert.equal(kept.account.label, "work");
+
+    for (const [suffix, idToken] of [["c", fakeIdToken({ sub: "user-SENTINEL" })], ["d", fakeIdToken({ email: "no-at-sign" })], ["e", "garbage"]] as const) {
+      const acct = placeholder("codex", suffix, `new-${suffix}1`);
+      const bytes = codexAuth(idToken);
+      agyHome(acct, { "auth.json": bytes });
+      const result = svc.persistCredentialCapture(acct, "auth.json", bytes, {});
+      assert.ok(result.ok);
+      assert.equal(result.account.label, `new-${suffix}1`);
+    }
+    const apiKey = placeholder("codex", "k", "new-k1");
+    const keyRaw = JSON.stringify({ OPENAI_API_KEY: "sk-SENTINEL" });
+    agyHome(apiKey, { "auth.json": keyRaw });
+    const keyed = svc.persistCredentialCapture(apiKey, "auth.json", keyRaw, {});
+    assert.ok(keyed.ok);
+    assert.equal(keyed.account.label, "new-k1");
+
+    const credentials = JSON.stringify({ claudeAiOauth: { accessToken: "claude-access-SENTINEL", refreshToken: "claude-refresh-SENTINEL", expiresAt: r.now() + HOUR, scopes: ["user:inference"] } });
+    const claude = placeholder("claude", "a", "new-c1aude");
+    agyHome(claude, { ".credentials.json": credentials, ".claude.json": JSON.stringify({ oauthAccount: { accountUuid: "acct-SENTINEL", emailAddress: "claude@example.com" } }) });
+    const claudeCaptured = svc.persistCredentialCapture(claude, ".credentials.json", credentials, { ".credentials.json": credentials });
+    assert.ok(claudeCaptured.ok);
+    assert.equal(claudeCaptured.account.label, "claude@example.com");
+    assert.ok(r.log.includes(`account.login.relabeled account=${claude.id}`));
+
+    const given = placeholder("claude", "b", "new-b2");
+    agyHome(given, { ".credentials.json": credentials, ".claude.json": JSON.stringify({ oauthAccount: { emailAddress: "home@example.com" } }) });
+    const preferred = svc.persistCredentialCapture(given, ".credentials.json", credentials, { ".credentials.json": credentials }, { email: "grant@example.com" });
+    assert.ok(preferred.ok);
+    assert.equal(preferred.account.label, "grant@example.com");
+
+    const fallback = placeholder("claude", "c", "new-c3");
+    agyHome(fallback, { ".credentials.json": credentials, ".claude.json": JSON.stringify({ oauthAccount: { emailAddress: "home@example.com" } }) });
+    const fellBack = svc.persistCredentialCapture(fallback, ".credentials.json", credentials, { ".credentials.json": credentials }, { email: "not an email" });
+    assert.ok(fellBack.ok);
+    assert.equal(fellBack.account.label, "home@example.com");
+
+    const bare = placeholder("claude", "d", "new-d4");
+    agyHome(bare, { ".credentials.json": credentials });
+    const quiet = svc.persistCredentialCapture(bare, ".credentials.json", credentials, { ".credentials.json": credentials });
+    assert.ok(quiet.ok);
+    assert.equal(quiet.account.label, "new-d4");
+
+    const leaks = [JSON.stringify(r.store.auditRows()), r.log.join("\n")].join("\n");
+    assert.doesNotMatch(leaks, /SENTINEL/);
+    assert.deepEqual(r.log.filter((line) => line.startsWith("account.login.relabeled")), [codex.id, nested.id, claude.id, given.id, fallback.id].map((id) => `account.login.relabeled account=${id}`));
   } finally {
     r.cleanup();
   }

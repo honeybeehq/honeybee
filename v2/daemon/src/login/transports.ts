@@ -4,11 +4,14 @@
  * service tests never touch the network; the defaults are the real
  * providers with one bounded timeout.
  */
+import { accountLabelEmail } from "../accountEmail.ts";
 
 /** Who a Claude OAuth grant belongs to; secret-free. */
 export interface ClaudeIdentity {
   accountUuid: string;
   organizationUuid: string | null;
+  /** The signed-in email, when the provider named one. */
+  email?: string;
 }
 
 export interface ClaudeTokenGrant {
@@ -162,12 +165,19 @@ function uuidOf(value: unknown): string | null {
   return typeof uuid === "string" && uuid.length > 0 ? uuid : null;
 }
 
-/** The identity a token or profile response names: `{account: {uuid}, organization: {uuid}}`. */
+function emailOf(value: unknown): string | null {
+  if (value === null || typeof value !== "object") return null;
+  const account = value as { email_address?: unknown; email?: unknown };
+  return accountLabelEmail(account.email_address) ?? accountLabelEmail(account.email);
+}
+
+/** The identity a token or profile response names: `{account: {uuid, email_address | email}, organization: {uuid}}`. */
 export function claudeIdentityOf(body: unknown): ClaudeIdentity | null {
   if (body === null || typeof body !== "object") return null;
   const record = body as { account?: unknown; organization?: unknown };
   const accountUuid = uuidOf(record.account);
-  return accountUuid ? { accountUuid, organizationUuid: uuidOf(record.organization) } : null;
+  const email = emailOf(record.account);
+  return accountUuid ? { accountUuid, organizationUuid: uuidOf(record.organization), ...(email ? { email } : {}) } : null;
 }
 
 async function fetchClaudeProfile(accessToken: string, timeoutMs: number): Promise<unknown> {

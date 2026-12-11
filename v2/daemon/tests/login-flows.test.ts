@@ -26,6 +26,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ACCOUNT_RECIPES, safeAuthorizationUrl, MIRROR_LOGIN_FLOW_KEYS, defaultLoginMethodId, loginMethodsFor, openCoreStore, type CoreStore, type LoginAuthorizationPolicy, type LoginFlowRow } from "../../core/src/index.ts";
 import { AccountsService } from "../src/accountsService.ts";
+import { claudeIdentityOf } from "../src/login/transports.ts";
 import { loadNodeConfig, type NodeConfigFile, type ResolvedNodeConfig } from "../src/config.ts";
 import { LoginFlowService, LoginFlowRefusal, MUSE_OAUTH_CLIENT_ID, WORKER_ENV_ALLOWLIST, claudeAuthorizeUrl, legacyLoginSeatName, museDeviceAuthorize, museDeviceToken, plausibleApiKey, splitClaudeCode, workerBaseEnv, type LoginTransports } from "../src/loginFlows.ts";
 import { DENIED, DROP, EXPIRED, PENDING, SLOW_DOWN, deviceAuthorization, granted, startFakeMetaDevice, type FakeMetaDevice } from "./fixtures/fake-meta-device.ts";
@@ -324,6 +325,52 @@ test("flows.claude-oauth: PKCE authorize URL; wrong code re-asks typed; code#sta
   }
 });
 
+test("flows.claude-oauth: a placeholder-labelled account takes the email the token response or profile names; a chosen label stays and never asks the profile", async () => {
+  const cases = [
+    { label: "new-8hcvrm", tokenEmail: "token@example.com", profileEmail: null, expected: "token@example.com", profileAsked: false },
+    { label: "new-abc123", tokenEmail: null, profileEmail: "profile@example.com", expected: "profile@example.com", profileAsked: true },
+    { label: "new-n0ma1l", tokenEmail: null, profileEmail: null, expected: "new-n0ma1l", profileAsked: true },
+    { label: "new-ba4", tokenEmail: "not-an-email", profileEmail: null, expected: "new-ba4", profileAsked: true },
+    { label: "personal", tokenEmail: "token@example.com", profileEmail: "profile@example.com", expected: "personal", profileAsked: false },
+    { label: "work", tokenEmail: null, profileEmail: "profile@example.com", expected: "work", profileAsked: false },
+  ];
+  for (const c of cases) {
+    const r = rig();
+    let profileAsked = false;
+    try {
+      const { flows, completed } = services(r, {
+        transports: {
+          claudeTokenExchange: async () => ({
+            accessToken: "SENTINEL-ACCESS-TOKEN", refreshToken: "SENTINEL-REFRESH-TOKEN", expiresAt: r.now() + 3_600_000, scopes: ["user:inference"],
+            identity: claudeIdentityOf({ account: { uuid: "acct-1", ...(c.tokenEmail === null ? {} : { email_address: c.tokenEmail }) }, organization: { uuid: "org-1" } })!,
+          }),
+          claudeTokenCheck: async () => true,
+          claudeSubscriptionType: async () => "max",
+          claudeIdentity: async () => {
+            profileAsked = true;
+            return claudeIdentityOf({ account: { uuid: "acct-1", ...(c.profileEmail === null ? {} : { email: c.profileEmail }) }, organization: { uuid: "org-1" } });
+          },
+        },
+      });
+      const acct = account(r, "claude", c.label);
+      const { flow } = await flows.start(acct);
+      const done = await flows.submit(flow.id, { code: SENTINEL_CODE });
+      assert.equal(done.phase, "succeeded", c.label);
+      const after = r.store.getAccount(acct.id)!;
+      assert.equal(after.label, c.expected, c.label);
+      assert.equal(after.id, acct.id);
+      assert.equal(after.status, "ok");
+      assert.deepEqual(completed, [acct.id]);
+      assert.equal(profileAsked, c.profileAsked, c.label);
+      assert.equal(r.log.includes(`account.login.relabeled account=${acct.id}`), c.expected !== c.label, c.label);
+      assert.doesNotMatch(readFileSync(join(acct.homePath, ".credentials.json"), "utf8"), /@example\.com/, "the email is never written into the credential");
+      assert.doesNotMatch(leakSurfaces(r), /SENTINEL/);
+    } finally {
+      r.cleanup();
+    }
+  }
+});
+
 test("flows.claude-oauth: a transport failure is a typed provider_error (retryable), not a stuck flow", async () => {
   const r = rig();
   try {
@@ -472,6 +519,33 @@ test("flows.cli-device: real `codex login --device-auth` output (code on the lin
       } finally {
         r.cleanup();
       }
+    }
+  }
+});
+
+test("flows.cli-device: a placeholder-labelled Codex account takes the email in its id_token once the device login lands; a chosen label stays", async () => {
+  const idToken = ["eyJhbGciOiJub25lIn0", Buffer.from(JSON.stringify({ email: "coder@example.com", sub: "SENTINEL-SUB" })).toString("base64url"), "SENTINEL-SIG"].join(".");
+  const content = JSON.stringify({ OPENAI_API_KEY: null, tokens: { id_token: idToken, access_token: "SENTINEL-DEVICE-TOKEN", refresh_token: "SENTINEL-REFRESH" } });
+  for (const [label, expected] of [["new-c0dex1", "coder@example.com"], ["personal", "personal"]] as const) {
+    const r = rig({ agents: fakeCliAgent("codex", "CODEX_HOME", "auth.json", { FAKE_CLI_URL: "https://auth.openai.com/codex/device", FAKE_CLI_CODE: "WXYZ-1234", FAKE_CLI_WRITE_AFTER_MS: "200", FAKE_LOGIN_CONTENT: content }) });
+    try {
+      const { flows, completed } = services(r);
+      const acct = account(r, "codex", label);
+      const { flow } = await flows.start(acct, { remote: true });
+      await waitFor(() => {
+        flows.tick();
+        return r.store.getLoginFlow(flow.id)?.phase === "succeeded" ? true : null;
+      }, "succeeded", 8000, 25);
+      const after = r.store.getAccount(acct.id)!;
+      assert.equal(after.label, expected);
+      assert.equal(after.id, acct.id);
+      assert.equal(after.status, "ok");
+      assert.deepEqual(completed, [acct.id]);
+      assert.equal(r.log.includes(`account.login.relabeled account=${acct.id}`), expected !== "personal");
+      assert.equal(readFileSync(join(r.vault, "codex", acct.id, "auth.json"), "utf8"), content);
+      assert.doesNotMatch(leakSurfaces(r), /SENTINEL/);
+    } finally {
+      r.cleanup();
     }
   }
 });
