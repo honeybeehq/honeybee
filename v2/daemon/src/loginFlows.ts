@@ -117,6 +117,8 @@ export class LoginFlowService {
   private readonly redactors = new Map<string, LoginRedactor>();
   private readonly strictDropLogged = new Set<string>();
   private readonly runners = new Map<string, LoginRunner>();
+  private readonly stoppingRunners = new Map<string, Promise<void>>();
+  private readonly retries = new Map<string, Promise<LoginFlowRow>>();
   /** Flows whose runner is being replaced (selectMethod / live retry): submits are refused meanwhile. */
   private readonly switching = new Set<string>();
   /** Flows whose login may replace a centrally managed account's chain with a different Anthropic account's. */
@@ -280,7 +282,17 @@ export class LoginFlowService {
   }
 
   /** Retry a terminal (non-succeeded) flow as a new revision with the same method. */
-  async retry(flowId: string, opts: { replaceAccount?: boolean } = {}): Promise<LoginFlowRow> {
+  retry(flowId: string, opts: { replaceAccount?: boolean } = {}): Promise<LoginFlowRow> {
+    const pending = this.retries.get(flowId);
+    if (pending) return pending;
+    const attempt = this.retryOnce(flowId, opts).finally(() => {
+      if (this.retries.get(flowId) === attempt) this.retries.delete(flowId);
+    });
+    this.retries.set(flowId, attempt);
+    return attempt;
+  }
+
+  private async retryOnce(flowId: string, opts: { replaceAccount?: boolean }): Promise<LoginFlowRow> {
     const flow = this.mustFlow(flowId);
     if (flow.phase === "succeeded") throw new LoginFlowRefusal("login_flow_refused", `login flow ${flowId} already succeeded`);
     const account = this.store.getAccount(flow.account);
@@ -425,6 +437,7 @@ export class LoginFlowService {
   async shutdown(): Promise<void> {
     this.stopping = true;
     await Promise.all([...this.runners.keys()].map((flowId) => this.stopRunner(flowId)));
+    await Promise.all([...this.stoppingRunners.values()]);
     this.redactors.clear();
     this.strictDropLogged.clear();
   }
@@ -488,6 +501,8 @@ export class LoginFlowService {
       // Any other method lands a refresh token in the home, a second holder beside the authority.
       return this.fail(flowId, err("unsupported_method", `${account.id} is centrally managed; only '${defaultLoginMethodId(flow.harness, { platform: this.accounts.platform })}' can log it in place.`), false);
     }
+    while (this.runners.has(flowId) || this.stoppingRunners.has(flowId)) await this.stopRunner(flowId);
+    if (!this.stillActive(flowId)) return this.mustFlow(flowId);
     this.patch(flowId, { methodId }, "method");
     const runner = this.createRunner(this.hostFor(flowId, account, method));
     if (!runner) return this.fail(flowId, err("unsupported_method", `unknown direct runner`), false);
@@ -638,11 +653,16 @@ export class LoginFlowService {
     return flow !== null && !isTerminal(flow.phase);
   }
 
-  private async stopRunner(flowId: string): Promise<void> {
+  private stopRunner(flowId: string): Promise<void> {
     const runner = this.runners.get(flowId);
-    if (!runner) return;
+    const previous = this.stoppingRunners.get(flowId);
+    if (!runner) return previous ?? Promise.resolve();
     this.runners.delete(flowId);
-    await runner.stop();
+    const stopping = Promise.all([previous, runner.stop()]).then(() => undefined).finally(() => {
+      if (this.stoppingRunners.get(flowId) === stopping) this.stoppingRunners.delete(flowId);
+    });
+    this.stoppingRunners.set(flowId, stopping);
+    return stopping;
   }
 
   private mustFlow(flowId: string): LoginFlowRow {
