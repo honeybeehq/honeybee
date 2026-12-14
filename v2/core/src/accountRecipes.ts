@@ -301,13 +301,6 @@ const GENERIC_URL = "(https?://[^\\s'\"<>)\\]]+)";
 // the authorization endpoint is a browser target, including for custom issuers.
 const CODEX_BROWSER_URL = "(https?://[^/\\s'\"<>)\\]]+/oauth/authorize\\?[^\\s'\"<>)\\]]+)";
 const CURSOR_BROWSER_URL = "(https?://[^/\\s'\"<>)\\]]+/loginDeepControl\\?[^\\s'\"<>)\\]]+)";
-// A prompt is a line that ENDS in a prompt terminator (`:` / `>`); a device
-// line such as "Enter this one-time code: ABCD-1234" ends in the code and
-// is never an ask.
-const GENERIC_PROMPTS: LoginCliCue[] = [
-  { match: "(paste|enter)[^\\n]{0,60}\\b(code|token)\\b[^\\n]{0,40}[:>]\\s*$", field: LOGIN_FIELD_CODE },
-  { match: "(paste|enter)[^\\n]{0,60}\\bapi[ -]?key\\b[^\\n]{0,40}[:>]\\s*$", field: LOGIN_FIELD_API_KEY },
-];
 const SAME_LINE_AS_CUE = "[^\\n]{0,40}?";
 const ALONE_ON_LINE_AFTER_CUE = "[^\\n]{0,80}\\n(?:[ \\t]*\\n)?[ \\t]*(?=\\S+[ \\t]*(?:\\n|$))";
 const GENERIC_USER_CODE = `\\b(?:code|enter)(?:${SAME_LINE_AS_CUE}|${ALONE_ON_LINE_AFTER_CUE})(?<![\\w-])([A-Z0-9]{4,6}-[A-Z0-9]{4,6})(?![\\w-])`;
@@ -678,23 +671,24 @@ export const ACCOUNT_RECIPES: Readonly<Record<string, IdentityRecipe>> = {
     credentialFiles: ["auth.json"],
     configFiles: ["config.toml"],
     vendorHome: { dir: ".grok" },
-    login: { command: "grok", args: [], unrunnableHint: "Install xAI's Grok CLI from x.ai/cli, then start the sign-in again.", install: "curl -fsSL https://x.ai/cli/install.sh | bash" },
+    login: { command: "grok", args: ["login"], unrunnableHint: "Install xAI's Grok CLI from x.ai/cli, then start the sign-in again.", install: "curl -fsSL https://x.ai/cli/install.sh | bash" },
     loginFlow: {
       defaultMethodId: "grok-cli",
       methods: [
         {
           id: "grok-cli",
-          kind: "browser_code",
+          kind: "device_code",
           label: "Sign in with Grok",
-          description: "Approve access in your browser; paste back a code if Grok asks for one.",
+          description: "Open the sign-in page on any computer and enter the code shown here.",
           remoteCapable: true,
           fields: [],
           run: {
             mode: "cli",
             cli: {
-              tty: true,
+              command: { command: "grok", args: ["login", "--device-auth"] },
+              tty: false,
               env: { BROWSER: "true" },
-              cues: { url: GENERIC_URL, userCode: GENERIC_USER_CODE, prompts: GENERIC_PROMPTS, failure: GENERIC_FAILURE },
+              cues: { url: GENERIC_URL, userCode: GENERIC_USER_CODE, prompts: [], failure: GENERIC_FAILURE },
               landing: "home_mtime",
             },
           },
@@ -725,23 +719,24 @@ export const ACCOUNT_RECIPES: Readonly<Record<string, IdentityRecipe>> = {
     credentialFiles: ["credentials/kimi-code.json"],
     configFiles: ["config.toml", "tui.toml"],
     vendorHome: { dir: ".kimi" },
-    login: { command: "kimi", args: [] },
+    login: { command: "kimi", args: ["login"] },
     loginFlow: {
       defaultMethodId: "kimi-cli",
       methods: [
         {
           id: "kimi-cli",
-          kind: "browser_code",
+          kind: "device_code",
           label: "Sign in with Kimi",
-          description: "Approve access in your browser; enter the code Kimi shows if it asks for one.",
+          description: "Open the sign-in page on any computer and enter the code shown here.",
           remoteCapable: true,
           fields: [],
           run: {
             mode: "cli",
             cli: {
-              tty: true,
+              command: { command: "kimi", args: ["login"] },
+              tty: false,
               env: { BROWSER: "true" },
-              cues: { url: GENERIC_URL, userCode: GENERIC_USER_CODE, prompts: GENERIC_PROMPTS, failure: GENERIC_FAILURE },
+              cues: { url: GENERIC_URL, userCode: GENERIC_USER_CODE, prompts: [], failure: GENERIC_FAILURE },
               landing: "home_mtime",
             },
           },

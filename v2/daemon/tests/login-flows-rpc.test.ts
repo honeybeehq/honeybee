@@ -95,7 +95,7 @@ function agents(env: Record<string, string>) {
 test("rpc.login.1: capability tags, start/rejoin/alias, snapshot + watch rows, typed errors, idempotent replay, secret sentinel absent from sqlite/log/stdout, no tmux seat", async () => {
   const { dir, cleanup } = makeDaemonDir({
     accounts: { loginTimeoutMs: 30_000, loginWorkerBackend: "pipe" },
-    agents: agents({ FAKE_CLI_URL: "https://accounts.x.ai/sign-in?flow=1", FAKE_CLI_PROMPT: "code", FAKE_CLI_EXPECT: SENTINEL, FAKE_CLI_ECHO: "1", FAKE_LOGIN_CONTENT: '{"grok":{"key":"SENTINEL-GROK-KEY"}}' }),
+    agents: { grok: { command: process.execPath, args: [], adapter: "grok", login: { command: "/nonexistent/hive-test/grok", args: ["login", "--device-auth"] } } },
   });
   let daemon: DaemonHandle | null = null;
   try {
@@ -112,11 +112,9 @@ test("rpc.login.1: capability tags, start/rejoin/alias, snapshot + watch rows, t
     const added = await client.request<AccountAddResult>("account.add", { harness: "grok", label: "x" });
     await rejects(() => client.request("account.login.get", { id: added.account.id }), "login_flow_not_found");
     await rejects(() => client.request("account.login.get", { flowId: "nope" }), "login_flow_not_found");
-    // grok's recipe needs a TTY; with the pipe backend forced by config the
-    // daemon refuses inside the flow row — never with a terminal.
     const refused = await client.request<AccountLoginStartResult>("account.login", { id: added.account.id, idempotencyKey: "login-start-refused" });
     assert.equal(refused.flow.phase, "failed");
-    assert.equal(refused.flow.error?.code, "pty_unavailable");
+    assert.equal(refused.flow.error?.code, "cli_missing");
     const replay = await client.request<AccountLoginStartResult>("account.login", { id: added.account.id, idempotencyKey: "login-start-refused" });
     assert.equal(replay.deduped, true);
     assert.equal(replay.flow.id, refused.flow.id);

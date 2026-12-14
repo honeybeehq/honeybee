@@ -11,7 +11,7 @@
  *    ONLY success signal; exit without a credential fails typed; retry is a
  *    new revision + worker; expiry, cancel (incl. racing completion),
  *    duplicate start (rejoin), method switching, remote filtering, missing
- *    recipe / non-remote method refusals, pty_unavailable
+ *    recipe / non-remote method refusals
  *  - lifecycle: account removal stops the worker; boot reconciliation marks
  *    live flows interrupted and kills ONLY owned legacy tmux seats; no
  *    worker outlives shutdown
@@ -592,17 +592,17 @@ test("flows.cli-device: fake `codex login --device-auth` → url + user code →
 });
 
 test("flows.cli-prompt: url → prompt (waiting_input) → wrong code re-asks with invalid_input → right code lands the credential; prompt text/typed values never reach the row", async () => {
-  const r = rig({ agents: fakeCliAgent("grok", "GROK_HOME", "auth.json", { FAKE_CLI_URL: "https://accounts.x.ai/sign-in?x=1", FAKE_CLI_PROMPT: "code", FAKE_CLI_EXPECT: SENTINEL_CODE, FAKE_CLI_ECHO: "1", FAKE_LOGIN_CONTENT: '{"grok":{"key":"SENTINEL-GROK"}}' }) });
+  const r = rig({ agents: fakeCliAgent("agy", "HOME", ".gemini/antigravity-cli/antigravity-oauth-token", { FAKE_CLI_URL: "https://accounts.google.com/o/oauth2/auth?client_id=x", FAKE_CLI_PROMPT: "agy", FAKE_CLI_EXPECT: SENTINEL_CODE, FAKE_CLI_ECHO: "1", FAKE_LOGIN_CONTENT: JSON.stringify({ token: { access_token: "SENTINEL-AGY-ACCESS", token_type: "Bearer", refresh_token: "SENTINEL-AGY-REFRESH", expiry: new Date(Date.now() + 3600000).toISOString(), expires_in: 3599 }, auth_method: "consumer" }) }) });
   try {
     const { flows } = services(r);
-    const acct = account(r, "grok", "g");
+    const acct = account(r, "agy", "g");
     const { flow } = await flows.start(acct);
-    assert.equal(flow.methodId, "grok-cli");
+    assert.equal(flow.methodId, "oauth-personal");
     const asking = await waitFor(() => {
       const f = r.store.getLoginFlow(flow.id) as LoginFlowRow;
       return f.phase === "waiting_input" ? f : null;
     }, "waiting_input", 5000, 20);
-    assert.equal(asking.authorizationUrl, "https://accounts.x.ai/sign-in?x=1");
+    assert.equal(asking.authorizationUrl, "https://accounts.google.com/o/oauth2/auth?client_id=x");
     assert.deepEqual(asking.inputFields.map((f) => f.id), ["code"]);
     await flows.submit(flow.id, { code: "wrong" });
     const reasked = await waitFor(() => {
@@ -1575,10 +1575,10 @@ test("flows.select-method: switching methods on a live flow stops the worker, bu
   }
 });
 
-test("flows.refusals: no recipe / non-remote method / pty_unavailable are typed failures on the flow row (never a terminal, never tmux); a removed account stops its worker", async () => {
-  const r = rig({ agents: fakeCliAgent("grok", "GROK_HOME", "auth.json", { FAKE_CLI_URL: "https://accounts.x.ai/x", FAKE_CLI_HANG: "1" }) });
+test("flows.refusals: no recipe / non-remote method are typed failures on the flow row (never a terminal, never tmux); grok and kimi start without a PTY; a removed account stops its worker", async () => {
+  const r = rig({ agents: { ...fakeCliAgent("grok", "GROK_HOME", "auth.json", { FAKE_CLI_URL: "https://accounts.x.ai/x", FAKE_CLI_HANG: "1" }), ...fakeCliAgent("kimi", "KIMI_CODE_HOME", "credentials/kimi-code.json", { FAKE_CLI_URL: "https://www.kimi.ai/x", FAKE_CLI_HANG: "1" }) } });
+  const { flows } = services(r, { spawner: null });
   try {
-    const { flows } = services(r, { spawner: null });
     const stub = account(r, "stub", "s");
     const noRecipe = await flows.start(stub);
     assert.equal(noRecipe.flow.phase, "failed");
@@ -1591,12 +1591,14 @@ test("flows.refusals: no recipe / non-remote method / pty_unavailable are typed 
     assert.equal(remoteBrowser.flow.phase, "failed");
     assert.equal(remoteBrowser.flow.error?.code, "unsupported_method");
 
-    const grok = account(r, "grok", "tty");
-    const noPty = await flows.start(grok);
-    assert.equal(noPty.flow.phase, "failed");
-    assert.equal(noPty.flow.error?.code, "pty_unavailable");
-    assert.doesNotMatch(JSON.stringify(noPty.flow), /tmux/);
+    for (const harness of ["grok", "kimi"]) {
+      const noPty = await flows.start(account(r, harness, "pipe"));
+      assert.equal(noPty.flow.phase, "starting", harness);
+      assert.equal(noPty.flow.error, null, harness);
+      assert.doesNotMatch(JSON.stringify(noPty.flow), /tmux/);
+    }
   } finally {
+    await flows.shutdown();
     r.cleanup();
   }
   const r2 = rig({ agents: fakeCliAgent("grok", "GROK_HOME", "auth.json", { FAKE_CLI_URL: "https://accounts.x.ai/x", FAKE_CLI_HANG: "1" }) });
@@ -1918,27 +1920,23 @@ test("redaction: CLI-echoed callback URLs never project codes, tokens or fragmen
   }
 });
 
-test("redaction: encoded submitted values in CLI state or userCode are held before projection", async () => {
-  for (const [harness, homeEnv, file] of [["grok", "GROK_HOME", "auth.json"], ["kimi", "KIMI_CODE_HOME", "credentials/kimi-code.json"], ["agy", "HOME", ".gemini/antigravity-cli/antigravity-oauth-token"]]) {
-    for (const channel of harness === "agy" ? ["url"] : ["url", "userCode"]) {
-      const input = channel === "url" ? "short/planted" : "ABC";
-      const encoded = channel === "url" ? encodeURIComponent(input) : Buffer.from(input).toString("base64");
-      const authorize = harness === "agy" ? "https://accounts.google.com/o/oauth2/auth" : "https://auth.example/authorize";
-      const r = rig({ agents: fakeCliAgent(harness!, homeEnv!, file!, { FAKE_CLI_URL: `${authorize}?state=public`, FAKE_CLI_PROMPT: harness === "agy" ? "agy" : "code", FAKE_CLI_EXPECT: input, ...(channel === "url" ? { FAKE_CLI_AFTER_INPUT_URL: `${authorize}?state=${encoded}` } : { FAKE_CLI_AFTER_INPUT_CODE: `${encoded}-AAAA` }) }) });
-      const { flows } = services(r);
-      try {
-        const { flow } = await flows.start(account(r, harness!, "encoded"));
-        await waitFor(() => r.store.getLoginFlow(flow.id)?.phase === "waiting_input" ? true : null, "prompt", CLI_READY_TIMEOUT_MS, 20);
-        await flows.submit(flow.id, { code: input });
-        const failed = await waitFor(() => { const f = r.store.getLoginFlow(flow.id); return f?.phase === "failed" ? f : null; }, `encoded echo refused ${harness} ${channel}`, CLI_READY_TIMEOUT_MS, 20);
-        assert.equal(failed.error?.code, "provider_error");
-        assert.ok(!redactionSurfaces(r).includes(encoded));
-        if (input !== "ABC") assert.ok(!redactionSurfaces(r).includes(input));
-      } finally {
-        await flows.shutdown();
-        r.cleanup();
-      }
-    }
+test("redaction: encoded submitted values in CLI state are held before projection", async () => {
+  const input = "short/planted";
+  const encoded = encodeURIComponent(input);
+  const authorize = "https://accounts.google.com/o/oauth2/auth";
+  const r = rig({ agents: fakeCliAgent("agy", "HOME", ".gemini/antigravity-cli/antigravity-oauth-token", { FAKE_CLI_URL: `${authorize}?state=public`, FAKE_CLI_PROMPT: "agy", FAKE_CLI_EXPECT: input, FAKE_CLI_AFTER_INPUT_URL: `${authorize}?state=${encoded}` }) });
+  const { flows } = services(r);
+  try {
+    const { flow } = await flows.start(account(r, "agy", "encoded"));
+    await waitFor(() => r.store.getLoginFlow(flow.id)?.phase === "waiting_input" ? true : null, "prompt", CLI_READY_TIMEOUT_MS, 20);
+    await flows.submit(flow.id, { code: input });
+    const failed = await waitFor(() => { const f = r.store.getLoginFlow(flow.id); return f?.phase === "failed" ? f : null; }, "encoded echo refused", CLI_READY_TIMEOUT_MS, 20);
+    assert.equal(failed.error?.code, "provider_error");
+    assert.ok(!redactionSurfaces(r).includes(encoded));
+    assert.ok(!redactionSurfaces(r).includes(input));
+  } finally {
+    await flows.shutdown();
+    r.cleanup();
   }
 });
 
