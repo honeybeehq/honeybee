@@ -344,6 +344,21 @@ test("codex projector: app-server tokenUsage.total becomes cumulative usage with
   assert.deepEqual(usage.usage, { input: 16699, output: 195, cacheRead: 1000, cacheWrite: 0, reasoning: 24, total: 17894 });
 });
 
+test("codex projector: a thread started without a model attributes usage to the model the app-server reports", () => {
+  const p = createCodexProjector();
+  p.pushLine(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "thread/start", params: { cwd: "/w" } }));
+  p.pushLine(JSON.stringify({ id: 2, result: { thread: { id: "t-1" }, model: "gpt-6.3-astra", modelProvider: "openai" } }));
+  const usageLine = (threadId: string) => JSON.stringify({ method: "thread/tokenUsage/updated", params: { threadId, tokenUsage: { total: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5 } } } });
+  const [first] = p.pushLine(usageLine("t-1")) as Extract<TranscriptProjectedEvent, { kind: "token_usage" }>[];
+  assert.equal(first!.model, "gpt-6.3-astra");
+  p.pushLine(JSON.stringify({ id: 3, result: { thread: { id: "t-1" }, model: "gpt-6.4-x" } }));
+  const [resumed] = p.pushLine(usageLine("t-1")) as Extract<TranscriptProjectedEvent, { kind: "token_usage" }>[];
+  assert.equal(resumed!.model, "gpt-6.4-x");
+  p.pushLine(JSON.stringify({ id: 4, result: { model: "not-a-thread-response" } }));
+  const [unchanged] = p.pushLine(usageLine("t-1")) as Extract<TranscriptProjectedEvent, { kind: "token_usage" }>[];
+  assert.equal(unchanged!.model, "gpt-6.4-x");
+});
+
 test("codex delivery id: clientUserMessageId on turn/start and turn/steer comes back as the userMessage item's clientId", () => {
   const adapter = codexAdapter({ cwd: "/tmp/work" });
   const start = JSON.parse(adapter.encodeMessage("go", { sessionId: "thread-1", messageId: 1, deliveryId: "id-start", turnActive: false, turnId: null })!);

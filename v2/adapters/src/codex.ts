@@ -764,7 +764,7 @@ export function isCodexCheckpointState(value: unknown): value is CodexCheckpoint
  */
 export function createCodexProjector(restored?: CodexCheckpointState): TranscriptProjector {
   const startedItems = new Map<string, JsonObject>(restored?.startedItems);
-  /** Model named on the client's thread/start or turn/start — usage attribution. */
+  /** Model named on thread/start or turn/start, or reported by the app-server's thread response — usage attribution. */
   let currentModel: string | undefined = restored?.currentModel ?? undefined;
   const rolloutMessages = new Set<string>(restored?.rolloutMessages);
   const forkRequestIds = new Set<string>(restored?.forkRequestIds);
@@ -876,8 +876,9 @@ export function createCodexProjector(restored?: CodexCheckpointState): Transcrip
       const method = nonEmptyString(row.method);
       const requestId = idString(row.id);
       if (!method) {
+        const result = asObject(row.result);
+        if (result && asObject(result.thread) && nonEmptyString(result.model)) currentModel = nonEmptyString(result.model);
         if (requestId && forkRequestIds.delete(requestId)) {
-          const result = asObject(row.result);
           return result ? forkSnapshotEvents(result) : [];
         }
         return pushRollout(row);
