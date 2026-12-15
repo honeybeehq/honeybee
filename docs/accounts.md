@@ -204,6 +204,14 @@ hive login codex-work --remote        # device code instead of the localhost cal
   never reads the satellite's own Cursor login and cannot log in or capture
   there.
 
+### Grok and Kimi
+
+- One method each: `grok-cli` and `kimi-cli`. Both are device-code sign-ins and
+  work from a browser on another computer: open the sign-in page anywhere and
+  enter the code shown.
+- The daemon runs `grok login --device-auth` or `kimi login` in its worker over
+  pipes, not the bare TUI, which never prints a URL or code to a worker.
+
 ### agy (Google Antigravity CLI)
 
 Each agy account keeps its sign-in in its own home, under
