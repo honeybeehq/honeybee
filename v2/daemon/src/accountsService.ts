@@ -119,6 +119,7 @@ import { serviceAccountKey } from "./login/agyKey.ts";
 import { createLeaseMaterialCodecs, hasRefreshGrant, type LeaseMaterialCodec } from "./leaseMaterial.ts";
 import { LEASE_FENCE_FIELDS, RpcError, type AccountLeaseExportResult, type AccountLeaseInstallParams, type AccountLeaseInstallResult, type AccountLeaseLimits, type AccountLeaseTokenCheck, type AccountLeaseRemoveResult, type AccountLeaseRemoveParams } from "./protocol.ts";
 import { checkClaudeAccessToken, fetchClaudeIdentity, type ClaudeIdentity } from "./login/transports.ts";
+import { claudeIdentityFingerprint } from "./claudeConnectors.ts";
 import { accountLabelEmail, claudeHomeEmail, codexAuthEmail, isPlaceholderAccountLabel } from "./accountEmail.ts";
 import {
   defaultProviderLimitsHttp,
@@ -590,7 +591,11 @@ async function withClaudeRefreshLockWithin<T>(configDir: string, waitMs: number,
 
 /** The account Claude Code recorded in the home's `.claude.json` for its last login. */
 function claudeHomeIdentity(dir: string): ClaudeIdentity | null {
-  const raw = readIfFile(join(dir, ".claude.json"));
+  return claudeIdentityAt(join(dir, ".claude.json"));
+}
+
+function claudeIdentityAt(path: string): ClaudeIdentity | null {
+  const raw = readIfFile(path);
   if (raw === null) return null;
   try {
     const account = (JSON.parse(raw) as { oauthAccount?: { accountUuid?: unknown; organizationUuid?: unknown } }).oauthAccount;
@@ -2564,15 +2569,26 @@ export class AccountsService {
     return this.weeklyCeilingBreaches(account).find((breach) => breach.window === "weekly" || isFableModel(model)) ?? null;
   }
 
-  /** The mirror shape of an account row: the store row plus the derived health (never stored). */
-  /** An opaque fingerprint of the login a Claude account home holds now; null when unknown. Never the raw identity. */
+  /**
+   * An opaque fingerprint of the login a local Claude account holds now; null when unknown.
+   * The native login is what the machine's own `.claude.json` names. Any other account is
+   * bound to the identity its last completed login verified; only an account with no login
+   * recorded since that record existed falls back to its home's `.claude.json`.
+   */
   claudeLoginFingerprint(account: AccountRow): string | null {
-    if (account.harness !== "claude") return null;
+    if (account.harness !== "claude" || account.source !== "local") return null;
+    if (this.isNative(account)) {
+      const path = resolveVendorHome("claude", this.env, this.home)?.files.find((file) => file.rel === ".claude.json")?.path;
+      const identity = path ? claudeIdentityAt(path) : null;
+      return identity ? claudeIdentityFingerprint(identity) : null;
+    }
+    const recorded = this.store.accountLoginIdentity(account.id);
+    if (recorded) return recorded.loginAt === account.lastLoginAt ? recorded.fingerprint : null;
     const identity = claudeHomeIdentity(account.homePath) ?? claudeHomeIdentity(this.vaultDirOf(account));
-    if (!identity) return null;
-    return `claude1:${createHash("sha256").update(`${identity.accountUuid}\0${identity.organizationUuid ?? ""}`).digest("hex").slice(0, 32)}`;
+    return identity ? claudeIdentityFingerprint(identity) : null;
   }
 
+  /** The mirror shape of an account row: the store row plus the derived health (never stored). */
   mirrorRow(account: AccountRow): MirrorAccountRow {
     const { native: _native, ...row } = presentAccountLease(account);
     const readiness = this.credentialReadiness(account);
@@ -5288,7 +5304,7 @@ export class AccountsService {
     primaryFile: string,
     primaryRaw: string | null,
     overrides: Record<string, string>,
-    opts: { allowDifferentAccount?: boolean; email?: string | null } = {},
+    opts: { allowDifferentAccount?: boolean; email?: string | null; loginIdentity?: ClaudeIdentity | null } = {},
   ):
     | { ok: true; account: AccountRow; captured: string[]; at: number }
     | { ok: false; reason: "invalid_primary" | "primary_not_captured" }
@@ -5338,7 +5354,8 @@ export class AccountsService {
     const captured = captureHomeToVault(account.harness, account.homePath, this.vaultDirOf(account), overrides);
     if (!captured.includes(primaryFile)) return { ok: false, reason: "primary_not_captured" };
     const at = this.now();
-    this.store.recordAccountLogin(account.id, at);
+    const loginIdentity = account.harness !== "claude" ? null : opts.loginIdentity !== undefined ? opts.loginIdentity : claudeHomeIdentity(account.homePath);
+    this.store.recordAccountLogin(account.id, at, loginIdentity ? claudeIdentityFingerprint(loginIdentity) : null);
     const refreshTokenExpiresAt = account.harness === "claude" ? parseClaudeCredentials(primaryRaw)?.refreshTokenExpiresAt ?? null : null;
     const updated = this.store.setAccountRefreshTokenExpiry(account.id, refreshTokenExpiresAt, "credential captured").account;
     return { ok: true, account: this.relabelPlaceholder(updated, () => accountLabelEmail(opts.email) ?? this.signedInEmail(updated, primaryRaw, overrides)), captured, at };

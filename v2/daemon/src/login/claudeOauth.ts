@@ -85,8 +85,10 @@ export class ClaudeOauthRunner implements LoginRunner {
     if (!ok) return host.reask(err("invalid_credential", "The credential did not authenticate. Open the sign-in page again and paste a fresh code."));
     if (!host.stillActive()) return host.flow() as LoginFlowRow;
     const subscriptionType = await host.transports.claudeSubscriptionType(grant.accessToken);
-    const profile = grant.identity?.email || !isPlaceholderAccountLabel(account.label) ? null : await host.transports.claudeIdentity(grant.accessToken).catch(() => null);
+    const profile = grant.identity && (grant.identity.email || !isPlaceholderAccountLabel(account.label)) ? null : await host.transports.claudeIdentity(grant.accessToken).catch(() => null);
     const email = grant.identity?.email ?? profile?.email ?? null;
+    const loginIdentity = grant.identity ?? profile;
+    if (!host.stillActive()) return host.flow() as LoginFlowRow;
     const document = {
       claudeAiOauth: {
         accessToken: grant.accessToken,
@@ -101,7 +103,7 @@ export class ClaudeOauthRunner implements LoginRunner {
     if (!parseClaudeCredentials(raw)) return host.reask(err("invalid_credential", "The provider returned an unusable credential."));
     // Decided here, after the last await before any write: while Honeybee owns the chain, no refresh token may land in the home or Keychain.
     const central = host.accounts.centralCredentials;
-    if (central.enabled(account) || central.busy(account)) return this.loginInPlace(document, grant, profile, email);
+    if (central.enabled(account) || central.busy(account)) return this.loginInPlace(document, grant, loginIdentity, email);
     // Home is authoritative: land the credential there (0600), seed the
     // home defaults a fresh Claude home needs, then capture into the vault.
     mkdirSync(account.homePath, { recursive: true, mode: 0o700 });
@@ -109,7 +111,7 @@ export class ClaudeOauthRunner implements LoginRunner {
     seedClaudeHomeDefaults(account.homePath);
     seedClaudeHomeAcceptance(account.homePath, { yolo: true });
     const keychainWritten = await host.accounts.writeClaudeKeychain(account, raw).catch(() => false);
-    const captured = host.accounts.persistCredentialCapture(account, ".credentials.json", raw, { ".credentials.json": raw }, { email });
+    const captured = host.accounts.persistCredentialCapture(account, ".credentials.json", raw, { ".credentials.json": raw }, { email, loginIdentity });
     if (!captured.ok) return host.fail(err("capture_failed", "The credential could not be saved into the account's vault."), true);
     host.log(`account.login.captured flow=${host.flowId} account=${account.id} by=claude_oauth keychain=${keychainWritten} files=${captured.captured.join(",")}`);
     await host.accounts.confirmClaudeLoginPublication(account, raw);
@@ -120,8 +122,7 @@ export class ClaudeOauthRunner implements LoginRunner {
   private async loginInPlace(document: Record<string, unknown>, grant: ClaudeTokenGrant, profile: ClaudeIdentity | null, email: string | null): Promise<LoginFlowRow> {
     const host = this.host;
     const account = host.account;
-    const identity = grant.identity ?? profile ?? await host.transports.claudeIdentity(grant.accessToken).catch(() => null);
-    if (!host.stillActive()) return host.flow() as LoginFlowRow;
+    const identity = grant.identity ?? profile;
     const current = () => host.isCurrent(this) && host.stillActive();
     try {
       const state = await host.accounts.centralCredentials.relogin(account, document, identity, { allowDifferentAccount: host.replaceAccount(), stillWanted: current });

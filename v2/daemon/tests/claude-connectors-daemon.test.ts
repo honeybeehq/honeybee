@@ -42,7 +42,9 @@ function rig() {
   const vault = join(root, "vault");
   const homes = join(root, "homes");
   const work = join(root, "work");
+  const machine = join(root, "machine");
   mkdirSync(work, { recursive: true });
+  mkdirSync(join(machine, ".claude"), { recursive: true });
   writeFileSync(join(root, "config.json"), JSON.stringify({
     accounts: { vaultDir: vault, homesDir: homes, tmuxSocket: `hb-cc-${process.pid}-${Math.random().toString(36).slice(2, 8)}`, limitsRefreshMs: 0 },
     agents: { claude: { command: process.execPath, args: [FAKE_CLAUDE], adapter: "claude", env: { CLAUDE_TEST_SPEC: "1" } } },
@@ -52,7 +54,7 @@ function rig() {
   const internal = new HiveDaemon(cfg) as unknown as Internal;
   internal.store = store;
   internal.accounts = new AccountsService({
-    store, cfg, log: () => {}, platform: "linux",
+    store, cfg, log: () => {}, platform: "linux", env: { HOME: machine }, home: machine,
     keychainReader: async () => null, keychainWriter: async () => false, keychainRemover: async () => false,
     gatewayMcpSeeder: async () => ({ status: "seeded", written: [] }),
   });
@@ -85,7 +87,12 @@ function rig() {
   };
   const stop = (beeId: string) => store.updateRuntimeState(beeId, store.currentRuntime(beeId)!.generation, "stopped", { exitCause: "clean" });
   const view = async (beeId: string) => (await call<ViewResult>("view", { beeId })).view.claudeAiConnectors as ClaudeAiConnectorsView;
-  return { root, homes, store, internal, call, spawn, env, launch, stop, view, login, close() { store.close(); rmSync(root, { recursive: true, force: true }); } };
+  const relogin = (id: string, loginIdentity: { accountUuid: string; organizationUuid: string | null } | null) => {
+    writeFileSync(join(homes, id, ".credentials.json"), CLAUDE_DOC);
+    const captured = internal.accounts.persistCredentialCapture(store.getAccount(id)!, ".credentials.json", CLAUDE_DOC, { ".credentials.json": CLAUDE_DOC }, { loginIdentity });
+    assert.equal(captured.ok, true);
+  };
+  return { root, cfg, homes, machine, vault, store, internal, call, spawn, env, launch, stop, view, login, relogin, close() { store.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
 test("trust matrix over the real spawn, fork and launch paths", async () => {
@@ -101,9 +108,9 @@ test("trust matrix over the real spawn, fork and launch paths", async () => {
     const chat = await r.spawn("chat", { claudeConnectorsAttestation: { ...champion, purpose: "personal_chat" } });
     assert.equal(r.env(chat), "false", "a personal chat is off under 'champions'");
     assert.equal((await r.view(chat)).reason, "off_worker");
-    await r.call("account.setClaudeAiConnectors", { id: "claude-me", scope: "personal" });
+    await r.call("account.setClaudeAiConnectors", { id: "claude-me", scope: "personal" }, kernel);
     assert.equal(r.env(chat), undefined, "allowed under 'personal'");
-    await r.call("account.setClaudeAiConnectors", { id: "claude-me", scope: "champions" });
+    await r.call("account.setClaudeAiConnectors", { id: "claude-me", scope: "champions" }, kernel);
 
     const worker = await r.spawn("worker", { claudeConnectorsAttestation: { ...champion, purpose: "worker" }, env: { [CLAUDEAI_CONNECTORS_ENV]: "true" } });
     assert.equal(r.env(worker), "false", "a forged bee env opt-in on a worker is clamped");
@@ -155,7 +162,7 @@ test("rotation to a leased or off login re-evaluates on the next launch and show
     assert.deepEqual(await r.view(bee), { allowed: true, reason: "allowed", pending: true }, "another local login is checked against its own scope");
     r.stop(bee);
     assert.equal(r.launch(bee), undefined);
-    await r.call("account.setClaudeAiConnectors", { id: "claude-other", scope: "off" });
+    await r.call("account.setClaudeAiConnectors", { id: "claude-other", scope: "off" }, kernel);
     assert.deepEqual(await r.view(bee), { allowed: false, reason: "off_account", pending: true });
     r.stop(bee);
     assert.equal(r.launch(bee), "false");
@@ -214,22 +221,22 @@ test("account.setClaudeAiConnectors: scopes, idempotency, refusals and projectio
     const list = async () => Object.fromEntries((await r.call<AccountListResult>("account.list", {})).accounts.map((a) => [a.id, a.claudeAiConnectors]));
     assert.deepEqual(await list(), { "claude-me": "champions", "claude-other": "champions", "claude-lease": "off", "codex-me": "off" });
     const seq = r.store.auditRows(0, 10_000).length;
-    const off = await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-me", scope: "off", idempotencyKey: "scope-1" });
+    const off = await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-me", scope: "off", idempotencyKey: "scope-1" }, kernel);
     assert.equal(off.applied, true);
     assert.equal(off.account.claudeAiConnectors, "off");
-    const replay = await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-me", scope: "off", idempotencyKey: "scope-1" });
+    const replay = await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-me", scope: "off", idempotencyKey: "scope-1" }, kernel);
     assert.equal(replay.deduped, true);
-    assert.equal((await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-me", scope: "off" })).applied, false);
+    assert.equal((await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-me", scope: "off" }, kernel)).applied, false);
     const puts = r.store.auditRows(0, 10_000).slice(seq).filter((row) => row.kind === "account.put");
     assert.equal(puts.length, 1, "one account.put per effective change");
     assert.equal((puts[0]!.payload.account as { claudeAiConnectors: string }).claudeAiConnectors, "off");
-    assert.equal((await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-me", scope: "personal" })).account.claudeAiConnectors, "personal");
-    assert.equal((await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-other", scope: "champions" })).applied, false, "the default is already champions");
+    assert.equal((await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-me", scope: "personal" }, kernel)).account.claudeAiConnectors, "personal");
+    assert.equal((await r.call<AccountUpdateResult>("account.setClaudeAiConnectors", { id: "claude-other", scope: "champions" }, kernel)).applied, false, "the default is already champions");
     assert.equal((await list())["claude-me"], "personal");
-    await assert.rejects(async () => r.call("account.setClaudeAiConnectors", { id: "claude-lease", scope: "personal" }), code("account_leased"));
-    await assert.rejects(async () => r.call("account.setClaudeAiConnectors", { id: "codex-me", scope: "champions" }), code("invalid_request"));
-    await assert.rejects(async () => r.call("account.setClaudeAiConnectors", { id: "claude-me", scope: "everyone" }), code("invalid_request"));
-    await assert.rejects(async () => r.call("account.setClaudeAiConnectors", { id: "claude-missing", scope: "off" }), code("account_not_found"));
+    await assert.rejects(async () => r.call("account.setClaudeAiConnectors", { id: "claude-lease", scope: "personal" }, kernel), code("account_leased"));
+    await assert.rejects(async () => r.call("account.setClaudeAiConnectors", { id: "codex-me", scope: "champions" }, kernel), code("invalid_request"));
+    await assert.rejects(async () => r.call("account.setClaudeAiConnectors", { id: "claude-me", scope: "everyone" }, kernel), code("invalid_request"));
+    await assert.rejects(async () => r.call("account.setClaudeAiConnectors", { id: "claude-missing", scope: "off" }, kernel), code("account_not_found"));
   } finally { r.close(); }
 });
 
@@ -238,8 +245,8 @@ test("bee.handoff carries a kernel attestation in its request hash", async () =>
   try {
     const bee = await r.spawn("handoff", {}, operator);
     await assert.rejects(async () => r.call("bee.handoff", { beeId: bee, idempotencyKey: "h1", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" }, claudeConnectorsAttestation: champion }), code("caller_not_trusted"));
-    await r.call("bee.handoff", { beeId: bee, idempotencyKey: "h1", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" }, claudeConnectorsAttestation: champion }, kernel);
-    assert.equal(r.store.claudeConnectorsGrant(bee)?.purpose, "champion");
+    const admitted = await r.call<{ id: string }>("bee.handoff", { beeId: bee, idempotencyKey: "h1", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" }, claudeConnectorsAttestation: champion }, kernel);
+    assert.equal(r.store.claudeConnectorsGrantAfterHandoff(admitted.id)?.purpose, "champion");
     await assert.rejects(async () => r.call("bee.handoff", { beeId: bee, idempotencyKey: "h1", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" } }, kernel), code("idempotency_conflict"));
   } finally { r.close(); }
 });
@@ -263,6 +270,8 @@ for (const enabled of [false, true]) test(`attestations require the registered d
     const c = await RpcClient.connect(socketPath); clients.push(c);
     assert.equal(c.capabilities.includes("claude.connectors.v1"), enabled);
     for (const verb of ["spawn", "bee.handoff", "bee.reconfigure"] as const) await assert.rejects(c.request(verb, attested), code("caller_not_trusted"));
+    await assert.rejects(c.request("account.setClaudeAiConnectors", { id: "claude-me", scope: "personal" }), code("caller_not_trusted"), "an unregistered local caller cannot change a scope");
+    assert.equal(seen.some((call) => call.verb === "account.setClaudeAiConnectors"), false);
     await c.request("spawn", { name: "plain" });
     assert.deepEqual(seen.at(-1), { verb: "spawn", authority: false });
     if (!enabled) return;
@@ -275,13 +284,153 @@ for (const enabled of [false, true]) test(`attestations require the registered d
       assert.deepEqual(seen.at(-1), { verb, authority: true });
       await assert.rejects(c.request(verb, attested, 1000, { sessionPrincipal: { beeId: "child-of" } } as never), code("caller_not_trusted"));
     }
+    const scope = { id: "claude-me", scope: "personal" };
+    await c.request("account.setClaudeAiConnectors", scope);
+    assert.deepEqual(seen.at(-1), { verb: "account.setClaudeAiConnectors", authority: true });
+    await assert.rejects(c.request("account.setClaudeAiConnectors", scope, 1000, { sessionPrincipal: { beeId: "child-of" } } as never), code("caller_not_trusted"));
     await assert.rejects(c.request("send", { beeId: "x", body: "y", ...attested }), code("invalid_request"));
     await assert.rejects(c.request("bee.fork", { beeId: "x", ...attested }), code("invalid_request"));
     for (const lane of ["remote", "node_relay"] as const) {
       const relay = await RpcClient.connect(socketPath, 1000, lane); clients.push(relay);
       await assert.rejects(relay.request("spawn", attested), code("caller_not_trusted"));
+      await assert.rejects(relay.request("account.setClaudeAiConnectors", { id: "claude-me", scope: "off" }), code("caller_not_trusted"));
     }
     peers.status.state = "peer_credentials_unavailable";
     assert.equal(server.capabilities.includes("claude.connectors.v1"), false);
   } finally { for (const client of clients) client.close(); await server.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("review 1: a replacement login binds to the identity it verified, not a stale .claude.json", async () => {
+  const r = rig();
+  try {
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(r.launch(bee), undefined);
+    r.relogin("claude-me", { accountUuid: "uuid-replacement", organizationUuid: "org-1" });
+    assert.equal(r.env(bee), "false", "the home's .claude.json still names the old login; the verified login is new");
+    assert.deepEqual(await r.view(bee), { allowed: false, reason: "off_unattested", pending: true });
+    await r.call("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: champion }, kernel);
+    assert.equal(r.env(bee), undefined, "re-attesting accepts the new login");
+    r.relogin("claude-me", null);
+    assert.equal(r.env(bee), "false", "a login whose identity is unknown is denied");
+    await r.call("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: champion }, kernel);
+    assert.equal(r.env(bee), "false", "and stays denied after re-attesting");
+    assert.equal((await r.view(bee)).reason, "off_unattested");
+    r.relogin("claude-me", { accountUuid: "uuid-replacement", organizationUuid: "org-1" });
+    assert.equal(r.env(bee), undefined, "the attested login is back");
+  } finally { r.close(); }
+});
+
+test("review 1: an unknown login identity is denied without a pin; native logins read the machine's .claude.json", async () => {
+  const r = rig();
+  try {
+    r.store.createAccount({ id: "claude-blank", harness: "claude", homePath: join(r.homes, "claude-blank"), label: "blank" });
+    mkdirSync(join(r.homes, "claude-blank"), { recursive: true });
+    writeFileSync(join(r.homes, "claude-blank", ".credentials.json"), CLAUDE_DOC);
+    const blank = await r.spawn("blank", { account: "claude-blank", claudeConnectorsAttestation: champion });
+    assert.deepEqual(r.store.claudeConnectorsGrant(blank)!.identities, {});
+    assert.equal(r.env(blank), "false");
+    assert.equal((await r.view(blank)).reason, "off_unattested");
+
+    writeFileSync(join(r.machine, ".claude", ".credentials.json"), CLAUDE_DOC);
+    r.store.createAccount({ id: "claude-native", harness: "claude", homePath: join(r.machine, ".claude"), label: "native", native: true });
+    const identity = (accountUuid: string) => writeFileSync(join(r.machine, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid, organizationUuid: "org-1" } }));
+    identity("uuid-native");
+    const native = await r.spawn("native", { account: "claude-native", claudeConnectorsAttestation: champion });
+    assert.match(r.store.claudeConnectorsGrant(native)!.identities["claude-native"] ?? "", /^claude1:/, "the native login is pinned from $HOME/.claude.json");
+    assert.equal(r.env(native), undefined);
+    identity("uuid-native-replaced");
+    assert.equal(r.env(native), "false", "a different native login loses the grant");
+    assert.equal((await r.view(native)).reason, "off_unattested");
+  } finally { r.close(); }
+});
+
+test("review 2: re-attesting one account keeps the pins of the others", async () => {
+  const r = rig();
+  try {
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(r.launch(bee), undefined);
+    r.stop(bee);
+    r.store.setBeeAccount(bee, "claude-other");
+    assert.equal(r.launch(bee), undefined, "first launch on B pins B");
+    r.stop(bee);
+    r.store.setBeeAccount(bee, "claude-me");
+    await r.call("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: champion }, kernel);
+    assert.deepEqual(Object.keys(r.store.claudeConnectorsGrant(bee)!.identities).sort(), ["claude-me", "claude-other"]);
+    r.login("claude-other", "uuid-replaced-b");
+    r.store.setBeeAccount(bee, "claude-other");
+    assert.equal(r.launch(bee), "false", "a replaced B is denied on swap");
+    assert.equal((await r.view(bee)).reason, "off_unattested");
+  } finally { r.close(); }
+});
+
+test("review 3: a handoff's attestation waits for the switch and a failed handoff discards it", async () => {
+  const r = rig();
+  try {
+    const bee = await r.spawn("source", {}, operator);
+    assert.equal(r.launch(bee), "false");
+    const admitted = await r.call<{ id: string }>("bee.handoff", { beeId: bee, idempotencyKey: "h-fail", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" }, claudeConnectorsAttestation: champion }, kernel);
+    assert.equal(r.store.claudeConnectorsGrant(bee), null, "admission changes nothing on the source");
+    assert.equal(r.env(bee), "false");
+    assert.deepEqual(await r.view(bee), { allowed: true, reason: "allowed", pending: true }, "the view shows what the target will launch with");
+    r.store.failBeeHandoff(admitted.id, { stage: "validate", code: "test", detail: "pre-switch failure" });
+    assert.equal(r.store.claudeConnectorsGrant(bee), null, "a pre-switch failure discards the staged attestation");
+    assert.equal(r.env(bee), "false");
+    assert.deepEqual(await r.view(bee), { allowed: false, reason: "off_unattested", pending: false });
+
+    const next = await r.call<{ id: string }>("bee.handoff", { beeId: bee, idempotencyKey: "h-ok", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" }, claudeConnectorsAttestation: champion }, kernel);
+    r.stop(bee);
+    r.store.setBeeHandoffPhase(next.id, "summarizing");
+    r.store.switchBeeHandoff(next.id, null);
+    assert.equal(r.store.claudeConnectorsGrant(bee)?.purpose, "champion", "the switch installs it");
+    assert.equal(r.launch(bee), undefined);
+  } finally { r.close(); }
+});
+
+test("review 3: a queued handoff to a leased login shows the target decision as pending", async () => {
+  const r = rig();
+  try {
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(r.launch(bee), undefined);
+    await r.call("bee.handoff", { beeId: bee, idempotencyKey: "h-lease", expected: { generation: 1 }, target: { agent: "claude", account: "claude-lease" } }, kernel);
+    assert.deepEqual(await r.view(bee), { allowed: false, reason: "off_leased", pending: true });
+  } finally { r.close(); }
+});
+
+test("review 4: only the registered direct operator authority may change a scope", async () => {
+  const r = rig();
+  try {
+    for (const conn of [operator, { ...operator, authenticatedBeeId: "child" }, { ...base, ingress: "remote" }] as RpcConn[]) {
+      await assert.rejects(async () => r.call("account.setClaudeAiConnectors", { id: "claude-me", scope: "personal" }, conn), code("caller_not_trusted"));
+    }
+    assert.equal(r.store.getAccount("claude-me")!.claudeAiConnectors, "champions");
+  } finally { r.close(); }
+});
+
+test("review 5: malformed env names are refused at admission and dropped at launch", async () => {
+  const r = rig();
+  try {
+    const forged = { [`${CLAUDEAI_CONNECTORS_ENV}=true`]: "x" };
+    await assert.rejects(async () => r.spawn("forged", { env: forged }, operator), code("invalid_request"));
+    const bee = await r.spawn("stored", {}, operator);
+    r.store.setBeeEnv(bee, { ...r.store.getBee(bee)!.env, ...forged, "": "empty" });
+    const env = r.internal.resolveSpawnSpec(bee, r.store.currentRuntime(bee)!.generation).env!;
+    assert.deepEqual(Object.keys(env).filter((name) => name.length === 0 || name.includes("=")), []);
+    assert.equal(env[CLAUDEAI_CONNECTORS_ENV], "false");
+    assert.deepEqual(Object.keys(r.internal.runtimeEnvOf(r.store.getBee(bee)!, r.cfg.agents.claude!, "test")).filter((name) => name.includes("=")), []);
+  } finally { r.close(); }
+});
+
+test("review 6: a live Claude generation with no launch record is pending until it relaunches", async () => {
+  const r = rig();
+  try {
+    const adopted = await r.spawn("adopted", { env: { [CLAUDEAI_CONNECTORS_ENV]: "true" } }, operator);
+    r.store.updateRuntimeState(adopted, 1, "running", { pid: 1, pidStartedAt: 1 });
+    assert.deepEqual(await r.view(adopted), { allowed: false, reason: "off_unattested", pending: true });
+
+    const champ = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    r.store.updateRuntimeState(champ, 1, "running", { pid: 1, pidStartedAt: 1 });
+    const revoked = await r.call<{ outcome: string; claudeAiConnectors: ClaudeAiConnectorsView }>("bee.reconfigure", { beeId: champ, claudeConnectorsAttestation: null }, kernel);
+    assert.equal(revoked.outcome, "queued", "revocation restarts an unknown live launch");
+    assert.deepEqual(revoked.claudeAiConnectors, { allowed: false, reason: "off_unattested", pending: true });
+  } finally { r.close(); }
 });

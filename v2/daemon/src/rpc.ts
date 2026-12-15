@@ -1,5 +1,5 @@
 import { assertConfinedVerb, peerClassSettled, type Confinement, type PeerClass } from "./confinedPeer.ts";
-import { CLAUDE_CONNECTORS_ATTESTATION_PARAM, CLAUDE_CONNECTORS_ATTESTATION_VERBS, CLAUDE_CONNECTORS_CAPABILITY } from "./claudeConnectors.ts";
+import { CLAUDE_CONNECTORS_ATTESTATION_PARAM, CLAUDE_CONNECTORS_ATTESTATION_VERBS, CLAUDE_CONNECTORS_CAPABILITY, CLAUDE_CONNECTORS_SCOPE_VERB } from "./claudeConnectors.ts";
 import { publicAuditRow, publicEnvRecords } from "../../core/src/envRedaction.ts";
 import { StoreBackupError } from "../../core/src/storeBackup.ts";
 import { HumanOutputError } from "../../core/src/humanOutput.ts";
@@ -100,7 +100,7 @@ export interface RpcConn {
   readonly humanChat?: HumanChatAdmission;
   readonly humanPolicyAuthority?: true;
   readonly automationAuthority?: true;
-  /** Set by the claude.connectors.v1 gate: the registered direct local authority sent a connector attestation. */
+  /** Set by the claude.connectors.v1 gate: the registered direct local authority sent a connector attestation or scope change. */
   readonly claudeConnectorsAuthority?: true;
   readonly automationReference?: AutomationReference;
   readonly phoneOrigin?: PhoneOriginRequest;
@@ -591,10 +591,11 @@ export class RpcServer {
         throw new RpcError("caller_not_trusted", `${verb} requires a verified direct local administrator connection.`);
       }
       const caller = peer?.state === "verified" ? {transport: "local_unix" as const, ingress: conn.ingress ?? "remote", uid: peer.peer.uid, pid: peer.peer.pid, verb} : null;
-      const claudeConnectorsAuthority = params[CLAUDE_CONNECTORS_ATTESTATION_PARAM] !== undefined;
+      const attested = params[CLAUDE_CONNECTORS_ATTESTATION_PARAM] !== undefined;
+      const claudeConnectorsAuthority = attested || verb === CLAUDE_CONNECTORS_SCOPE_VERB;
       if (claudeConnectorsAuthority) {
-        if (!(CLAUDE_CONNECTORS_ATTESTATION_VERBS as readonly string[]).includes(verb)) throw new RpcError("invalid_request", `${verb} does not take ${CLAUDE_CONNECTORS_ATTESTATION_PARAM}`);
-        const refusal = () => new RpcError("caller_not_trusted", "A claude.ai connector attestation requires the registered direct local authority");
+        if (attested && !(CLAUDE_CONNECTORS_ATTESTATION_VERBS as readonly string[]).includes(verb)) throw new RpcError("invalid_request", `${verb} does not take ${CLAUDE_CONNECTORS_ATTESTATION_PARAM}`);
+        const refusal = () => new RpcError("caller_not_trusted", attested ? "A claude.ai connector attestation requires the registered direct local authority" : `${verb} requires the registered direct local operator authority`);
         if (!peer || peer.state !== "verified" || !this.trust.enabled || conn.ingress !== "local_unix" || conn.relayLane !== null
           || conn.confinement === "confined" || frame.context !== undefined) throw refusal();
         try { this.trust.require(peer, conn.ingress); } catch { throw refusal(); }

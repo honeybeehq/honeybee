@@ -104,8 +104,8 @@ export const DAEMON_VERSION = BUILD_IDENTITY.version;
 export const DAEMON_CAPABILITIES = [
   /**
    * `claude.connectors.v1`: account rows carry `claudeAiConnectors` ('off'|'champions'|'personal'; always
-   * 'off' for leased and non-Claude accounts), set with `account.setClaudeAiConnectors {id, scope}`.
-   * The registered direct local authority may pass `claudeConnectorsAttestation` on `spawn`,
+   * 'off' for leased and non-Claude accounts), set by the registered direct local authority with
+   * `account.setClaudeAiConnectors {id, scope}`. That authority may also pass `claudeConnectorsAttestation` on `spawn`,
    * `bee.handoff` and `bee.reconfigure` (null revokes on the latter two); `view` reports
    * `view.claudeAiConnectors {allowed, reason, pending}`. Advertised only while local trust is ready.
    */
@@ -1444,8 +1444,10 @@ export interface AccountUpdateResult extends DedupMarkers {
 /**
  * `account.setClaudeAiConnectors {id, scope, idempotencyKey?}` (`claude.connectors.v1`) — which verified
  * personal bees on this local Claude login load claude.ai cloud connectors: `off`, `champions`
- * (default) or `personal` (Champions and personal human chats). Refuses `account_not_found`,
- * `account_leased` for a leased copy and `invalid_request` for a non-Claude account or unknown scope.
+ * (default) or `personal` (Champions and personal human chats). Only the registered direct local
+ * authority may call it, with no RPC context; anyone else gets `caller_not_trusted`. Refuses
+ * `account_not_found`, `account_leased` for a leased copy and `invalid_request` for a non-Claude
+ * account or unknown scope.
  * Returns AccountUpdateResult; a change emits `account.put` and applies to each bee's next launch.
  */
 export interface AccountSetClaudeAiConnectorsParams {

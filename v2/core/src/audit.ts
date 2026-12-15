@@ -1,5 +1,6 @@
 import type { BeeTellRow, BeeReactionRow } from "./humanOutputTypes.ts";
-import type { MailBatch, MailBatchingPolicy, ChampionRow } from "./types.ts";
+import type { MailBatch, MailBatchingPolicy, ChampionRow, ClaudeAiConnectorsScope } from "./types.ts";
+import { effectiveClaudeAiConnectors } from "./accountLease.ts";
 import type { HumanFirstPolicy, HumanChatReceipt } from "./types.ts";
 import { publicDeliveryConfirmation } from "./deliveryConfirmation.ts";
 import type { DeliveryConfirmationIntent, DeliveryConfirmationDecision } from "./deliveryConfirmationTypes.ts";
@@ -65,6 +66,7 @@ export function replayAudit(rows: AuditRow[]): StateDump {
   const questions = new Map<string, QuestionRow>();
   const seals = new Map<string, SealRow>();
   const accounts = new Map<string, AccountRow>();
+  const claudeAiConnectorsScopes = new Map<string, ClaudeAiConnectorsScope>();
   const accountLimits = new Map<string, AccountLimitsRow>();
   const selectionCursors = new Map<string, SelectionCursorRow>();
   const accountAdmissions = new Map<string, AccountAdmissionReservationRow>();
@@ -270,12 +272,15 @@ export function replayAudit(rows: AuditRow[]): StateDump {
       }
       case "account.put": {
         const account = p.account as AccountRow;
-        accounts.set(account.id, { ...account });
+        const claudeAiConnectors = account.claudeAiConnectors ?? effectiveClaudeAiConnectors(account.harness, account.source, claudeAiConnectorsScopes.get(account.id) ?? null);
+        if (account.claudeAiConnectors !== undefined && account.harness === "claude" && account.source === "local") claudeAiConnectorsScopes.set(account.id, account.claudeAiConnectors);
+        accounts.set(account.id, { ...account, claudeAiConnectors });
         break;
       }
       case "account.removed": {
         const id = p.accountId as string;
         if (!accounts.delete(id)) throw new Error(`audit replay: unknown account ${id}`);
+        claudeAiConnectorsScopes.delete(id);
         accountLimits.delete(id);
         for (const [key, reservation] of accountAdmissions) {
           if (reservation.account === id) accountAdmissions.delete(key);
@@ -373,7 +378,8 @@ export function replayAudit(rows: AuditRow[]): StateDump {
         const rt = p.runtime as RuntimeRow;
         // v9 back-compat: pre-boot_evidence audit rows replay as the migrated
         // store reads them — the column default, NULL.
-        runtimes.set(rtKey(rt.beeId, rt.generation), { ...rt, bootEvidence: rt.bootEvidence ?? null });
+        const launchedConnectors = rt.claudeAiConnectors ?? (row.kind === "runtime.updated" ? runtimes.get(rtKey(rt.beeId, rt.generation))?.claudeAiConnectors : undefined);
+        runtimes.set(rtKey(rt.beeId, rt.generation), { ...rt, bootEvidence: rt.bootEvidence ?? null, ...(launchedConnectors !== undefined ? { claudeAiConnectors: launchedConnectors } : {}) });
         if (p.turnTrigger !== undefined) mustBee(rt.beeId).lastTurnTrigger = { ...(p.turnTrigger as TurnTrigger) };
         break;
       }

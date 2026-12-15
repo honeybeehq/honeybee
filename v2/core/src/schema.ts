@@ -192,8 +192,10 @@
  * additive; migration = ALTER TABLE ADD COLUMN ×2.
  * v66 — `claude.connectors.v1`: `accounts.claude_ai_connectors` (operator scope; NULL = the default),
  * `runtimes.claude_ai_connectors` (the decision a generation launched with) and the
- * `bee_claude_connector_grants` table (kernel attestations, never copied with a bee row);
- * additive; migration = ALTER TABLE ADD COLUMN ×2 + CREATE TABLE. */
+ * `bee_claude_connector_grants` table (kernel attestations, never copied with a bee row), the
+ * `bee_claude_connector_staged_grants` table (a handoff's attestation, installed at its switch) and the
+ * `account_login_identities` table (the login identity each completed login verified);
+ * additive; migration = ALTER TABLE ADD COLUMN ×2 + CREATE TABLE ×3. */
 export const SCHEMA_VERSION = 66;
 export const MIN_READER_SCHEMA = 59;
 
@@ -1458,6 +1460,16 @@ CREATE TABLE IF NOT EXISTS bee_claude_connector_grants (
   bee_id      TEXT PRIMARY KEY REFERENCES bees(id) ON DELETE CASCADE,
   grant_json  TEXT NOT NULL,
   attested_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS bee_claude_connector_staged_grants (
+  handoff_id  TEXT PRIMARY KEY REFERENCES bee_handoffs(id) ON DELETE CASCADE,
+  bee_id      TEXT NOT NULL REFERENCES bees(id) ON DELETE CASCADE,
+  grant_json  TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS account_login_identities (
+  account     TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  fingerprint TEXT,
+  login_at    INTEGER NOT NULL
 ) STRICT;
 `;
 

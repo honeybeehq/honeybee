@@ -16,7 +16,7 @@ const grant = (purpose: ClaudeConnectorsPurpose, extra: Partial<ClaudeConnectors
   beeId: BEE, purpose, personalHome: true, homeEpoch: null, executor: "claude", identities: {}, attestedAt: 1, ...extra,
 });
 const facts = (over: Partial<ClaudeAiConnectorsFacts> = {}): ClaudeAiConnectorsFacts => ({
-  harness: "claude", beeId: BEE, account: local(), grant: grant("champion"), loginFingerprint: null, explicitLayers: [], ...over,
+  harness: "claude", beeId: BEE, account: local(), grant: grant("champion"), loginFingerprint: "claude1:aaa", explicitLayers: [], ...over,
 });
 const reason = (over: Partial<ClaudeAiConnectorsFacts> = {}) => resolveClaudeAiConnectors(facts(over)).reason;
 
@@ -35,6 +35,7 @@ test("trust matrix: only attested personal Champions (and personal chats under '
   assert.equal(reason({ account: { ...local(), harness: "codex" } }), "off_account");
   assert.equal(reason({ account: { ...local("personal"), source: "leased" } }), "off_leased", "a leased login is hard-locked off even with a Champion grant");
   assert.equal(reason({ harness: "codex" }), "not_claude");
+  assert.equal(reason({ loginFingerprint: null }), "off_unattested", "an unknown login identity is denied even without a pin");
 });
 
 test("a pinned login must match: a new login under the same account id loses the grant", () => {

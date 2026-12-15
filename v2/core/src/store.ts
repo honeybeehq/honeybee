@@ -8775,6 +8775,43 @@ export class CoreStore {
     });
   }
 
+  /** Stage a handoff's attestation (null revokes); only its switch installs it. */
+  stageClaudeConnectorsGrant(handoffId: string, grant: ClaudeConnectorsGrant | null): void {
+    this.tx(() => {
+      const handoff = this.mustBeeHandoff(handoffId);
+      if (grant !== null && parseClaudeConnectorsGrant(JSON.stringify(grant), handoff.beeId) === null) throw new CoreError("stageClaudeConnectorsGrant: invalid grant");
+      this.stmt("INSERT INTO bee_claude_connector_staged_grants(handoff_id, bee_id, grant_json) VALUES(?, ?, ?) ON CONFLICT(handoff_id) DO UPDATE SET grant_json = excluded.grant_json")
+        .run(handoffId, handoff.beeId, grant === null ? null : JSON.stringify(grant));
+    });
+  }
+
+  /** The grant a bee holds once this handoff switches: its staged attestation over the bee's pins, else the bee's own grant. */
+  claudeConnectorsGrantAfterHandoff(handoffId: string): ClaudeConnectorsGrant | null {
+    const handoff = this.mustBeeHandoff(handoffId);
+    const current = this.claudeConnectorsGrant(handoff.beeId);
+    const staged = this.stmt("SELECT grant_json FROM bee_claude_connector_staged_grants WHERE handoff_id = ?").get(handoffId) as Row | undefined;
+    if (!staged) return current;
+    if (staged.grant_json === null) return null;
+    const grant = parseClaudeConnectorsGrant(staged.grant_json, handoff.beeId);
+    return grant ? { ...grant, identities: { ...(current?.identities ?? {}), ...grant.identities } } : null;
+  }
+
+  private installStagedClaudeConnectorsGrant(handoffId: string, beeId: string): void {
+    if (!this.stmt("SELECT 1 FROM bee_claude_connector_staged_grants WHERE handoff_id = ?").get(handoffId)) return;
+    this.setClaudeConnectorsGrant(beeId, this.claudeConnectorsGrantAfterHandoff(handoffId));
+    this.discardStagedClaudeConnectorsGrant(handoffId);
+  }
+
+  private discardStagedClaudeConnectorsGrant(handoffId: string): void {
+    this.stmt("DELETE FROM bee_claude_connector_staged_grants WHERE handoff_id = ?").run(handoffId);
+  }
+
+  /** The identity fingerprint the account's last completed login verified; null fingerprint = that login's identity is unknown. */
+  accountLoginIdentity(accountId: string): { fingerprint: string | null; loginAt: number } | null {
+    const row = this.stmt("SELECT fingerprint, login_at FROM account_login_identities WHERE account = ?").get(accountId) as Row | undefined;
+    return row ? { fingerprint: (row.fingerprint as string | null) ?? null, loginAt: Number(row.login_at) } : null;
+  }
+
   /** Pin the login a grant first runs on for an account; an existing pin never moves. */
   pinClaudeConnectorsIdentity(beeId: string, accountId: string, fingerprint: string): boolean {
     return this.tx(() => {
@@ -8821,10 +8858,12 @@ export class CoreStore {
   }
 
   /** v7 — a completed login: status ok + last_login_at (contrary evidence for auth_needed). */
-  recordAccountLogin(id: string, at?: number): { account: AccountRow; applied: boolean } {
+  recordAccountLogin(id: string, at?: number, loginIdentity: string | null = null): { account: AccountRow; applied: boolean } {
     return this.tx(() => {
       const before = this.mustGetAccount(id);
       const loginAt = at ?? this.now();
+      this.stmt("INSERT INTO account_login_identities(account, fingerprint, login_at) VALUES(?, ?, ?) ON CONFLICT(account) DO UPDATE SET fingerprint = excluded.fingerprint, login_at = excluded.login_at")
+        .run(id, loginIdentity, loginAt);
       // A paused account stays paused (the operator parked it); auth_needed clears.
       const status: AccountStatus = before.status === "paused" ? "paused" : "ok";
       return this.applyAccountUpdate(id, { status, lastLoginAt: loginAt }, "login completed");
@@ -11606,6 +11645,7 @@ export class CoreStore {
           previous.beeId,
         );
       const switched = this.mustGetBee(previous.beeId);
+      this.installStagedClaudeConnectorsGrant(handoffId, previous.beeId);
       this.audit("bee.handoff_switched", previous.beeId, {
         beeId: previous.beeId,
         handoffId,
@@ -11755,6 +11795,7 @@ export class CoreStore {
       throw new IllegalTransitionError(`bee handoff ${handoffId} is already complete`);
     }
     const at = this.now();
+    this.discardStagedClaudeConnectorsGrant(handoffId);
     this.stmt("UPDATE bee_handoffs SET failure_json = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(failure), at, handoffId);
     this.applySetBeeHandoffPhase(handoffId, "failed");
     this.stmt("UPDATE bees SET active_handoff_id = NULL WHERE id = ? AND active_handoff_id = ?").run(previous.beeId, handoffId);

@@ -184,6 +184,7 @@ import {
 } from "./accountsService.ts";
 import { AccountConfigImportRefusal, AccountConfigImportService } from "./accountConfigImport.ts";
 import { applyClaudeAiConnectorsDecision, CLAUDE_CONNECTORS_ATTESTATION_PARAM, parseClaudeConnectorsAttestation, resolveClaudeAiConnectors, type ClaudeAiConnectorsDecision } from "./claudeConnectors.ts";
+import { ENV_NAME, launchableEnvName } from "./envNames.ts";
 import { dirHasCredentials } from "./activation.ts";
 import { LoginFlowService, type LoginTransports } from "./loginFlows.ts";
 import type { PtySpawner } from "./loginWorker.ts";
@@ -2328,7 +2329,7 @@ export class HiveDaemon {
     const cells = this.cells;
     if (bee.substrate === "cell" && !cells) throw new Error(`resolve: bee ${beeId} is a Cell bee but the daemon has no Cell service`);
     const launched = bee.substrate === "cell" ? cells!.spawnSpec(beeId, harness, generation) : harness;
-    if (launched.env) applyClaudeAiConnectorsDecision(launched.env, runtimeLaunch.claudeAiConnectors);
+    if (launched.env) applyClaudeAiConnectorsDecision(this.launchableEnv(launched.env, beeId, "launch"), runtimeLaunch.claudeAiConnectors);
     if (generation !== undefined) this.recordClaudeAiConnectorsLaunch(bee, generation, runtimeLaunch.claudeAiConnectors, runtimeLaunch.account);
     // The credential home this generation actually runs with, read from the
     // spec the process receives (after agent aliasing, every env layer and
@@ -2845,6 +2846,7 @@ export class HiveDaemon {
       case "account.setWeeklyCeiling":
         return this.withIdempotency(verb, params, () => this.rpcAccountSetWeeklyCeiling(params));
       case "account.setClaudeAiConnectors":
+        if (conn.claudeConnectorsAuthority !== true) throw new RpcError("caller_not_trusted", `${verb} requires the registered direct local operator authority`);
         return this.withIdempotency(verb, params, () => this.rpcAccountSetClaudeAiConnectors(params));
       case "account.login":
       case "account.login.start":
@@ -3581,7 +3583,7 @@ export class HiveDaemon {
     if (set === undefined) return undefined;
     if (set === null || typeof set !== "object" || Array.isArray(set) || Object.keys(set).length === 0) throw new RpcError("invalid_request", `${verb}: set must be a non-empty object of environment variables`);
     for (const [name, value] of Object.entries(set)) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new RpcError("invalid_request", `${verb}: ${JSON.stringify(name)} is not an environment variable name`);
+      if (!ENV_NAME.test(name)) throw new RpcError("invalid_request", `${verb}: ${JSON.stringify(name)} is not an environment variable name`);
       if (value !== null && typeof value !== "string") throw new RpcError("invalid_request", `${verb}: ${name} must be a string, or null to remove it`);
     }
     const env: Record<string, string> = { ...this.mustStore().getBee(beeId)!.env };
@@ -4703,6 +4705,8 @@ export class HiveDaemon {
     if (entries.some(([, item]) => typeof item !== "string")) {
       throw new RpcError("invalid_request", "spawn: env must be an object of string values");
     }
+    const malformed = entries.find(([name]) => !ENV_NAME.test(name));
+    if (malformed) throw new RpcError("invalid_request", `spawn: env ${JSON.stringify(malformed[0])} is not an environment variable name`);
     return Object.fromEntries(entries) as Record<string, string>;
   }
 
@@ -5547,7 +5551,7 @@ export class HiveDaemon {
       }
       envPatch = {};
       for (const [name, value] of Object.entries(targetObj.env as Record<string, unknown>)) {
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        if (!ENV_NAME.test(name)) {
           throw new RpcError("invalid_request", `bee.handoff: ${JSON.stringify(name)} is not an environment variable name`);
         }
         if (value !== null && typeof value !== "string") {
@@ -5680,7 +5684,8 @@ export class HiveDaemon {
       else if (reservationId) store.bindAccountAdmission(reservationId, beeId);
       if (connectorsAttestation !== undefined) {
         const grant = connectorsAttestation === null ? null : this.claudeConnectorsGrantFor(beeId, targetAdapter, account?.id ?? null, connectorsAttestation);
-        if (store.setClaudeConnectorsGrant(beeId, grant).applied) this.log(`claude.connectors.${grant ? "attested" : "revoked"} bee=${beeId} via=bee.handoff handoff=${handoff.id}${grant ? ` purpose=${grant.purpose} personalHome=${grant.personalHome}` : ""}`);
+        store.stageClaudeConnectorsGrant(handoff.id, grant);
+        this.log(`claude.connectors.staged bee=${beeId} via=bee.handoff handoff=${handoff.id} grant=${grant ? `purpose=${grant.purpose} personalHome=${grant.personalHome}` : "revoked"}`);
       }
       this.log(
         `bee.handoff bee=${beeId} handoff=${handoff.id} ${bee.agent}→${targetAgent} gen=${handoff.sourceGeneration} stopAt=${stopAt} account=${account?.id ?? "-"}${reason ? ` reason=${JSON.stringify(reason)}` : ""}`,
@@ -6560,7 +6565,7 @@ export class HiveDaemon {
     return this.runtimeLaunchOf(bee, spec, label).env;
   }
 
-  private runtimeLaunchOf(bee: BeeRow, spec: AgentSpecConfig, label: string): { env: Record<string, string>; claudeAiConnectors: ClaudeAiConnectorsDecision; account: AccountRow | null } {
+  private runtimeLaunchOf(bee: BeeRow, spec: AgentSpecConfig, label: string, grant?: ClaudeConnectorsGrant | null): { env: Record<string, string>; claudeAiConnectors: ClaudeAiConnectorsDecision; account: AccountRow | null } {
     let accountEnv: Record<string, string> = {};
     let beeEnv = bee.env;
     let account: AccountRow | null = null;
@@ -6586,16 +6591,16 @@ export class HiveDaemon {
     };
     const harness = spec.adapter ?? bee.agent;
     if (harness === "agy") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-    const claudeAiConnectors = this.claudeAiConnectorsDecision(bee, harness, account, [spec.env, beeEnv, accountEnv]);
-    const launchEnv = { ...env, ...beeIdentityEnv(bee, this.cfg.dataDir, resolve(this.cfg.socketPath)) };
+    const claudeAiConnectors = this.claudeAiConnectorsDecision(bee, harness, account, [spec.env, beeEnv, accountEnv], grant);
+    const launchEnv = this.launchableEnv({ ...env, ...beeIdentityEnv(bee, this.cfg.dataDir, resolve(this.cfg.socketPath)) }, bee.id, label);
     applyClaudeAiConnectorsDecision(launchEnv, claudeAiConnectors);
     return { env: launchEnv, claudeAiConnectors, account };
   }
 
   /** The one claude.ai connector resolver: every launch, activation and view goes through it. */
-  private claudeAiConnectorsDecision(bee: BeeRow, harness: string, account: AccountRow | null, explicitLayers: ReadonlyArray<Readonly<Record<string, string | undefined>> | undefined>): ClaudeAiConnectorsDecision {
+  private claudeAiConnectorsDecision(bee: BeeRow, harness: string, account: AccountRow | null, explicitLayers: ReadonlyArray<Readonly<Record<string, string | undefined>> | undefined>, grantOverride?: ClaudeConnectorsGrant | null): ClaudeAiConnectorsDecision {
     if (harness !== "claude") return { allowed: false, reason: "not_claude" };
-    const grant = this.mustStore().claudeConnectorsGrant(bee.id);
+    const grant = grantOverride !== undefined ? grantOverride : this.mustStore().claudeConnectorsGrant(bee.id);
     return resolveClaudeAiConnectors({
       harness,
       beeId: bee.id,
@@ -6606,31 +6611,50 @@ export class HiveDaemon {
     });
   }
 
+  /** The next launch's decision against what the live generation launched with; a live Claude generation with no record is pending until it relaunches. */
   private claudeAiConnectorsView(bee: BeeRow): ClaudeAiConnectorsView {
     const decision = this.nextClaudeAiConnectors(bee);
     const runtime = this.mustStore().currentRuntime(bee.id);
     const launched = runtime?.claudeAiConnectors;
+    const runsClaude = (this.cfg.agents[bee.agent]?.adapter ?? bee.agent) === "claude";
     const pending = runtime === null || runtime.state === "stopped" ? false
       : launched !== undefined ? (launched === "allowed") !== decision.allowed
-      : runtime.state !== "booting" && decision.allowed;
+      : runsClaude && runtime.state !== "booting";
     return { allowed: decision.allowed, reason: decision.reason, pending };
   }
 
+  /** What the next launch decides, projected onto an admitted handoff's target until it switches. */
   private nextClaudeAiConnectors(bee: BeeRow): ClaudeAiConnectorsDecision {
-    const spec = this.cfg.agents[bee.agent];
-    if ((spec?.adapter ?? bee.agent) !== "claude") return { allowed: false, reason: "not_claude" };
-    if (!spec) return this.claudeAiConnectorsDecision(bee, "claude", null, [bee.env]);
+    const store = this.mustStore();
+    const handoff = bee.activeHandoffId ? store.getBeeHandoff(bee.activeHandoffId) : null;
+    const preSwitch = handoff && handoff.targetGeneration === null && (handoff.phase === "stopping" || handoff.phase === "summarizing") ? handoff : null;
+    const next: BeeRow = preSwitch ? { ...bee, agent: preSwitch.to.agent, args: preSwitch.to.args, account: preSwitch.to.account, env: preSwitch.targetEnv } : bee;
+    const grant = preSwitch ? store.claudeConnectorsGrantAfterHandoff(preSwitch.id) : undefined;
+    const spec = this.cfg.agents[next.agent];
+    if ((spec?.adapter ?? next.agent) !== "claude") return { allowed: false, reason: "not_claude" };
+    if (!spec) return this.claudeAiConnectorsDecision(next, "claude", null, [next.env], grant);
     try {
-      return this.runtimeLaunchOf(bee, spec, "view").claudeAiConnectors;
+      return this.runtimeLaunchOf(next, spec, "view", grant).claudeAiConnectors;
     } catch {
       return { allowed: false, reason: "off_account" };
     }
   }
 
+  /** A grant for the attested account's current login; pins the bee holds for other accounts stay. */
   private claudeConnectorsGrantFor(beeId: string, executor: string, accountId: string | null, attestation: ClaudeConnectorsAttestation): ClaudeConnectorsGrant {
-    const account = accountId ? this.mustStore().getAccount(accountId) : null;
-    const fingerprint = account && account.harness === "claude" && account.source === "local" && this.accounts ? this.accounts.claudeLoginFingerprint(account) : null;
-    return { ...attestation, beeId, executor, identities: account && fingerprint ? { [account.id]: fingerprint } : {}, attestedAt: Date.now() };
+    const store = this.mustStore();
+    const account = accountId ? store.getAccount(accountId) : null;
+    const fingerprint = account && this.accounts ? this.accounts.claudeLoginFingerprint(account) : null;
+    const identities = { ...(store.claudeConnectorsGrant(beeId)?.identities ?? {}), ...(account && fingerprint ? { [account.id]: fingerprint } : {}) };
+    return { ...attestation, beeId, executor, identities, attestedAt: Date.now() };
+  }
+
+  /** Every env name a child receives is a well-formed name: one with `=` or NUL would shadow a later value. */
+  private launchableEnv(env: Record<string, string>, beeId: string, label: string): Record<string, string> {
+    const malformed = Object.keys(env).filter((name) => !launchableEnvName(name));
+    for (const name of malformed) delete env[name];
+    if (malformed.length > 0) this.log(`env.malformed_names_dropped bee=${beeId} at=${label} count=${malformed.length}`);
+    return env;
   }
 
   private reconfigureClaudeConnectors(beeId: string, args: string[] | null, env: Record<string, string> | undefined, force: boolean, attestation: ClaudeConnectorsAttestation | null) {
@@ -7511,6 +7535,8 @@ export class HiveDaemon {
     if (args !== null && (!Array.isArray(args) || !args.every((a) => typeof a === "string"))) throw new RpcError("invalid_request", "bee.import: descriptor.args must be strings");
     const env = d.env === undefined ? {} : d.env;
     if (!env || typeof env !== "object" || Array.isArray(env) || !Object.values(env as Record<string, unknown>).every((v) => typeof v === "string")) throw new RpcError("invalid_request", "bee.import: descriptor.env must map strings to strings");
+    const malformedEnvName = Object.keys(env).find((name) => !ENV_NAME.test(name));
+    if (malformedEnvName !== undefined) throw new RpcError("invalid_request", `bee.import: descriptor.env ${JSON.stringify(malformedEnvName)} is not an environment variable name`);
     let cell: BeeImportDescriptor["cell"];
     if (d.cell !== undefined && d.cell !== null) {
       if (typeof d.cell !== "object" || Array.isArray(d.cell)) throw new RpcError("invalid_request", "bee.import: descriptor.cell must be an object");

@@ -5,14 +5,21 @@ import {
   type ClaudeConnectorsAttestation,
   type ClaudeConnectorsGrant,
 } from "../../core/src/types.ts";
+import { createHash } from "node:crypto";
 import { RpcError } from "./protocol.ts";
 
 export const CLAUDEAI_CONNECTORS_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS";
 export const CLAUDE_CONNECTORS_CAPABILITY = "claude.connectors.v1";
 export const CLAUDE_CONNECTORS_ATTESTATION_PARAM = "claudeConnectorsAttestation";
 export const CLAUDE_CONNECTORS_ATTESTATION_VERBS = ["spawn", "bee.handoff", "bee.reconfigure"] as const;
+export const CLAUDE_CONNECTORS_SCOPE_VERB = "account.setClaudeAiConnectors";
 
 const HOME_EPOCH_MAX = 256;
+
+/** An opaque fingerprint of a Claude login identity; never the raw identity. */
+export function claudeIdentityFingerprint(identity: { accountUuid: string; organizationUuid: string | null }): string {
+  return `claude1:${createHash("sha256").update(`${identity.accountUuid}\0${identity.organizationUuid ?? ""}`).digest("hex").slice(0, 32)}`;
+}
 
 export interface ClaudeAiConnectorsDecision {
   allowed: boolean;
@@ -41,6 +48,7 @@ export function resolveClaudeAiConnectors(facts: ClaudeAiConnectorsFacts): Claud
   if (account?.source === "leased") return deny("off_leased");
   if (!account || account.harness !== "claude" || account.source !== "local" || account.claudeAiConnectors === "off") return deny("off_account");
   if (!grant || grant.beeId !== facts.beeId || grant.executor !== "claude") return deny("off_unattested");
+  if (facts.loginFingerprint === null) return deny("off_unattested");
   const pinned = Object.hasOwn(grant.identities, account.id) ? grant.identities[account.id] : undefined;
   if (pinned !== undefined && pinned !== facts.loginFingerprint) return deny("off_unattested");
   if (!grant.personalHome) return deny("off_shared_home");

@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openCoreStore, SCHEMA_VERSION, type ClaudeConnectorsGrant } from "../src/index.ts";
+import { openCoreStore, replayAudit, SCHEMA_VERSION, type AuditRow, type ClaudeConnectorsGrant } from "../src/index.ts";
 import { MIN_READER_SCHEMA } from "../src/schema.ts";
 
 const grant = (beeId: string): ClaudeConnectorsGrant => ({ beeId, purpose: "champion", personalHome: true, homeEpoch: "h1", executor: "claude", identities: {}, attestedAt: 1 });
@@ -29,7 +29,7 @@ test("v65 → v66 is expand-only: defaults derive from the row, MIN_READER_SCHEM
     initial.close();
 
     const v65 = new DatabaseSync(h.path);
-    v65.exec("DROP TABLE bee_claude_connector_grants; ALTER TABLE accounts DROP COLUMN claude_ai_connectors; ALTER TABLE runtimes DROP COLUMN claude_ai_connectors");
+    v65.exec("DROP TABLE bee_claude_connector_grants; DROP TABLE bee_claude_connector_staged_grants; DROP TABLE account_login_identities; ALTER TABLE accounts DROP COLUMN claude_ai_connectors; ALTER TABLE runtimes DROP COLUMN claude_ai_connectors");
     v65.prepare("UPDATE meta SET value = '65' WHERE key = 'schema_version'").run();
     v65.close();
 
@@ -39,6 +39,7 @@ test("v65 → v66 is expand-only: defaults derive from the row, MIN_READER_SCHEM
     assert.equal(store.getAccount("claude-lease")!.claudeAiConnectors, "off");
     assert.equal(store.getAccount("codex-me")!.claudeAiConnectors, "off");
     assert.equal(store.claudeConnectorsGrant(bee.id), null);
+    assert.equal(store.accountLoginIdentity("claude-me"), null);
     assert.equal(store.currentRuntime(bee.id)!.claudeAiConnectors, undefined);
     assert.throws(() => store.setAccountClaudeAiConnectors("claude-lease", "personal"), /not a local Claude account/);
     assert.throws(() => store.setAccountClaudeAiConnectors("codex-me", "personal"), /not a local Claude account/);
@@ -86,5 +87,40 @@ test("grants live outside the bee row: never copied, bound to their bee, removed
     const after = new DatabaseSync(h.path);
     assert.equal((after.prepare("SELECT COUNT(*) AS n FROM bee_claude_connector_grants").get() as { n: number }).n, 0);
     after.close();
+  } finally { h.cleanup(); }
+});
+
+test("replay matches dumpState across the upgrade and older-runtime writes that omit the connector fields", () => {
+  const h = harness();
+  try {
+    const store = h.open();
+    store.createAccount({ id: "claude-me", harness: "claude", homePath: "/tmp/homes/claude-me", label: "me" });
+    store.createAccount({ id: "claude-lease", harness: "claude", homePath: "/tmp/homes/claude-lease", label: "lease" });
+    store.setAccountLease("claude-lease", { shareId: "share", authorityNodeId: "authority", epoch: 2, expiresAt: 4_102_444_800_000, revokedAt: null, adoptedAt: null });
+    store.setAccountClaudeAiConnectors("claude-me", "personal");
+    store.setAccountPenalty("claude-me", 3);
+    const { bee } = store.createBee({ name: "champion", agent: "claude", substrate: "hsr", cwd: "/tmp", account: "claude-me" });
+    store.recordRuntimeClaudeAiConnectors(bee.id, 1, "allowed");
+    store.updateRuntimeState(bee.id, 1, "running", { pid: 1, pidStartedAt: 1 });
+    const scopeWrite = (row: AuditRow) => row.kind === "account.put" && (row.payload.changed as string[] | undefined)?.includes("claudeAiConnectors") === true;
+    const decisionWrite = (row: AuditRow) => row.kind === "runtime.updated" && (row.payload.runtime as { state: string }).state === "booting";
+    const olderRuntime = store.auditRows().map((row): AuditRow => {
+      if (row.kind === "account.put" && !scopeWrite(row)) {
+        const { claudeAiConnectors: _scope, ...account } = row.payload.account as Record<string, unknown>;
+        return { ...row, payload: { ...row.payload, account } };
+      }
+      if ((row.kind === "runtime.updated" || row.kind === "runtime.created") && !decisionWrite(row)) {
+        const { claudeAiConnectors: _decision, ...runtime } = row.payload.runtime as Record<string, unknown>;
+        return { ...row, payload: { ...row.payload, runtime } };
+      }
+      return row;
+    });
+    const dump = store.dumpState();
+    assert.equal(dump.accounts.find((a) => a.id === "claude-me")!.claudeAiConnectors, "personal");
+    assert.equal(dump.accounts.find((a) => a.id === "claude-lease")!.claudeAiConnectors, "off");
+    assert.equal(dump.runtimes.find((r) => r.beeId === bee.id)!.claudeAiConnectors, "allowed");
+    assert.deepEqual(replayAudit(olderRuntime), dump);
+    assert.deepEqual(replayAudit(store.auditRows()), dump);
+    store.close();
   } finally { h.cleanup(); }
 });
