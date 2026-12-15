@@ -21,11 +21,11 @@ import { makeDaemonDir, startDaemon, waitFor, type DaemonHandle } from "./helper
 const here = dirname(fileURLToPath(import.meta.url));
 const CELL_AGENT_PATH = join(here, "..", "..", "driver-cell", "test-agent", "agent.mjs");
 
-function rig(cells: Record<string, unknown> = {}): { dir: string; cellsRoot: string; origin: string; cleanup: () => void } {
+function rig(cells: Record<string, unknown> = {}, opts: { cellsRootExists?: boolean } = {}): { dir: string; cellsRoot: string; origin: string; cleanup: () => void } {
   const root = mkdtempSync(join(tmpdir(), "hb-v2-spawn-times-"));
   const origin = makeOrigin(root).repo;
   const cellsRoot = join(root, "cells");
-  mkdirSync(cellsRoot, { recursive: true });
+  if (opts.cellsRootExists !== false) mkdirSync(cellsRoot, { recursive: true });
   const { dir, cleanup } = makeDaemonDir({
     cells: { root: cellsRoot, ...cells },
     agents: {
@@ -157,6 +157,23 @@ test("spawn-times.3: the warm pool builds nothing while the Cells volume lacks h
     assert.equal(both.spans.find((s) => s.beeId === again.beeId)!.poolHit, false);
     const poolRoot = join(r.cellsRoot, "_warmpool");
     assert.ok(!existsSync(poolRoot) || readdirSync(poolRoot).every((repo) => !readdirSync(join(poolRoot, repo)).some((m) => m.startsWith("m-"))), "no pool member was built");
+  } finally {
+    await daemon?.stop();
+    r.cleanup();
+  }
+});
+
+test("spawn-times.4: a machine read before the Cells root exists is not cached; the first Cell reveals its filesystem", async () => {
+  const r = rig({}, { cellsRootExists: false });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(r.dir);
+    const client = await daemon.client();
+    const before = await client.request<CellSpawnTimesResult>("cell.spawnTimes", {});
+    if (!existsSync(r.cellsRoot)) assert.equal(before.machine.fs, null);
+    await client.request<SpawnResult>("spawn", { name: "first", agent: "cellstub", substrate: "cell", cell: { originRepo: r.origin }, prompt: "one" });
+    const after = await spansAfter(client, 1, "first span");
+    assert.ok(after.machine.fs != null, "the filesystem is known once the Cells root exists");
   } finally {
     await daemon?.stop();
     r.cleanup();

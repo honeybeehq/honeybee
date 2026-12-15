@@ -2643,7 +2643,7 @@ export class HiveDaemon {
     if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > CELL_SPAWN_READ_MAX) throw new RpcError("invalid_request", `limit must be an integer 1..${CELL_SPAWN_READ_MAX}`);
     const telemetry = this.telemetry;
     if (!telemetry) throw new RpcError("node_stopped", "daemon is shutting down");
-    this.spawnMachine ??= cellSpawnMachine(this.cfg.cellsRoot, this.cfg.nodeKind);
+    if (this.spawnMachine?.fs == null) this.spawnMachine = cellSpawnMachine(this.cfg.cellsRoot, this.cfg.nodeKind);
     const spans = telemetry.listCellSpawns(after, limit);
     return { machine: this.spawnMachine, spans, next: spans.length > 0 ? spans[spans.length - 1]!.id : after };
   }
