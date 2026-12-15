@@ -190,7 +190,7 @@ import { LoginFlowService, type LoginTransports } from "./loginFlows.ts";
 import type { PtySpawner } from "./loginWorker.ts";
 import type { KeychainReader, KeychainWriter } from "./keychain.ts";
 import type { CellCaptureExecutor, FlagEvidenceLike, UsageEvidenceLike } from "./loops.ts";
-import { CellRetentionService } from "./cellRetention.ts";
+import { CellRetentionService, warmPoolHasRoom } from "./cellRetention.ts";
 import { TranscriptSegmenter } from "./transcriptSegmenter.ts";
 import { ChampionHomeSync } from "./championHomes.ts";
 import { BeeResumeSync, accountHomeOf } from "./beeResumeSync.ts";
@@ -980,6 +980,7 @@ export class HiveDaemon {
   private telemetry: TelemetryStore | null = null;
   private spawnTimingsState: CellSpawnTimings | undefined;
   private spawnMachine: CellSpawnMachine | null = null;
+  private warmPoolPaused: boolean | undefined;
   private rpc: RpcServer | null = null;
   private tickTimer: NodeJS.Timeout | null = null;
   private tickRequested = false;
@@ -1316,7 +1317,7 @@ export class HiveDaemon {
       },
       backgroundProvisioning: true,
       ...(this.cfg.cellWarmPoolFree > 0
-        ? { warmPool: { targetFree: this.cfg.cellWarmPoolFree, maxSize: this.cfg.cellWarmPoolMaxSize } }
+        ? { warmPool: { targetFree: this.cfg.cellWarmPoolFree, maxSize: this.cfg.cellWarmPoolMaxSize }, warmPoolRoom: () => this.warmPoolRoom() }
         : {}),
     });
     this.cells = cells;
@@ -1934,6 +1935,20 @@ export class HiveDaemon {
       { role: "hostTmp", path: hostTmpPath() },
       { role: "cells", path: this.cfg.cellsRoot },
     ];
+  }
+
+  /**
+   * Warm-pool top-up gate, from the start floor's cached volume sample (no statfs of its own):
+   * the Cells volume must be readable, above the start floor and at retention's free-space
+   * target, so a pool member never spends disk a machine near its floor needs.
+   */
+  private warmPoolRoom(): boolean {
+    const reading = this.startFloor?.current() ?? null;
+    const volume = reading?.volumes.find((v) => v.roles.includes("cells")) ?? null;
+    const room = reading != null && volume != null && reading.blocksCells == null && volume.below == null && warmPoolHasRoom(volume, this.cfg.cellRetention);
+    if (this.warmPoolPaused !== !room) this.log(room ? "cell.warmpool.room" : `cell.warmpool.paused reason=disk free=${volume?.freeBytes ?? "-"} total=${volume?.totalBytes ?? "-"}`);
+    this.warmPoolPaused = !room;
+    return room;
   }
 
   private startSubstrateOf(bee: BeeRow): StartSubstrate {
