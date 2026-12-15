@@ -3785,7 +3785,7 @@ export class HiveDaemon {
     }
     const embedded = this.embeddedSpawnAccount(rawAgent, params.account !== undefined);
     const normalizedParams = embedded.agent === rawAgent ? params : { ...params, agent: embedded.agent };
-    this.spawnTimings.carry(params, normalizedParams);
+    this.spawnTimings.carry(params, normalizedParams, spawnClock());
     const agent = embedded.agent;
     const request = embedded.account ?? this.accountParam(params);
     const claim = this.allocationClaimParam(normalizedParams);

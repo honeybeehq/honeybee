@@ -72,8 +72,11 @@ export interface RuntimeHostConfig {
   resolve(beeId: string, generation?: number): SpawnSpec;
   prepare?(beeId: string, generation: number, execution: ExecutionStart | null, done: (failure?: string, retryable?: boolean) => void): PreparedStart | null;
   onObserved?(event: DriverObservation): void;
-  /** Cell spawn-time span marks: clock reads only, for runtimes this host launched. */
-  onSpawnMark?(beeId: string, generation: number, mark: SpawnMark, at: number): void;
+  /**
+   * Cell spawn-time span marks: clock reads only, for runtimes this host launched. Returning false
+   * on "launched" means no span is open, so the runtime skips the per-line first-output check.
+   */
+  onSpawnMark?(beeId: string, generation: number, mark: SpawnMark, at: number): boolean | void;
   spawnClock?: () => number;
   extraEvidence?(live: () => LiveProcess[], clearedBeeIds: string[]): FlagEvidence[];
   sessionLogDir: string;
@@ -598,7 +601,7 @@ export class RuntimeHost implements RuntimeDriver {
     writeFileSync(paths.config, JSON.stringify(hostConfig));
     const launch = this.hostCommandFor(paths.config);
     if (start) this.cfg.execution!.dispatch(start);
-    this.cfg.onSpawnMark?.(beeId, generation, "launched", (this.cfg.spawnClock ?? spawnClock)());
+    const spanOpen = this.cfg.onSpawnMark?.(beeId, generation, "launched", (this.cfg.spawnClock ?? spawnClock)()) === true;
     const child = spawn(launch.command, launch.args, {
       env: nativeNodeEnv(),
       detached: true,
@@ -642,7 +645,7 @@ export class RuntimeHost implements RuntimeDriver {
       pendingWrites: [],
       socketBroken: false,
     };
-    if (this.cfg.onSpawnMark) proc.spawnMarks = { booted: false, output: false };
+    if (spanOpen) proc.spawnMarks = { booted: false, output: false };
     this.procs.set(beeId, proc);
     if (start) child.on("message", (value: unknown) => {
       if (!value || typeof value !== "object") return;
@@ -1907,7 +1910,7 @@ export class RuntimeHost implements RuntimeDriver {
     const marks = p.spawnMarks;
     if (!marks || marks[mark]) return;
     marks[mark] = true;
-    this.cfg.onSpawnMark?.(p.beeId, p.generation, mark, (this.cfg.spawnClock ?? spawnClock)());
+    if (this.cfg.onSpawnMark?.(p.beeId, p.generation, mark, (this.cfg.spawnClock ?? spawnClock)()) !== true) marks.output = true;
   }
 
   private turnEvidence(p: Runtime): TurnEvidence {

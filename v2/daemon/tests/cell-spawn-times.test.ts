@@ -69,7 +69,7 @@ test("spawn-times.1: a prompted cold Cell spawn records one span that adds up; p
     const empty = await client.request<CellSpawnTimesResult>("cell.spawnTimes", {});
     assert.deepEqual(empty.spans, []);
     assert.equal(empty.next, 0);
-    assert.equal(empty.machine.os, process.platform);
+    assert.equal(empty.machine.os, "linux", "test daemons report the forced platform (startDaemon defaults to linux)");
     assert.ok(empty.machine.cpus >= 1);
 
     const hsr = await client.request<SpawnResult>("spawn", { name: "plain", agent: "stub", cwd: r.dir, prompt: "hi" });

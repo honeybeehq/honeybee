@@ -142,7 +142,7 @@ test("spawn-timing.7: params rebuilt by normalization keep their arrival mark", 
   const raw = {};
   const normalized = {};
   timings.called(raw, 100);
-  timings.carry(raw, normalized);
+  timings.carry(raw, normalized, 350);
   timings.enqueued(normalized, "n1", 400, 10, false);
   timings.started("n1", 1, 410);
   timings.provisioned("n1", 1, timing(), 500);
@@ -152,6 +152,19 @@ test("spawn-timing.7: params rebuilt by normalization keep their arrival mark", 
   assert.equal(out[0]!.at, 100);
 });
 
+test("spawn-timing.7b: fenced and internal spawns without an RPC mark arrive at the shared spawn path", () => {
+  const { timings, out } = rig();
+  const params = {};
+  timings.carry(params, params, 350);
+  timings.enqueued(params, "n2", 400, 10, false);
+  timings.started("n2", 1, 410);
+  timings.provisioned("n2", 1, timing(), 500);
+  timings.mark("n2", 1, "launched", 500);
+  timings.mark("n2", 1, "booted", 600);
+  assert.equal(out[0]!.ms.spawnCall, 50);
+  assert.ok(out[0]!.ms.spawnCall! >= out[0]!.ms.cellPlan!);
+});
+
 test("spawn-timing.8: file buckets and filesystem names", () => {
   assert.deepEqual([null, 0, 999, 1_000, 4_999, 5_000, 19_999, 20_000, 99_999, 100_000].map(fileBucketOf), [null, "lt1k", "lt1k", "1k_5k", "1k_5k", "5k_20k", "5k_20k", "20k_100k", "20k_100k", "ge100k"]);
   assert.equal(filesystemOf("/x", "linux", () => ({ type: 0xef53 })), "ext4");
@@ -159,4 +172,24 @@ test("spawn-timing.8: file buckets and filesystem names", () => {
   assert.equal(filesystemOf("/x", "darwin", () => ({ type: 26 })), "apfs");
   assert.equal(filesystemOf("/x", "linux", () => ({ type: 0x1234 })), "type_1234");
   assert.equal(filesystemOf("/x", "linux", () => { throw new Error("ENOENT"); }), null);
+});
+
+test("spawn-timing.9: marks report whether a span is still open so untracked runtimes skip output checks", () => {
+  const { timings } = rig();
+  assert.equal(timings.mark("hsr", 1, "launched", 10), false);
+  const prompted = {};
+  timings.called(prompted, 0);
+  timings.enqueued(prompted, "p1", 5, 1, true);
+  timings.started("p1", 1, 10);
+  timings.provisioned("p1", 1, timing(), 20);
+  assert.equal(timings.mark("p1", 1, "launched", 30), true);
+  assert.equal(timings.mark("p1", 1, "booted", 40), true);
+  assert.equal(timings.mark("p1", 1, "output", 50), false);
+  const quiet = {};
+  timings.called(quiet, 0);
+  timings.enqueued(quiet, "q1", 5, 1, false);
+  timings.started("q1", 1, 10);
+  timings.provisioned("q1", 1, timing(), 20);
+  assert.equal(timings.mark("q1", 1, "launched", 30), true);
+  assert.equal(timings.mark("q1", 1, "booted", 40), false);
 });

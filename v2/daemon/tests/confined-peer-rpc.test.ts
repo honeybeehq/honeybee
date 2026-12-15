@@ -47,7 +47,7 @@ try {
   ['spawn',{name:'escape',agent:'stub',substrate:'cell',cwd:'/tmp'}],
   ['spawn',{name:'escape',agent:'stub',substrate:'cell',node:'other'}],
   ['rpc.localTrust.challenge',{}], ['rpc.localTrust.register',{}],
-  ['account.lease.export',{}], ['account.credentials.status',{}]
+  ['account.lease.export',{}], ['account.credentials.status',{}], ['cell.spawnTimes',{}]
  ];
  const codes = [];
  for (const [verb,params] of requests) {try {await c.request(verb,params); codes.push('ALLOWED');} catch(e) {codes.push(e.code);}}
@@ -56,7 +56,7 @@ try {
 } finally {c.close();}`;
   const {stdout} = await exec("unshare", ["-U", process.execPath, "--input-type=module", "-e", script], {timeout: 20000});
   const result = JSON.parse(stdout);
-  assert.deepEqual(result.codes, Array(9).fill("confined_peer_refused"));
+  assert.deepEqual(result.codes, Array(10).fill("confined_peer_refused"));
   assert.equal(result.inbox, "confined_peer_refused");
   const challenge = await client.request<import("../src/localRpcTrust.ts").LocalTrustChallenge>("rpc.localTrust.challenge", {});
   const secret = readFileSync(keyFile);

@@ -80,11 +80,12 @@ export class CellSpawnTimings {
     this.calls.set(params, at);
   }
 
-  /** The params object was rebuilt (normalization); keep the arrival mark. */
-  carry(from: object, to: object): void {
-    if (from === to) return;
-    const at = this.calls.get(from);
-    if (at !== undefined) this.calls.set(to, at);
+  /**
+   * The params object reached the shared spawn path, possibly rebuilt by normalization. Keep the
+   * RPC arrival mark; spawns that skipped the plain RPC wrapper (fenced, internal) arrive at `at`.
+   */
+  carry(from: object, to: object, at: number): void {
+    if (!this.calls.has(to)) this.calls.set(to, this.calls.get(from) ?? at);
   }
 
   /** The spawn command was enqueued for a Cell bee. */
@@ -106,22 +107,27 @@ export class CellSpawnTimings {
   }
 
   /** A driver mark for a runtime it launched. */
-  mark(beeId: string, generation: number, mark: SpawnMark, at: number): void {
+  /** A runtime mark. Returns whether a span is open, so the driver can skip later marks for untracked runtimes. */
+  mark(beeId: string, generation: number, mark: SpawnMark, at: number): boolean {
     const p = this.pending.get(key(beeId, generation));
-    if (!p) return;
+    if (!p) return false;
     if (mark === "launched") {
-      if (p.provision == null) this.pending.delete(key(beeId, generation));
-      else p.launchedAt = at;
-      return;
+      if (p.provision == null) {
+        this.pending.delete(key(beeId, generation));
+        return false;
+      }
+      p.launchedAt = at;
+      return true;
     }
     if (mark === "booted") {
-      if (p.bootedAt != null) return;
+      if (p.bootedAt != null) return true;
       p.bootedAt = at;
       if (p.call?.prompted === false) this.finish(p, "ready", null);
-      return;
+      return p.call?.prompted !== false;
     }
-    if (p.bootedAt == null) return;
+    if (p.bootedAt == null) return true;
     this.finish(p, at - p.bootedAt <= FIRST_OUTPUT_WINDOW_MS ? "output" : "ready", at);
+    return false;
   }
 
   /** The provisioning worker's result arrived; a replay provisioned nothing and is not a span. */

@@ -47,3 +47,18 @@ and in-memory Map writes. The tracked-file count is read from the git index
 header by the provisioning worker after it has posted its result. The span is
 written after first output (or exit), in a deferred `setImmediate`, to the
 separate telemetry database.
+
+### Measured overhead (2026-12-15)
+
+`scripts/perf/run.mjs --suite cell-spawn --cache warm --width 1`, interleaved
+B/A/A/B then A/B/B/A runs of main (8a46aac9, B) against the spans commit (A).
+The numbers are pooled means of the per-run means:
+
+| Host | Runs × samples | accept | ready | usable |
+| --- | --- | --- | --- | --- |
+| metal-3 (ext4, sandbox on) | 4×15 + 4×30 | 101.8 vs 101.5 ms (+0.3%) | 414.8 vs 410.2 ms (+1.1%) | 431.0 vs 427.1 ms (+0.9%) |
+| mini03 (APFS, sandbox off) | 8×30 | 90.6 vs 90.6 ms (−0.1%) | 290.0 vs 288.3 ms (+0.6%) | 307.6 vs 305.7 ms (+0.6%) |
+
+Every delta is well inside the spread between runs of the same build:
+30–40 ms on metal-3 and 15–17 ms on mini03. Adjacent A/B pairs on metal-3
+differ by at most 4 ms. There is no measurable slowdown.
