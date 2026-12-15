@@ -38,7 +38,7 @@ interface Internal {
   verifyClaudeConnectorsLogin(beeId: string, account: AccountRow): Promise<void>;
 }
 
-async function rig() {
+async function rig(opts: { platform?: "linux" | "darwin" } = {}) {
   const root = mkdtempSync(join(tmpdir(), "hb-claude-connectors-"));
   const vault = join(root, "vault");
   const homes = join(root, "homes");
@@ -56,9 +56,13 @@ async function rig() {
   internal.store = store;
   const provider = new Map<string, { accountUuid: string; organizationUuid: string | null }>();
   const credential = (token: string) => JSON.stringify({ claudeAiOauth: { accessToken: token, refreshToken: `${token}-refresh`, expiresAt: 4102444800000 } });
+  const keychain = new Map<string, string>();
+  const providerGate: { wait: Promise<void> | null } = { wait: null };
+  let keychainUnavailable = false;
   internal.accounts = new AccountsService({
-    store, cfg, log: () => {}, platform: "linux", env: { HOME: machine }, home: machine,
-    fetchers: { claudeIdentity: async (token) => provider.get(token) ?? null },
+    store, cfg, log: () => {}, platform: opts.platform ?? "linux", env: { HOME: machine }, home: machine,
+    fetchers: { claudeIdentity: async (token) => { if (providerGate.wait) await providerGate.wait; return provider.get(token) ?? null; } },
+    keychainStateReader: async (home) => keychainUnavailable ? { status: "unavailable" } : keychain.has(home) ? { status: "present", raw: keychain.get(home)! } : { status: "absent" },
     keychainReader: async () => null, keychainWriter: async () => false, keychainRemover: async () => false,
     gatewayMcpSeeder: async () => ({ status: "seeded", written: [] }),
   });
@@ -107,7 +111,8 @@ async function rig() {
     const captured = internal.accounts.persistCredentialCapture(store.getAccount(id)!, ".credentials.json", raw, { ".credentials.json": raw }, opts.verified === false ? {} : { loginIdentity });
     assert.equal(captured.ok, true);
   };
-  return { root, cfg, homes, machine, vault, store, internal, provider, credential, call, spawn, env, launch, stop, view, login, relogin, verify, close() { store.close(); rmSync(root, { recursive: true, force: true }); } };
+  const setKeychainUnavailable = (value: boolean) => { keychainUnavailable = value; };
+  return { root, cfg, homes, machine, vault, store, internal, provider, credential, keychain, providerGate, setKeychainUnavailable, call, spawn, env, launch, stop, view, login, relogin, verify, close() { store.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
 test("trust matrix over the real spawn, fork and launch paths", async () => {
@@ -335,7 +340,7 @@ test("review 1: a replacement login binds to the identity it verified, not a sta
   } finally { r.close(); }
 });
 
-test("review 1: an unknown login identity is denied without a pin; native logins read the machine's .claude.json", async () => {
+test("review 1: an unknown login identity is denied without a pin; native logins are bound to their verified credential", async () => {
   const r = await rig();
   try {
     r.store.createAccount({ id: "claude-blank", harness: "claude", homePath: join(r.homes, "claude-blank"), label: "blank" });
@@ -346,16 +351,22 @@ test("review 1: an unknown login identity is denied without a pin; native logins
     assert.equal(r.env(blank), "false");
     assert.equal((await r.view(blank)).reason, "off_unattested");
 
-    writeFileSync(join(r.machine, ".claude", ".credentials.json"), CLAUDE_DOC);
+    const nativeLogin = (token: string, accountUuid: string) => {
+      r.provider.set(token, { accountUuid, organizationUuid: "org-1" });
+      writeFileSync(join(r.machine, ".claude", ".credentials.json"), r.credential(token));
+    };
+    nativeLogin("token-native", "uuid-native");
+    writeFileSync(join(r.machine, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "uuid-native", organizationUuid: "org-1" } }));
     r.store.createAccount({ id: "claude-native", harness: "claude", homePath: join(r.machine, ".claude"), label: "native", native: true });
-    const identity = (accountUuid: string) => writeFileSync(join(r.machine, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid, organizationUuid: "org-1" } }));
-    identity("uuid-native");
     const native = await r.spawn("native", { account: "claude-native", claudeConnectorsAttestation: champion });
-    assert.match(r.store.claudeConnectorsGrant(native)!.identities["claude-native"] ?? "", /^claude1:/, "the native login is pinned from $HOME/.claude.json");
+    assert.match(r.store.claudeConnectorsGrant(native)!.identities["claude-native"] ?? "", /^claude1:/, "the native login is pinned from its verified credential");
     assert.equal(r.env(native), undefined);
-    identity("uuid-native-replaced");
-    assert.equal(r.env(native), "false", "a different native login loses the grant");
+    assert.equal(await r.launch(native), undefined);
+    nativeLogin("token-native-b", "uuid-native-b");
+    assert.equal(r.env(native), "false", "round 3 #2: a replaced native credential is unverified, whatever ~/.claude.json still says");
     assert.equal((await r.view(native)).reason, "off_unattested");
+    r.stop(native);
+    assert.equal(await r.launch(native), "false", "and verifies as another login than the pinned one");
   } finally { r.close(); }
 });
 
@@ -517,5 +528,76 @@ test("round 2 #3: revoking during a queued handoff also revokes its staged attes
     assert.equal(await r.launch(other), "false");
     await r.call("bee.handoff", { beeId: other, idempotencyKey: "h-staged-2", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" }, claudeConnectorsAttestation: champion }, kernel);
     await assert.rejects(async () => r.call("bee.reconfigure", { beeId: other, claudeConnectorsAttestation: champion }, kernel), code("handoff_in_progress"), "a competing attestation is refused before it is acknowledged");
+  } finally { r.close(); }
+});
+
+test("round 3 #1: on macOS the Keychain item a runtime reads is what gets verified", async () => {
+  const r = await rig({ platform: "darwin" });
+  try {
+    const home = join(r.homes, "claude-me");
+    r.provider.set("keychain-a", { accountUuid: "uuid-claude-me", organizationUuid: "org-1" });
+    r.keychain.set(home, r.credential("keychain-a"));
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    r.provider.set("keychain-b", { accountUuid: "uuid-b", organizationUuid: "org-1" });
+    r.keychain.set(home, r.credential("keychain-b"));
+    await r.call("account.capture", { id: "claude-me", replaceAccount: true });
+    r.stop(bee);
+    assert.equal(await r.launch(bee), "false", "the home .credentials.json still names A; the Keychain login B is what runs");
+    assert.equal((await r.view(bee)).reason, "off_unattested");
+    r.keychain.set(home, r.credential("keychain-a"));
+    r.stop(bee);
+    assert.equal(await r.launch(bee), undefined, "A is back in the Keychain");
+    r.setKeychainUnavailable(true);
+    r.stop(bee);
+    assert.equal(await r.launch(bee), "false", "a Keychain that cannot be read is not established");
+  } finally { r.close(); }
+});
+
+test("round 3 #3: a login records its identity against the exact bytes it verified", async () => {
+  const r = await rig();
+  try {
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    const verifiedBytes = r.credential("oauth-a");
+    r.provider.set("oauth-a", { accountUuid: "uuid-claude-me", organizationUuid: "org-1" });
+    r.provider.set("raced-b", { accountUuid: "uuid-b", organizationUuid: "org-1" });
+    writeFileSync(join(r.homes, "claude-me", ".credentials.json"), r.credential("raced-b"));
+    const captured = r.internal.accounts.persistCredentialCapture(r.store.getAccount("claude-me")!, ".credentials.json", verifiedBytes, { ".credentials.json": verifiedBytes }, { loginIdentity: { accountUuid: "uuid-claude-me", organizationUuid: "org-1" } });
+    assert.equal(captured.ok, true);
+    assert.equal(r.env(bee), "false", "the home was replaced while the login was publishing: its bytes are not the verified ones");
+    r.stop(bee);
+    assert.equal(await r.launch(bee), "false");
+  } finally { r.close(); }
+});
+
+test("round 3 #4: an attestation waiting on the provider never lands after a later revocation", async () => {
+  const r = await rig();
+  try {
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    r.login("claude-me", "uuid-claude-me", "token-rotated");
+    let release!: () => void;
+    r.providerGate.wait = new Promise((resolve) => { release = resolve; });
+    const attest = r.call<{ outcome: string }>("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: champion }, kernel);
+    const revoke = r.call<{ outcome: string }>("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: null }, kernel);
+    await new Promise((resolve) => setImmediate(resolve));
+    r.providerGate.wait = null;
+    release();
+    await attest;
+    await revoke;
+    assert.equal(r.store.claudeConnectorsGrant(bee), null, "the later revocation wins");
+    assert.equal(r.env(bee), "false");
+  } finally { r.close(); }
+});
+
+test("round 3 #5: a staged revocation also refuses a competing attestation", async () => {
+  const r = await rig();
+  try {
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    await r.call("bee.handoff", { beeId: bee, idempotencyKey: "h-revoke", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" }, claudeConnectorsAttestation: null }, kernel);
+    await assert.rejects(async () => r.call("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: champion }, kernel), code("handoff_in_progress"));
+    assert.deepEqual(await r.view(bee), { allowed: false, reason: "off_unattested", pending: true });
   } finally { r.close(); }
 });

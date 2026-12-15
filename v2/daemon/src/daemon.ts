@@ -3102,11 +3102,15 @@ export class HiveDaemon {
       case "bee.reconfigure":
         // Observation drain must commit outside the idempotency transaction:
         // a refusal must not roll back facts already consumed from the driver.
-        if (this.claudeConnectorsAttestationParam(params, "bee.reconfigure", conn)) {
-          const bee = this.mustStore().getBee(this.requireBee(params));
-          return this.verifyClaudeLoginOf(bee?.account ?? null).then(() => this.rpcBeeReconfigure(params, conn));
-        }
-        return this.rpcBeeReconfigure(params, conn);
+      {
+        const attestation = this.claudeConnectorsAttestationParam(params, "bee.reconfigure", conn);
+        if (attestation === undefined) return this.rpcBeeReconfigure(params, conn);
+        const beeId = this.requireBee(params);
+        return this.inClaudeConnectorsOrder(beeId, async () => {
+          if (attestation) await this.verifyClaudeLoginOf(this.mustStore().getBee(beeId)?.account ?? null);
+          return this.rpcBeeReconfigure(params, conn);
+        });
+      }
       case "cell.capture":
         return this.withIdempotency(verb, params, () => this.rpcCellCapture(params));
       case "cell.remove":
@@ -6658,7 +6662,7 @@ export class HiveDaemon {
     const store = this.mustStore();
     const bee = store.getBee(beeId)!;
     if (attestation !== null && store.hasStagedClaudeConnectorsGrant(beeId)) {
-      throw new RpcError("handoff_in_progress", `bee ${beeId} has an in-flight handoff ${bee.activeHandoffId ?? ""} carrying its own attestation; revoke it or wait for the switch`);
+      throw new RpcError("handoff_in_progress", `bee ${beeId} has an in-flight handoff ${bee.activeHandoffId ?? ""} carrying its own attestation or revocation; revoke it or wait for the switch`);
     }
     const executor = this.cfg.agents[bee.agent]?.adapter ?? bee.agent;
     const grant = attestation === null ? null : this.claudeConnectorsGrantFor(beeId, executor, bee.account, attestation);
@@ -6691,6 +6695,17 @@ export class HiveDaemon {
     const bee = this.store?.getBee(beeId);
     if (!bee || !this.accounts || (this.cfg.agents[bee.agent]?.adapter ?? bee.agent) !== "claude" || !this.mustStore().claudeConnectorsGrant(beeId)) return;
     await this.accounts.verifyClaudeLoginIdentity(account).catch(() => null);
+  }
+
+  private readonly claudeConnectorsChanges = new Map<string, Promise<unknown>>();
+
+  /** One bee's attestation changes commit in arrival order, so a slow verification never lands after a later revocation. */
+  private inClaudeConnectorsOrder<T>(beeId: string, change: () => Promise<T>): Promise<T> {
+    const next = (this.claudeConnectorsChanges.get(beeId) ?? Promise.resolve()).then(change, change);
+    const settled = next.then(() => undefined, () => undefined);
+    this.claudeConnectorsChanges.set(beeId, settled);
+    void settled.then(() => { if (this.claudeConnectorsChanges.get(beeId) === settled) this.claudeConnectorsChanges.delete(beeId); });
+    return next;
   }
 
   /** Check the login an attestation will pin against the provider before the grant is written. */

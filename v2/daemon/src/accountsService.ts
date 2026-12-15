@@ -591,11 +591,7 @@ async function withClaudeRefreshLockWithin<T>(configDir: string, waitMs: number,
 
 /** The account Claude Code recorded in the home's `.claude.json` for its last login. */
 function claudeHomeIdentity(dir: string): ClaudeIdentity | null {
-  return claudeIdentityAt(join(dir, ".claude.json"));
-}
-
-function claudeIdentityAt(path: string): ClaudeIdentity | null {
-  const raw = readIfFile(path);
+  const raw = readIfFile(join(dir, ".claude.json"));
   if (raw === null) return null;
   try {
     const account = (JSON.parse(raw) as { oauthAccount?: { accountUuid?: unknown; organizationUuid?: unknown } }).oauthAccount;
@@ -606,6 +602,10 @@ function claudeIdentityAt(path: string): ClaudeIdentity | null {
   }
 }
 
+
+function claudeCredentialRevisionOf(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex").slice(0, 32);
+}
 
 function liveRefreshToken(raw: string | null): string | null {
   if (!raw) return null;
@@ -2571,37 +2571,71 @@ export class AccountsService {
 
   /**
    * An opaque fingerprint of the login a local Claude account holds now; null when unknown.
-   * The native login is what the machine's own `.claude.json` names. Any other account holds
-   * the identity verified for its current credential revision and last login: a replaced,
-   * refreshed or restored credential is unknown until `verifyClaudeLoginIdentity` checks it.
+   * It is the identity the provider verified for the exact credential a Claude runtime on this
+   * account reads (the Keychain item first on macOS, else the home `.credentials.json`; native
+   * logins too) and the account's last login. Any other credential is unknown until
+   * `verifyClaudeLoginIdentity` checks it.
    */
   claudeLoginFingerprint(account: AccountRow): string | null {
     if (account.harness !== "claude" || account.source !== "local") return null;
-    if (this.isNative(account)) {
-      const path = resolveVendorHome("claude", this.env, this.home)?.files.find((file) => file.rel === ".claude.json")?.path;
-      const identity = path ? claudeIdentityAt(path) : null;
-      return identity ? claudeIdentityFingerprint(identity) : null;
-    }
     const recorded = this.store.accountLoginIdentity(account.id);
-    if (!recorded?.fingerprint || recorded.loginAt !== account.lastLoginAt || recorded.revision !== this.credentialRevision(account)) return null;
-    return recorded.fingerprint;
+    if (!recorded?.fingerprint || recorded.loginAt !== (account.lastLoginAt ?? null)) return null;
+    const revision = this.claudeEffectiveRevision(account);
+    return revision !== null && recorded.revision === revision ? recorded.fingerprint : null;
   }
 
-  /** Ask the provider whose login the account's current credential is, and record it for that revision. */
+  /** Ask the provider whose login the account's effective credential is, and record it for those exact bytes. */
   async verifyClaudeLoginIdentity(account: AccountRow): Promise<string | null> {
+    if (account.harness !== "claude" || account.source !== "local") return null;
+    const raw = await this.claudeEffectiveCredential(account);
     const known = this.claudeLoginFingerprint(account);
-    if (known || account.harness !== "claude" || account.source !== "local" || this.isNative(account)) return known;
-    const revision = this.credentialRevision(account);
-    const raw = readIfFile(join(account.homePath, ".credentials.json")) ?? readIfFile(join(this.vaultDirOf(account), ".credentials.json"));
+    if (known) return known;
     const accessToken = parseClaudeCredentials(raw)?.accessToken;
-    if (!accessToken) return null;
+    if (raw === null || !accessToken) return null;
+    const revision = claudeCredentialRevisionOf(raw);
     const identity = await this.fetchers.claudeIdentity(accessToken).catch(() => null);
     const current = this.store.getAccount(account.id);
-    if (!identity || !current || this.credentialRevision(current) !== revision) return null;
+    if (!identity || !current) return null;
+    const after = await this.claudeEffectiveCredential(current);
+    if (after === null || claudeCredentialRevisionOf(after) !== revision) return null;
     const fingerprint = claudeIdentityFingerprint(identity);
-    this.store.recordAccountLoginIdentity(account.id, { fingerprint, revision, loginAt: current.lastLoginAt ?? null });
+    this.store.recordAccountLoginIdentity(account.id, { fingerprint, revision, loginAt: this.store.getAccount(account.id)?.lastLoginAt ?? null });
     this.log(`account.claude.identity_verified account=${account.id} revision=${revision}`);
     return fingerprint;
+  }
+
+  /** macOS: the Keychain item each Claude account was last seen holding; `file` = no item, so the home file is what runs. */
+  private readonly claudeKeychainSeen = new Map<string, { source: "keychain"; revision: string } | { source: "file" } | { source: "unknown" }>();
+
+  /** The credential a Claude runtime on this account reads now; null when it cannot be established. */
+  private async claudeEffectiveCredential(account: AccountRow): Promise<string | null> {
+    if (this.platform === "darwin") {
+      const state = await this.keychainStateReader(account.homePath).catch((): KeychainState => ({ status: "unavailable" }));
+      if (state.status === "present") {
+        this.claudeKeychainSeen.set(account.id, { source: "keychain", revision: claudeCredentialRevisionOf(state.raw) });
+        return state.raw;
+      }
+      if (state.status !== "absent") {
+        this.claudeKeychainSeen.set(account.id, { source: "unknown" });
+        return null;
+      }
+      this.claudeKeychainSeen.set(account.id, { source: "file" });
+    }
+    return readIfFile(join(account.homePath, ".credentials.json"));
+  }
+
+  /** The revision `claudeEffectiveCredential` would read, synchronously: on macOS from the last Keychain read. */
+  private claudeEffectiveRevision(account: AccountRow): string | null {
+    const seen = this.platform === "darwin" ? this.claudeKeychainSeen.get(account.id) : { source: "file" as const };
+    if (seen === undefined) {
+      this.claudeKeychainSeen.set(account.id, { source: "unknown" });
+      void this.claudeEffectiveCredential(account).catch(() => null);
+      return null;
+    }
+    if (seen.source === "keychain") return seen.revision;
+    if (seen.source === "unknown") return null;
+    const raw = readIfFile(join(account.homePath, ".credentials.json"));
+    return raw === null ? null : claudeCredentialRevisionOf(raw);
   }
 
   /** The mirror shape of an account row: the store row plus the derived health (never stored). */
@@ -5370,7 +5404,7 @@ export class AccountsService {
     const captured = captureHomeToVault(account.harness, account.homePath, this.vaultDirOf(account), overrides);
     if (!captured.includes(primaryFile)) return { ok: false, reason: "primary_not_captured" };
     const at = this.now();
-    const verified = account.harness === "claude" && opts.loginIdentity ? { fingerprint: claudeIdentityFingerprint(opts.loginIdentity), revision: this.credentialRevision(account) } : null;
+    const verified = account.harness === "claude" && opts.loginIdentity && primaryRaw !== null ? { fingerprint: claudeIdentityFingerprint(opts.loginIdentity), revision: claudeCredentialRevisionOf(primaryRaw) } : null;
     this.store.recordAccountLogin(account.id, at, verified);
     const refreshTokenExpiresAt = account.harness === "claude" ? parseClaudeCredentials(primaryRaw)?.refreshTokenExpiresAt ?? null : null;
     const updated = this.store.setAccountRefreshTokenExpiry(account.id, refreshTokenExpiresAt, "credential captured").account;

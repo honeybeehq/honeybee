@@ -8792,9 +8792,9 @@ export class CoreStore {
     });
   }
 
-  /** Whether an admitted handoff carries an attestation for this bee that its switch will install. */
+  /** Whether an admitted handoff carries an attestation or revocation for this bee that its switch will install. */
   hasStagedClaudeConnectorsGrant(beeId: string): boolean {
-    return this.stmt("SELECT 1 FROM bee_claude_connector_staged_grants WHERE bee_id = ? AND grant_json IS NOT NULL").get(beeId) !== undefined;
+    return this.stmt("SELECT 1 FROM bee_claude_connector_staged_grants WHERE bee_id = ?").get(beeId) !== undefined;
   }
 
   /**
