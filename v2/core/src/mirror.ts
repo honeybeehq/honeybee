@@ -435,6 +435,8 @@ export const MIRROR_ACCOUNT_KEYS = [
   // v56 (account.share.v1): additive — the credential share and its authority epoch owned by this row.
   "shareId",
   "shareEpoch",
+  // v66 (claude.connectors.v1): additive — the login's claude.ai connector scope; always "off" for leased and non-Claude rows.
+  "claudeAiConnectors",
   "addedAt",
   "updatedAt",
   // v18: additive — derived credential-validation evidence (absent | unverified | verified).

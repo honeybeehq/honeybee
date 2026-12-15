@@ -2565,6 +2565,14 @@ export class AccountsService {
   }
 
   /** The mirror shape of an account row: the store row plus the derived health (never stored). */
+  /** An opaque fingerprint of the login a Claude account home holds now; null when unknown. Never the raw identity. */
+  claudeLoginFingerprint(account: AccountRow): string | null {
+    if (account.harness !== "claude") return null;
+    const identity = claudeHomeIdentity(account.homePath) ?? claudeHomeIdentity(this.vaultDirOf(account));
+    if (!identity) return null;
+    return `claude1:${createHash("sha256").update(`${identity.accountUuid}\0${identity.organizationUuid ?? ""}`).digest("hex").slice(0, 32)}`;
+  }
+
   mirrorRow(account: AccountRow): MirrorAccountRow {
     const { native: _native, ...row } = presentAccountLease(account);
     const readiness = this.credentialReadiness(account);

@@ -294,6 +294,8 @@ export const AUTH_DEATH_WINDOW_MS = 10 * 60_000;
 export interface RuntimeRow {
   credentialStamp?: RuntimeCredentialStamp;
   harnessVersion?: string;
+  /** v66: the claude.ai connector decision this generation launched with (absent = not recorded). */
+  claudeAiConnectors?: ClaudeAiConnectorsReason;
   beeId: string;
   generation: number;
   state: RuntimeState;
@@ -731,8 +733,44 @@ export interface AccountRow {
   shareId: string | null;
   /** The share's authority epoch on this row (genesis 1; raised by a take-over); null until the share exists. */
   shareEpoch: number | null;
+  /** v66: which verified personal bees may load this login's claude.ai cloud connectors. Always `off` for leased and non-Claude accounts. */
+  claudeAiConnectors: ClaudeAiConnectorsScope;
   addedAt: number;
   updatedAt: number;
+}
+
+export const CLAUDE_AI_CONNECTORS_SCOPES = ["off", "champions", "personal"] as const;
+export type ClaudeAiConnectorsScope = (typeof CLAUDE_AI_CONNECTORS_SCOPES)[number];
+
+export const CLAUDE_CONNECTORS_PURPOSES = ["champion", "personal_chat", "worker"] as const;
+export type ClaudeConnectorsPurpose = (typeof CLAUDE_CONNECTORS_PURPOSES)[number];
+
+/** `claude.connectors.v1`: what the trusted kernel attests about a bee. */
+export interface ClaudeConnectorsAttestation {
+  purpose: ClaudeConnectorsPurpose;
+  personalHome: boolean;
+  homeEpoch: string | null;
+}
+
+/**
+ * v66: the stored grant, bound to the bee and the harness it was attested for.
+ * `identities` pins each account's login (an opaque fingerprint) the first time
+ * the grant runs on it; a different login under the same account id loses the grant.
+ */
+export interface ClaudeConnectorsGrant extends ClaudeConnectorsAttestation {
+  beeId: string;
+  executor: string;
+  identities: Record<string, string>;
+  attestedAt: number;
+}
+
+export const CLAUDE_AI_CONNECTORS_REASONS = ["allowed", "off_account", "off_leased", "off_shared_home", "off_worker", "off_unattested", "off_explicit", "not_claude"] as const;
+export type ClaudeAiConnectorsReason = (typeof CLAUDE_AI_CONNECTORS_REASONS)[number];
+
+export interface ClaudeAiConnectorsView {
+  allowed: boolean;
+  reason: ClaudeAiConnectorsReason;
+  pending: boolean;
 }
 
 /**
@@ -1106,6 +1144,8 @@ export interface BeeView extends Partial<HumanOutputFacts> {
   reachable: boolean;
   blocked: boolean;
   flags: Flag[];
+  /** `claude.connectors.v1`: the next launch's claude.ai connector decision; `view` only. */
+  claudeAiConnectors?: ClaudeAiConnectorsView;
 }
 
 // ---------------------------------------------------------------------------

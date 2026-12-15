@@ -1,7 +1,7 @@
 import { mirrorBeeRow, type PublicBeeRow } from "../../core/src/envRedaction.ts";
 import { HumanOutputLedger } from "../../core/src/humanOutput.ts";
 import { parseBeeTokenTotals } from "../../core/src/tokenTally.ts";
-import { readAccountLease, presentAccountLease } from "../../core/src/accountLease.ts";
+import { readAccountLease, presentAccountLease, effectiveClaudeAiConnectors } from "../../core/src/accountLease.ts";
 /**
  * Read-only SQLite fallback for CLI reads when the daemon is down (spec 04
  * CLI). Contract §3.5: direct store access is read-only — this module opens
@@ -126,6 +126,7 @@ function mapAccountRow(r: Row): ReturnType<typeof presentAccountLease> {
     native: Number((r.native as number | null | undefined) ?? 0) === 1,
     shareId: r.share_id == null ? null : String(r.share_id),
     shareEpoch: r.share_epoch == null ? null : Number(r.share_epoch),
+    claudeAiConnectors: effectiveClaudeAiConnectors(r.harness, r.source, r.claude_ai_connectors),
     addedAt: Number(r.added_at),
     updatedAt: Number(r.updated_at),
   });

@@ -1,4 +1,5 @@
 import { assertConfinedVerb, peerClassSettled, type Confinement, type PeerClass } from "./confinedPeer.ts";
+import { CLAUDE_CONNECTORS_ATTESTATION_PARAM, CLAUDE_CONNECTORS_ATTESTATION_VERBS, CLAUDE_CONNECTORS_CAPABILITY } from "./claudeConnectors.ts";
 import { publicAuditRow, publicEnvRecords } from "../../core/src/envRedaction.ts";
 import { StoreBackupError } from "../../core/src/storeBackup.ts";
 import { HumanOutputError } from "../../core/src/humanOutput.ts";
@@ -99,6 +100,8 @@ export interface RpcConn {
   readonly humanChat?: HumanChatAdmission;
   readonly humanPolicyAuthority?: true;
   readonly automationAuthority?: true;
+  /** Set by the claude.connectors.v1 gate: the registered direct local authority sent a connector attestation. */
+  readonly claudeConnectorsAuthority?: true;
   readonly automationReference?: AutomationReference;
   readonly phoneOrigin?: PhoneOriginRequest;
   readonly phoneCarrierDigest?: string;
@@ -388,7 +391,7 @@ export class RpcServer {
   }
 
   get capabilities(): typeof DAEMON_CAPABILITIES[number][] {
-    return DAEMON_CAPABILITIES.filter(capability => !(["cell.secret.exec.v1", "cell.secret.capture.v1", "mirror.local.homes.v1", "question.withdraw.v1", "mail.humanFirst.v1", "mail.agentPrincipal.v1", "mail.batching.v1", "bee.tell.v1", "bee.react.v1", "bee.human_output_mode.v1"] as string[]).includes(capability) || (this.trust.enabled && this.trust.state === "ready" && this.credentials.status.state === "ready"));
+    return DAEMON_CAPABILITIES.filter(capability => !([CLAUDE_CONNECTORS_CAPABILITY, "cell.secret.exec.v1", "cell.secret.capture.v1", "mirror.local.homes.v1", "question.withdraw.v1", "mail.humanFirst.v1", "mail.agentPrincipal.v1", "mail.batching.v1", "bee.tell.v1", "bee.react.v1", "bee.human_output_mode.v1"] as string[]).includes(capability) || (this.trust.enabled && this.trust.state === "ready" && this.credentials.status.state === "ready"));
   }
 
   private operatorLocalAllowed(conn: Connection): boolean {
@@ -588,6 +591,14 @@ export class RpcServer {
         throw new RpcError("caller_not_trusted", `${verb} requires a verified direct local administrator connection.`);
       }
       const caller = peer?.state === "verified" ? {transport: "local_unix" as const, ingress: conn.ingress ?? "remote", uid: peer.peer.uid, pid: peer.peer.pid, verb} : null;
+      const claudeConnectorsAuthority = params[CLAUDE_CONNECTORS_ATTESTATION_PARAM] !== undefined;
+      if (claudeConnectorsAuthority) {
+        if (!(CLAUDE_CONNECTORS_ATTESTATION_VERBS as readonly string[]).includes(verb)) throw new RpcError("invalid_request", `${verb} does not take ${CLAUDE_CONNECTORS_ATTESTATION_PARAM}`);
+        const refusal = () => new RpcError("caller_not_trusted", "A claude.ai connector attestation requires the registered direct local authority");
+        if (!peer || peer.state !== "verified" || !this.trust.enabled || conn.ingress !== "local_unix" || conn.relayLane !== null
+          || conn.confinement === "confined" || frame.context !== undefined) throw refusal();
+        try { this.trust.require(peer, conn.ingress); } catch { throw refusal(); }
+      }
       let secretCapture: { leaseId: string; bytesBase64: string } | undefined;
       let captureExpiresAt = 0;
       const result = withRpcCaller(caller, () => {
@@ -725,6 +736,9 @@ export class RpcServer {
           const beeId = (principal as Record<string, unknown>).beeId;
           if (typeof beeId !== "string" || !beeId.trim() || beeId.length > 256 || beeId.includes("\0")) throw new RpcError("caller_not_trusted", "Invalid send principal");
           return this.opts.dispatch(verb, params, { ...conn, authenticatedBeeId: beeId });
+        }
+        if (claudeConnectorsAuthority) {
+          return this.opts.dispatch(verb, params, { ...conn, claudeConnectorsAuthority: true, ...(verb === "spawn" ? { spawnServiceAuthority: true as const } : {}) });
         }
         if (verb === "spawn") {
           const rawContext = frame.context;

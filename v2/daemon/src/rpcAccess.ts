@@ -112,6 +112,7 @@ export const RPC_ACCESS = {
   "account.unpause": "mutate",
   "account.setPenalty": "mutate",
   "account.setWeeklyCeiling": "mutate",
+  "account.setClaudeAiConnectors": "mutate",
   "account.login": "mutate",
   "account.login.start": "mutate",
   "account.login.get": "read",

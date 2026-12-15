@@ -10,6 +10,7 @@ import { DELIVERY_CONFIRMATION_SQL, publicDeliveryConfirmation, readDeliveryConf
 import { DELIVERY_CONFIRMATION_MAX_WIRE_BYTES, DELIVERY_CONFIRMATION_AUDIT_RESERVE_BYTES, deliveryConfirmationIntentFits, MAX_DELIVERY_CONFIRMATION_BYTES, type NeverWrittenDeliveryHoldReason, DELIVERY_CONFIRMATION_REASONS, type DeliveryConfirmation, type DeliveryHoldCounts, type DeliveryConfirmationIntent, type KnownDeliveryConfirmationIntent, type PrepareDeliveryConfirmationIntent, type PrepareUnknownDeliveryConfirmationIntent, type DeliveryConfirmationReason, type ResolveDeliveryConfirmation, type DeliveryConfirmationResolution, type DeliveryConfirmationDecision } from "./deliveryConfirmationTypes.ts";
 import { DeliveryNotHeldError, THREAD_WRITER_LOCKED_AUTO_RETRY_WINDOW_MS, THREAD_WRITER_LOCKED_RETRYING_DETAIL, THREAD_WRITER_LOCKED_RETRY_MAX_MS, THREAD_WRITER_LOCKED_RETRY_MIN_MS, THREAD_WRITER_LOCKED_STOPPED_DETAIL, THREAD_WRITER_LOCKED_STOP_REASON, isThreadWriterLockedDetail, threadWriterLockState } from "./types.ts";
 import type { TranscriptSegmentReadyReason } from "./types.ts";
+import { CLAUDE_AI_CONNECTORS_REASONS, CLAUDE_AI_CONNECTORS_SCOPES, CLAUDE_CONNECTORS_PURPOSES, type ClaudeAiConnectorsReason, type ClaudeAiConnectorsScope, type ClaudeConnectorsGrant } from "./types.ts";
 import type { Lifecycle, QuotaRecoveryRow, QuotaRecoveryReasonDetail } from "./types.ts";
 import { QUOTA_RECOVERIES_TABLE_SQL } from "./schema.ts";
 import { automaticQuotaRecovery, quotaRecoveryMatches, type QuotaObservedEvent } from "./quota.ts";
@@ -18,7 +19,7 @@ import { ExecutionStarts, type ExecutionStart, type ExecutionRuntimeHooks } from
 import {installRuntimeProcessIdentity, processIdentityValue, readRuntimeProcessIdentity, type RuntimeIdentityHooks, type RuntimeProcessIdentity} from "./runtimeProcessIdentity.ts";
 import { PHONE_PROVENANCE_SQL } from "./schema.ts";
 import { type PhoneInput, type PhoneOperationOrigin, type PhoneOriginRequest, type PhoneSource, parsePhoneOrigin, phoneDigest, renderPhoneInput, forwardPhoneOrigin } from "./phoneOrigin.ts";
-import { readAccountLease, accountLeaseUnknown, knownAccountLease } from "./accountLease.ts";
+import { readAccountLease, accountLeaseUnknown, knownAccountLease, effectiveClaudeAiConnectors } from "./accountLease.ts";
 import { ExecutionLedger, ExecutionFenceError, executionRequest, type ExecutionRequest } from "./executionFence.ts";
 import { EffectKeyError, EffectLedger, type EffectVerb, type EffectResolution } from "./effectResolve.ts";
 import { currentRpcCaller } from "./rpcAuditContext.ts";
@@ -247,7 +248,7 @@ import {
 import { deliveredSenderKind } from "./automation.ts";
 import { lastMessageExcerpt } from "./lastMessage.ts";
 import { beeTokenTotals, parseBeeTokenTotals, parseTokenTally } from "./tokenTally.ts";
-import { ACCOUNT_CREDENTIAL_ATTENTION_TABLE_SQL, QUESTIONS_TABLE_SQL, ACTIONS_TABLE_SQL, AUTH_INTERRUPTIONS_TABLE_SQL, ACCOUNT_ADMISSIONS_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_V27_COLUMNS, ACCOUNT_LIMITS_TABLE_SQL, ACCOUNTS_NATIVE_INDEX_SQL, BEES_ADDITIVE_COLUMNS, BEES_ACTIVE_MOVE_INDEX_SQL, BEES_ACTIVE_HANDOFF_INDEX_SQL, BEE_HANDOFFS_ADDITIVE_COLUMNS, BEE_HANDOFFS_TABLE_SQL, TRANSCRIPT_SEGMENTS_TABLE_SQL, TRANSCRIPT_SEGMENT_OBJECTS_SQL, TRANSCRIPT_SEGMENT_CURSOR_ADDITIVE_COLUMNS, CHAMPIONS_SQL, GATEWAYS_SQL, BEE_RESUME_BUNDLES_SQL, MAILBOX_PENDING_METADATA_INDEX_SQL, BEE_MOVES_TABLE_SQL, CELLS_TABLE_SQL, CELLS_V22_COLUMNS, CELLS_ADDITIVE_COLUMNS, CELL_OPS_TABLE_SQL, FLAGS_ADDITIVE_COLUMNS, FLAGS_EXPIRY_INDEX_SQL, HANDLE_INDEX_SQL, IDEMPOTENCY_INDEX_SQL, MAILBOX_ADDITIVE_COLUMNS, MAIL_HISTORY_BEE_INDEX_SQL, MAIL_HISTORY_INDEX_SQL, MAIL_HISTORY_PROJECTION_SQL, RUNTIMES_ADDITIVE_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION, MIN_READER_SCHEMA } from "./schema.ts";
+import { ACCOUNT_CREDENTIAL_ATTENTION_TABLE_SQL, QUESTIONS_TABLE_SQL, ACTIONS_TABLE_SQL, AUTH_INTERRUPTIONS_TABLE_SQL, ACCOUNT_ADMISSIONS_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_TABLE_SQL, ACCOUNT_CREDENTIAL_AUTHORITIES_V27_COLUMNS, ACCOUNT_LIMITS_TABLE_SQL, ACCOUNTS_NATIVE_INDEX_SQL, BEES_ADDITIVE_COLUMNS, BEES_ACTIVE_MOVE_INDEX_SQL, BEES_ACTIVE_HANDOFF_INDEX_SQL, BEE_HANDOFFS_ADDITIVE_COLUMNS, BEE_HANDOFFS_TABLE_SQL, TRANSCRIPT_SEGMENTS_TABLE_SQL, TRANSCRIPT_SEGMENT_OBJECTS_SQL, TRANSCRIPT_SEGMENT_CURSOR_ADDITIVE_COLUMNS, CHAMPIONS_SQL, GATEWAYS_SQL, BEE_RESUME_BUNDLES_SQL, MAILBOX_PENDING_METADATA_INDEX_SQL, BEE_MOVES_TABLE_SQL, CELLS_TABLE_SQL, CELLS_V22_COLUMNS, CELLS_ADDITIVE_COLUMNS, CELL_OPS_TABLE_SQL, FLAGS_ADDITIVE_COLUMNS, FLAGS_EXPIRY_INDEX_SQL, HANDLE_INDEX_SQL, IDEMPOTENCY_INDEX_SQL, MAILBOX_ADDITIVE_COLUMNS, MAIL_HISTORY_BEE_INDEX_SQL, MAIL_HISTORY_INDEX_SQL, MAIL_HISTORY_PROJECTION_SQL, RUNTIMES_ADDITIVE_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION, MIN_READER_SCHEMA, ACCOUNTS_CLAUDE_AI_CONNECTORS_DDL, BEE_CLAUDE_CONNECTOR_GRANTS_SQL } from "./schema.ts";
 import { beeMoveReviveKey, beeMoveStopKey, beeMoveTransitionLegal, toBeeMoveView } from "./cellMove.ts";
 import {
   ACTION_DISPATCH_SENDER,
@@ -1107,6 +1108,37 @@ function mapCellOp(r: Row): CellOpRow {
   };
 }
 
+function parseClaudeConnectorsGrant(raw: unknown, beeId: string): ClaudeConnectorsGrant | null {
+  let value: unknown;
+  try { value = JSON.parse(String(raw)); } catch { return null; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const grant = value as Record<string, unknown>;
+  const identities = grant.identities;
+  if (grant.beeId !== beeId
+    || !(CLAUDE_CONNECTORS_PURPOSES as readonly unknown[]).includes(grant.purpose)
+    || typeof grant.personalHome !== "boolean"
+    || (grant.homeEpoch !== null && typeof grant.homeEpoch !== "string")
+    || typeof grant.executor !== "string" || grant.executor.length === 0
+    || typeof grant.attestedAt !== "number" || !Number.isFinite(grant.attestedAt)
+    || !identities || typeof identities !== "object" || Array.isArray(identities)
+    || Object.values(identities).some((fingerprint) => typeof fingerprint !== "string" || fingerprint.length === 0)) return null;
+  return {
+    beeId,
+    purpose: grant.purpose as ClaudeConnectorsGrant["purpose"],
+    personalHome: grant.personalHome,
+    homeEpoch: grant.homeEpoch as string | null,
+    executor: grant.executor,
+    identities: { ...(identities as Record<string, string>) },
+    attestedAt: grant.attestedAt,
+  };
+}
+
+function sameClaudeConnectorsGrant(a: ClaudeConnectorsGrant, b: ClaudeConnectorsGrant): boolean {
+  const pins = (grant: ClaudeConnectorsGrant) => JSON.stringify(Object.entries(grant.identities).sort(([x], [y]) => x < y ? -1 : x > y ? 1 : 0));
+  return a.purpose === b.purpose && a.personalHome === b.personalHome && a.homeEpoch === b.homeEpoch && a.executor === b.executor && pins(a) === pins(b);
+}
+
+
 function mapAccount(r: Row): AccountRow {
   return {
     source: r.source as AccountRow["source"],
@@ -1128,6 +1160,7 @@ function mapAccount(r: Row): AccountRow {
     native: Number(r.native ?? 0) === 1,
     shareId: r.share_id == null ? null : String(r.share_id),
     shareEpoch: r.share_epoch == null ? null : Number(r.share_epoch),
+    claudeAiConnectors: effectiveClaudeAiConnectors(r.harness, r.source, r.claude_ai_connectors),
     addedAt: Number(r.added_at),
     updatedAt: Number(r.updated_at),
   };
@@ -1634,6 +1667,7 @@ function mapRuntime(r: Row): RuntimeRow {
   return {
     ...(r.credential_stamp ? { credentialStamp: JSON.parse(String(r.credential_stamp)) } : {}),
     ...(typeof r.harness_version === "string" && r.harness_version.length > 0 ? { harnessVersion: r.harness_version } : {}),
+    ...((CLAUDE_AI_CONNECTORS_REASONS as readonly unknown[]).includes(r.claude_ai_connectors) ? { claudeAiConnectors: r.claude_ai_connectors as ClaudeAiConnectorsReason } : {}),
     beeId: r.bee_id as string,
     generation: Number(r.generation),
     state: r.state as RuntimeState,
@@ -2541,6 +2575,7 @@ export class CoreStore {
     if (!leaseCols.has("source")) this.db.exec("ALTER TABLE accounts ADD COLUMN source TEXT NOT NULL DEFAULT 'local' CHECK (source IN ('local','leased'))");
     if (!leaseCols.has("leased_from")) this.db.exec("ALTER TABLE accounts ADD COLUMN leased_from TEXT");
     if (!leaseCols.has("native")) this.db.exec("ALTER TABLE accounts ADD COLUMN native INTEGER NOT NULL DEFAULT 0 CHECK (native IN (0,1))");
+    if (!leaseCols.has("claude_ai_connectors")) this.db.exec(`ALTER TABLE accounts ADD COLUMN ${ACCOUNTS_CLAUDE_AI_CONNECTORS_DDL}`);
     this.db.exec(ACCOUNTS_NATIVE_INDEX_SQL);
     this.addMissingColumns("bees", BEES_ADDITIVE_COLUMNS);
     this.addMissingColumns("mailbox", MAILBOX_ADDITIVE_COLUMNS);
@@ -2562,6 +2597,7 @@ export class CoreStore {
       }
     }
     this.db.exec(PHONE_PROVENANCE_SQL);
+    this.db.exec(BEE_CLAUDE_CONNECTOR_GRANTS_SQL);
     this.db.exec(DELIVERY_CONFIRMATION_SQL);
     this.stmt("INSERT OR IGNORE INTO meta(key,value) SELECT 'confirmation_legacy_max_message_id', CAST(COALESCE(MAX(id),0) AS TEXT) FROM mailbox").run();
     if (!this.stmt("SELECT 1 FROM meta WHERE key = 'confirmation_legacy_generations'").get()) {
@@ -8693,6 +8729,73 @@ export class CoreStore {
   setAccountWeeklyCeiling(id: string, ceiling: number | null): { account: AccountRow; applied: boolean } {
     const value = normalizeWeeklyCeiling(ceiling, "setAccountWeeklyCeiling");
     return this.tx(() => this.applyAccountUpdate(id, { weeklyCeiling: value }, "operator"));
+  }
+
+  /** `claude.connectors.v1`: the operator's per-login scope. Audited as `account.put` only when the effective scope moves. */
+  setAccountClaudeAiConnectors(id: string, scope: ClaudeAiConnectorsScope): { account: AccountRow; applied: boolean } {
+    if (!(CLAUDE_AI_CONNECTORS_SCOPES as readonly string[]).includes(scope)) throw new CoreError(`setAccountClaudeAiConnectors: scope must be one of ${CLAUDE_AI_CONNECTORS_SCOPES.join(", ")}`);
+    return this.tx(() => {
+      const before = this.mustGetAccount(id);
+      knownAccountLease(before);
+      if (before.harness !== "claude" || before.source !== "local") throw new CoreError(`setAccountClaudeAiConnectors: account ${id} is not a local Claude account`);
+      const stored = (this.stmt("SELECT claude_ai_connectors FROM accounts WHERE id = ?").get(id) as Row).claude_ai_connectors;
+      if (stored === scope) return { account: before, applied: false };
+      if (before.claudeAiConnectors === scope) {
+        this.stmt("UPDATE accounts SET claude_ai_connectors = ? WHERE id = ?").run(scope, id);
+        return { account: before, applied: false };
+      }
+      this.stmt("UPDATE accounts SET claude_ai_connectors = ?, updated_at = ? WHERE id = ?").run(scope, this.now(), id);
+      const account = this.mustGetAccount(id);
+      this.audit("account.put", null, { account, outcome: "updated", changed: ["claudeAiConnectors", "updatedAt"], previous: { claudeAiConnectors: before.claudeAiConnectors, updatedAt: before.updatedAt }, reason: "operator" });
+      return { account, applied: true };
+    });
+  }
+
+  /** The kernel attestation stored for this bee; null when there is none or it does not name this bee. */
+  claudeConnectorsGrant(beeId: string): ClaudeConnectorsGrant | null {
+    const row = this.stmt("SELECT grant_json FROM bee_claude_connector_grants WHERE bee_id = ?").get(beeId) as Row | undefined;
+    return row ? parseClaudeConnectorsGrant(row.grant_json, beeId) : null;
+  }
+
+  /** Replace (or with null, revoke) a bee's grant. Grants live outside the bee row, so no copy of a bee carries one. */
+  setClaudeConnectorsGrant(beeId: string, grant: ClaudeConnectorsGrant | null): { applied: boolean } {
+    return this.tx(() => {
+      this.mustGetBee(beeId);
+      const before = this.claudeConnectorsGrant(beeId);
+      if (grant === null) {
+        if (!this.stmt("SELECT 1 FROM bee_claude_connector_grants WHERE bee_id = ?").get(beeId)) return { applied: false };
+        this.stmt("DELETE FROM bee_claude_connector_grants WHERE bee_id = ?").run(beeId);
+        return { applied: true };
+      }
+      if (parseClaudeConnectorsGrant(JSON.stringify(grant), beeId) === null) throw new CoreError("setClaudeConnectorsGrant: invalid grant");
+      if (before && sameClaudeConnectorsGrant(before, grant)) return { applied: false };
+      this.stmt("INSERT INTO bee_claude_connector_grants(bee_id, grant_json, attested_at) VALUES(?, ?, ?) ON CONFLICT(bee_id) DO UPDATE SET grant_json = excluded.grant_json, attested_at = excluded.attested_at")
+        .run(beeId, JSON.stringify(grant), grant.attestedAt);
+      return { applied: true };
+    });
+  }
+
+  /** Pin the login a grant first runs on for an account; an existing pin never moves. */
+  pinClaudeConnectorsIdentity(beeId: string, accountId: string, fingerprint: string): boolean {
+    return this.tx(() => {
+      const grant = this.claudeConnectorsGrant(beeId);
+      if (!grant || Object.hasOwn(grant.identities, accountId)) return false;
+      const next: ClaudeConnectorsGrant = { ...grant, identities: { ...grant.identities, [accountId]: fingerprint } };
+      this.stmt("UPDATE bee_claude_connector_grants SET grant_json = ? WHERE bee_id = ?").run(JSON.stringify(next), beeId);
+      return true;
+    });
+  }
+
+  /** The claude.ai connector decision a generation launched with. */
+  recordRuntimeClaudeAiConnectors(beeId: string, generation: number, reason: ClaudeAiConnectorsReason): void {
+    if (!(CLAUDE_AI_CONNECTORS_REASONS as readonly string[]).includes(reason)) throw new CoreError(`recordRuntimeClaudeAiConnectors: unknown reason ${reason}`);
+    this.tx(() => {
+      const runtime = this.stmt("SELECT claude_ai_connectors FROM runtimes WHERE bee_id = ? AND generation = ?").get(beeId, generation) as Row | undefined;
+      if (!runtime || runtime.claude_ai_connectors === reason) return;
+      this.stmt("UPDATE runtimes SET claude_ai_connectors = ? WHERE bee_id = ? AND generation = ?").run(reason, beeId, generation);
+      const current = this.currentRuntime(beeId);
+      if (current?.generation === generation) this.audit("runtime.updated", beeId, { runtime: current });
+    });
   }
 
   accountCredentialAttention(id: string): "live_chain_ambiguous" | "keychain_publication_failed" | null {

@@ -1,4 +1,4 @@
-import { CoreError, type AccountRow, type AccountLeaseOrigin } from "./types.ts";
+import { CoreError, CLAUDE_AI_CONNECTORS_SCOPES, type AccountRow, type AccountLeaseOrigin, type ClaudeAiConnectorsScope } from "./types.ts";
 
 export const LEASE_UNKNOWN_MESSAGE = "lease record unreadable; re-lease or repair before it can take work";
 export type AccountLeaseRead = Pick<AccountRow, "leasedFrom">;
@@ -21,8 +21,8 @@ export function knownAccountLease(account: Pick<AccountRow, "leasedFrom"> | null
 
 export function presentAccountLease(account: AccountRow): Omit<AccountRow, "leasedFrom"> & { leasedFrom: AccountLeaseOrigin | null } {
   return accountLeaseUnknown(account)
-    ? { ...account, source: "leased", leasedFrom: null, status: "paused", pausedBy: "lease", pausedOwner: null, pausedAt: account.updatedAt, statusReason: LEASE_UNKNOWN_MESSAGE }
-    : { ...account, leasedFrom: knownAccountLease(account) };
+    ? { ...account, source: "leased", claudeAiConnectors: "off", leasedFrom: null, status: "paused", pausedBy: "lease", pausedOwner: null, pausedAt: account.updatedAt, statusReason: LEASE_UNKNOWN_MESSAGE }
+    : { ...account, claudeAiConnectors: effectiveClaudeAiConnectors(account.harness, account.source, account.claudeAiConnectors), leasedFrom: knownAccountLease(account) };
 }
 
 export function readAccountLease(raw: unknown, source: unknown): AccountLeaseRead {
@@ -50,4 +50,9 @@ export function readAccountLease(raw: unknown, source: unknown): AccountLeaseRea
   }
   const { endedAt: _endedAt, ...origin } = row;
   return { leasedFrom: { ...origin, revokedAt } as unknown as AccountLeaseOrigin };
+}
+
+export function effectiveClaudeAiConnectors(harness: unknown, source: unknown, stored: unknown): ClaudeAiConnectorsScope {
+  if (harness !== "claude" || source !== "local") return "off";
+  return (CLAUDE_AI_CONNECTORS_SCOPES as readonly unknown[]).includes(stored) ? stored as ClaudeAiConnectorsScope : "champions";
 }

@@ -102,6 +102,14 @@ export const DAEMON_VERSION = BUILD_IDENTITY.version;
  * client ignores the extra key) and `deployInfo` repeats the list.
  */
 export const DAEMON_CAPABILITIES = [
+  /**
+   * `claude.connectors.v1`: account rows carry `claudeAiConnectors` ('off'|'champions'|'personal'; always
+   * 'off' for leased and non-Claude accounts), set with `account.setClaudeAiConnectors {id, scope}`.
+   * The registered direct local authority may pass `claudeConnectorsAttestation` on `spawn`,
+   * `bee.handoff` and `bee.reconfigure` (null revokes on the latter two); `view` reports
+   * `view.claudeAiConnectors {allowed, reason, pending}`. Advertised only while local trust is ready.
+   */
+  "claude.connectors.v1",
   "mirror.local.homes.v1",
   "cell.secret.exec.v1",
   "cell.secret.capture.v1",
@@ -853,6 +861,7 @@ export const RPC_VERBS = [
   "account.unpause",
   "account.setPenalty",
   "account.setWeeklyCeiling",
+  "account.setClaudeAiConnectors",
   "account.login",
   // v16 (2026-08-28, additive): typed, tmux-independent login flows. `account.login`
   // stays as the alias of `account.login.start` for the CLI edge.
@@ -1430,6 +1439,31 @@ export const ACCOUNT_LABEL_MAX = 200;
 export interface AccountUpdateResult extends DedupMarkers {
   account: MirrorAccountRow;
   applied: boolean;
+}
+
+/**
+ * `account.setClaudeAiConnectors {id, scope, idempotencyKey?}` (`claude.connectors.v1`) — which verified
+ * personal bees on this local Claude login load claude.ai cloud connectors: `off`, `champions`
+ * (default) or `personal` (Champions and personal human chats). Refuses `account_not_found`,
+ * `account_leased` for a leased copy and `invalid_request` for a non-Claude account or unknown scope.
+ * Returns AccountUpdateResult; a change emits `account.put` and applies to each bee's next launch.
+ */
+export interface AccountSetClaudeAiConnectorsParams {
+  id: string;
+  scope: import("../../core/src/types.ts").ClaudeAiConnectorsScope;
+  idempotencyKey?: string;
+}
+
+/**
+ * `claude.connectors.v1` kernel attestation, accepted only from the registered direct local
+ * authority on `spawn`, `bee.handoff` and `bee.reconfigure`. Never copied to forks, imports,
+ * leases or child spawns; a bee without one never loads claude.ai connectors.
+ */
+export interface ClaudeConnectorsAttestationParam {
+  version: 1;
+  purpose: import("../../core/src/types.ts").ClaudeConnectorsPurpose;
+  personalHome: boolean;
+  homeEpoch?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2263,7 +2297,9 @@ export interface SetEnvResult extends DedupMarkers {
 }
 
 /**
- * `bee.reconfigure { beeId, args: string[] | null, idempotencyKey? }`.
+ * `bee.reconfigure { beeId, args: string[] | null, idempotencyKey?, claudeConnectorsAttestation? }`.
+ * `claudeConnectorsAttestation` (object = re-attest, null = revoke; registered local authority only)
+ * changes the grant; when the bee's connector decision moves, a live runtime restarts at idle.
  * Records the args at admission. A live runtime (working or idle) also gets
  * a restart that waits for idle, so an active turn is never interrupted;
  * `queued` acknowledges that durable intent, not restart completion. A newer
@@ -3449,6 +3485,8 @@ export interface BeeHandoffParams {
   allocationContext?: AccountAllocationContext;
   /** Active-mode automatic placement claim minted by the stable allocator owner. */
   allocationClaim?: AccountAdmissionClaim;
+  /** `claude.connectors.v1`: replace (object) or revoke (null) the bee's grant with this handoff. */
+  claudeConnectorsAttestation?: ClaudeConnectorsAttestationParam | null;
 }
 
 export type BeeHandoffResult = BeeHandoffView & { deduped?: boolean; allocation?: AccountAllocationReceipt; allocationClaimId?: string };

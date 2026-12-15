@@ -189,8 +189,12 @@
  * v64 — `runtimes.harness_version`: the harness version a runtime's session started on (agy reports it);
  * additive; migration = ALTER TABLE ADD COLUMN. 48aea010 added it at v63, so v63 stores lacked it.
  * v65 — `bee_handoffs.wake` and `bee_handoffs.seed`: lazy (`on_mail`) and seedless (`none`) handoffs;
- * additive; migration = ALTER TABLE ADD COLUMN ×2. */
-export const SCHEMA_VERSION = 65;
+ * additive; migration = ALTER TABLE ADD COLUMN ×2.
+ * v66 — `claude.connectors.v1`: `accounts.claude_ai_connectors` (operator scope; NULL = the default),
+ * `runtimes.claude_ai_connectors` (the decision a generation launched with) and the
+ * `bee_claude_connector_grants` table (kernel attestations, never copied with a bee row);
+ * additive; migration = ALTER TABLE ADD COLUMN ×2 + CREATE TABLE. */
+export const SCHEMA_VERSION = 66;
 export const MIN_READER_SCHEMA = 59;
 
 export const QUESTIONS_TABLE_SQL = `
@@ -661,6 +665,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   native        INTEGER NOT NULL DEFAULT 0 CHECK (native IN (0,1)),
   share_id      TEXT,
   share_epoch   INTEGER CHECK (share_epoch IS NULL OR share_epoch >= 1),
+  claude_ai_connectors TEXT CHECK (claude_ai_connectors IS NULL OR claude_ai_connectors IN ('off','champions','personal')),
   added_at      INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL
 ) STRICT;
@@ -1443,7 +1448,18 @@ export const RUNTIMES_ADDITIVE_COLUMNS: ReadonlyArray<readonly [name: string, dd
   ["credential_stamp", "credential_stamp TEXT"],
   ["harness_version", "harness_version TEXT"],
   ["boot_evidence", "boot_evidence TEXT CHECK (boot_evidence IN ('synthetic','real'))"],
+  ["claude_ai_connectors", "claude_ai_connectors TEXT"],
 ];
+
+export const ACCOUNTS_CLAUDE_AI_CONNECTORS_DDL = "claude_ai_connectors TEXT CHECK (claude_ai_connectors IS NULL OR claude_ai_connectors IN ('off','champions','personal'))";
+
+export const BEE_CLAUDE_CONNECTOR_GRANTS_SQL = `
+CREATE TABLE IF NOT EXISTS bee_claude_connector_grants (
+  bee_id      TEXT PRIMARY KEY REFERENCES bees(id) ON DELETE CASCADE,
+  grant_json  TEXT NOT NULL,
+  attested_at INTEGER NOT NULL
+) STRICT;
+`;
 
 export const IDEMPOTENCY_INDEX_SQL = `
 CREATE UNIQUE INDEX IF NOT EXISTS commands_idempotency_key

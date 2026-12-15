@@ -124,6 +124,11 @@ import {
   serializePackage,
   type AccountPause,
   type AccountRow,
+  type ClaudeAiConnectorsView,
+  type ClaudeConnectorsAttestation,
+  type ClaudeConnectorsGrant,
+  CLAUDE_AI_CONNECTORS_SCOPES,
+  type ClaudeAiConnectorsScope,
   type AccountLimitsRow,
   type AuthRestoreSource,
   AUTH_INTERRUPTION_RETENTION_MS,
@@ -178,7 +183,7 @@ import {
   AccountHolds,
 } from "./accountsService.ts";
 import { AccountConfigImportRefusal, AccountConfigImportService } from "./accountConfigImport.ts";
-import { claudeAiConnectorEnv } from "./claudeConnectors.ts";
+import { applyClaudeAiConnectorsDecision, CLAUDE_CONNECTORS_ATTESTATION_PARAM, parseClaudeConnectorsAttestation, resolveClaudeAiConnectors, type ClaudeAiConnectorsDecision } from "./claudeConnectors.ts";
 import { dirHasCredentials } from "./activation.ts";
 import { LoginFlowService, type LoginTransports } from "./loginFlows.ts";
 import type { PtySpawner } from "./loginWorker.ts";
@@ -2237,6 +2242,16 @@ export class HiveDaemon {
     }
   }
 
+  private recordClaudeAiConnectorsLaunch(bee: BeeRow, generation: number, decision: ClaudeAiConnectorsDecision, account: AccountRow | null): void {
+    const store = this.mustStore();
+    store.recordRuntimeClaudeAiConnectors(bee.id, generation, decision.reason);
+    if (decision.allowed && account && this.accounts) {
+      const fingerprint = this.accounts.claudeLoginFingerprint(account);
+      if (fingerprint && store.pinClaudeConnectorsIdentity(bee.id, account.id, fingerprint)) this.log(`claude.connectors.pinned bee=${bee.id} account=${account.id}`);
+    }
+    if (decision.reason !== "not_claude") this.log(`claude.connectors.launch bee=${bee.id} gen=${generation} allowed=${decision.allowed} reason=${decision.reason}`);
+  }
+
   private resolveSpawnSpec(beeId: string, generation?: number): SpawnSpec {
     if (generation !== undefined) this.stampRuntimeCredential(beeId, generation);
     const store = this.mustStore();
@@ -2266,7 +2281,8 @@ export class HiveDaemon {
     // v7 (spec 08): a bound bee runs in its account's home. The env is derived
     // from the account row. The tracked pre-claim readiness gate has already
     // activated the home and reconciled its native MCP config.
-    const env = { ...this.runtimeEnvOf(bee, spec, "resolve"), ...this.beeTmpEnv(bee, spec) };
+    const runtimeLaunch = this.runtimeLaunchOf(bee, spec, "resolve");
+    const env = { ...runtimeLaunch.env, ...this.beeTmpEnv(bee, spec) };
     const composed = composeSpawn(spec, adapterName, bee, grokMcpServers, placementInstruction, env, readAgyMcpConfig, (accountGeminiDir, servers) => generation === undefined ? agySessionGeminiDir(accountGeminiDir, beeId) : prepareAgySessionGeminiDir(accountGeminiDir, beeId, servers));
     for (const refused of composed.mcpConfigRefused ?? []) this.log(`agy.mcp_config.refused bee=${beeId} file=${refused.file} server=${refused.name} reason=${refused.reason}`);
     const operation = store.threadOperationForSuccessor(beeId);
@@ -2290,6 +2306,7 @@ export class HiveDaemon {
       args = composeArgv(grammarFor("claude"), [args, context.modelArgs]);
       this.applyContextEnv(env, context);
     }
+    applyClaudeAiConnectorsDecision(env, runtimeLaunch.claudeAiConnectors);
     // F8 — one resolution rule: the bare harness command is resolved to an
     // absolute path at spawn time with the SAME core rule every probe uses
     // (PATH of the exact spawn env, then the fallback dirs). Nothing found
@@ -2311,6 +2328,8 @@ export class HiveDaemon {
     const cells = this.cells;
     if (bee.substrate === "cell" && !cells) throw new Error(`resolve: bee ${beeId} is a Cell bee but the daemon has no Cell service`);
     const launched = bee.substrate === "cell" ? cells!.spawnSpec(beeId, harness, generation) : harness;
+    if (launched.env) applyClaudeAiConnectorsDecision(launched.env, runtimeLaunch.claudeAiConnectors);
+    if (generation !== undefined) this.recordClaudeAiConnectorsLaunch(bee, generation, runtimeLaunch.claudeAiConnectors, runtimeLaunch.account);
     // The credential home this generation actually runs with, read from the
     // spec the process receives (after agent aliasing, every env layer and
     // the Cell rewrite) and resolved against its launch cwd: removal and
@@ -2766,6 +2785,7 @@ export class HiveDaemon {
         return this.mustStore().reserveHumanRefNamespace(this.param(params, "installationId"));
       case "spawn":
         if (params.kind !== undefined) throw new RpcError("invalid_request", "spawn: kind is set by champion.start, never by the caller");
+        this.claudeConnectorsAttestationParam(params, "spawn", conn);
         this.assertApiaryTagWriter(verb, params);
         // The start command is due now; do not wait out the tick cadence.
         return this.releasingRefusedClaim(() => this.rpcSpawnEffect(this.calledSpawn(this.authenticatedSpawnParams(params, conn)))).then((result) => { this.requestTick(); return result; });
@@ -2824,6 +2844,8 @@ export class HiveDaemon {
         return this.withIdempotency(verb, params, () => this.rpcAccountSetPenalty(params));
       case "account.setWeeklyCeiling":
         return this.withIdempotency(verb, params, () => this.rpcAccountSetWeeklyCeiling(params));
+      case "account.setClaudeAiConnectors":
+        return this.withIdempotency(verb, params, () => this.rpcAccountSetClaudeAiConnectors(params));
       case "account.login":
       case "account.login.start":
         return this.rpcAccountLoginStart(params);
@@ -3079,10 +3101,12 @@ export class HiveDaemon {
         return this.withIdempotency(verb, params, () => {
           const beeId = this.requireBee(params);
           const force = this.optionalBool(params, "force", "bee.reconfigure");
-          const args = params.args === undefined && force
+          const attestation = this.claudeConnectorsAttestationParam(params, "bee.reconfigure", conn);
+          const args = params.args === undefined && (force || attestation !== undefined)
             ? this.mustStore().getBee(beeId)!.args
             : this.argsParam(params, "bee.reconfigure", true);
-          return this.mustStore().reconfigureBee(beeId, args, this.envSetParam(params, "bee.reconfigure", beeId), force ? { force: true } : undefined);
+          if (attestation === undefined) return this.mustStore().reconfigureBee(beeId, args, this.envSetParam(params, "bee.reconfigure", beeId), force ? { force: true } : undefined);
+          return this.mustStore().transact(() => this.reconfigureClaudeConnectors(beeId, args, this.envSetParam(params, "bee.reconfigure", beeId), force, attestation));
         });
       case "cell.capture":
         return this.withIdempotency(verb, params, () => this.rpcCellCapture(params));
@@ -3096,6 +3120,7 @@ export class HiveDaemon {
         // Observation drain must commit outside the admission transaction: a
         // refusal must not roll back facts already consumed from the driver.
         this.core?.observe();
+        this.claudeConnectorsAttestationParam(params, "bee.handoff", conn);
         return this.releasingRefusedClaim(() => this.rpcBeeHandoffWithAdmission(params));
       case "bee.handoff.get":
         return this.rpcBeeHandoffGet(params);
@@ -4602,6 +4627,12 @@ export class HiveDaemon {
       ...(account ? { account: account.id } : {}),
       ...(params.kind === "champion" ? { kind: "champion" as const } : {}),
     });
+    const connectorsAttestation = parseClaudeConnectorsAttestation(params[CLAUDE_CONNECTORS_ATTESTATION_PARAM], "spawn");
+    if (connectorsAttestation) {
+      if (execution) throw new RpcError("caller_not_trusted", "A claude.ai connector attestation is accepted only on a direct spawn");
+      store.setClaudeConnectorsGrant(id, this.claudeConnectorsGrantFor(id, adapterName, account?.id ?? null, connectorsAttestation));
+      this.log(`claude.connectors.attested bee=${id} via=spawn purpose=${connectorsAttestation.purpose} personalHome=${connectorsAttestation.personalHome}`);
+    }
     if (execution) store.checkSpawnPreparation(execution, "consume_account_claim");
     if (claim) this.consumeAccountClaim(claim, created.id);
     else if (reservationId) store.bindAccountAdmission(reservationId, created.id);
@@ -5540,7 +5571,8 @@ export class HiveDaemon {
       ? (targetAgent === source.agent && source.account ? source.account : "auto")
       : this.accountParam(targetObj);
     const allocationClaim = this.allocationClaimParam(params);
-    const hasOptions = wake !== "now" || seed !== "extractive" || envPatch !== undefined;
+    const connectorsAttestation = parseClaudeConnectorsAttestation(params[CLAUDE_CONNECTORS_ATTESTATION_PARAM], "bee.handoff");
+    const hasOptions = wake !== "now" || seed !== "extractive" || envPatch !== undefined || connectorsAttestation !== undefined;
     const requestShape = {
       beeId,
       expected,
@@ -5550,6 +5582,7 @@ export class HiveDaemon {
       ...(wake !== "now" ? { wake } : {}),
       ...(seed !== "extractive" ? { seed } : {}),
       allocationClaimId: allocationClaim?.id ?? null,
+      ...(connectorsAttestation !== undefined ? { claudeConnectorsAttestation: connectorsAttestation } : {}),
     };
     const requestHash = hashBeeHandoffRequest(requestShape);
     if (existing) {
@@ -5645,6 +5678,10 @@ export class HiveDaemon {
       });
       if (claim) this.consumeAccountClaim(claim, beeId);
       else if (reservationId) store.bindAccountAdmission(reservationId, beeId);
+      if (connectorsAttestation !== undefined) {
+        const grant = connectorsAttestation === null ? null : this.claudeConnectorsGrantFor(beeId, targetAdapter, account?.id ?? null, connectorsAttestation);
+        if (store.setClaudeConnectorsGrant(beeId, grant).applied) this.log(`claude.connectors.${grant ? "attested" : "revoked"} bee=${beeId} via=bee.handoff handoff=${handoff.id}${grant ? ` purpose=${grant.purpose} personalHome=${grant.personalHome}` : ""}`);
+      }
       this.log(
         `bee.handoff bee=${beeId} handoff=${handoff.id} ${bee.agent}→${targetAgent} gen=${handoff.sourceGeneration} stopAt=${stopAt} account=${account?.id ?? "-"}${reason ? ` reason=${JSON.stringify(reason)}` : ""}`,
       );
@@ -6520,10 +6557,15 @@ export class HiveDaemon {
   }
 
   private runtimeEnvOf(bee: BeeRow, spec: AgentSpecConfig, label: string): Record<string, string> {
+    return this.runtimeLaunchOf(bee, spec, label).env;
+  }
+
+  private runtimeLaunchOf(bee: BeeRow, spec: AgentSpecConfig, label: string): { env: Record<string, string>; claudeAiConnectors: ClaudeAiConnectorsDecision; account: AccountRow | null } {
     let accountEnv: Record<string, string> = {};
     let beeEnv = bee.env;
+    let account: AccountRow | null = null;
     if (bee.account && this.accounts) {
-      const account = this.mustStore().getAccount(bee.account);
+      account = this.mustStore().getAccount(bee.account);
       if (!account) throw new Error(`${label}: bee ${bee.id} is bound to unknown account ${bee.account}`);
       accountEnv = { ...this.accounts.homeEnvOf(account), ...this.accounts.credentialEnvOf(account) };
       beeEnv = this.accounts.nativeBeeEnv(account, bee.env);
@@ -6544,8 +6586,72 @@ export class HiveDaemon {
     };
     const harness = spec.adapter ?? bee.agent;
     if (harness === "agy") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-    if (harness === "claude") Object.assign(env, claudeAiConnectorEnv([spec.env, beeEnv, accountEnv]));
-    return { ...env, ...beeIdentityEnv(bee, this.cfg.dataDir, resolve(this.cfg.socketPath)) };
+    const claudeAiConnectors = this.claudeAiConnectorsDecision(bee, harness, account, [spec.env, beeEnv, accountEnv]);
+    const launchEnv = { ...env, ...beeIdentityEnv(bee, this.cfg.dataDir, resolve(this.cfg.socketPath)) };
+    applyClaudeAiConnectorsDecision(launchEnv, claudeAiConnectors);
+    return { env: launchEnv, claudeAiConnectors, account };
+  }
+
+  /** The one claude.ai connector resolver: every launch, activation and view goes through it. */
+  private claudeAiConnectorsDecision(bee: BeeRow, harness: string, account: AccountRow | null, explicitLayers: ReadonlyArray<Readonly<Record<string, string | undefined>> | undefined>): ClaudeAiConnectorsDecision {
+    if (harness !== "claude") return { allowed: false, reason: "not_claude" };
+    const grant = this.mustStore().claudeConnectorsGrant(bee.id);
+    return resolveClaudeAiConnectors({
+      harness,
+      beeId: bee.id,
+      account,
+      grant,
+      loginFingerprint: grant && account && this.accounts ? this.accounts.claudeLoginFingerprint(account) : null,
+      explicitLayers,
+    });
+  }
+
+  private claudeAiConnectorsView(bee: BeeRow): ClaudeAiConnectorsView {
+    const decision = this.nextClaudeAiConnectors(bee);
+    const runtime = this.mustStore().currentRuntime(bee.id);
+    const launched = runtime?.claudeAiConnectors;
+    const pending = runtime === null || runtime.state === "stopped" ? false
+      : launched !== undefined ? (launched === "allowed") !== decision.allowed
+      : runtime.state !== "booting" && decision.allowed;
+    return { allowed: decision.allowed, reason: decision.reason, pending };
+  }
+
+  private nextClaudeAiConnectors(bee: BeeRow): ClaudeAiConnectorsDecision {
+    const spec = this.cfg.agents[bee.agent];
+    if ((spec?.adapter ?? bee.agent) !== "claude") return { allowed: false, reason: "not_claude" };
+    if (!spec) return this.claudeAiConnectorsDecision(bee, "claude", null, [bee.env]);
+    try {
+      return this.runtimeLaunchOf(bee, spec, "view").claudeAiConnectors;
+    } catch {
+      return { allowed: false, reason: "off_account" };
+    }
+  }
+
+  private claudeConnectorsGrantFor(beeId: string, executor: string, accountId: string | null, attestation: ClaudeConnectorsAttestation): ClaudeConnectorsGrant {
+    const account = accountId ? this.mustStore().getAccount(accountId) : null;
+    const fingerprint = account && account.harness === "claude" && account.source === "local" && this.accounts ? this.accounts.claudeLoginFingerprint(account) : null;
+    return { ...attestation, beeId, executor, identities: account && fingerprint ? { [account.id]: fingerprint } : {}, attestedAt: Date.now() };
+  }
+
+  private reconfigureClaudeConnectors(beeId: string, args: string[] | null, env: Record<string, string> | undefined, force: boolean, attestation: ClaudeConnectorsAttestation | null) {
+    const store = this.mustStore();
+    const bee = store.getBee(beeId)!;
+    const executor = this.cfg.agents[bee.agent]?.adapter ?? bee.agent;
+    const grant = attestation === null ? null : this.claudeConnectorsGrantFor(beeId, executor, bee.account, attestation);
+    const granted = store.setClaudeConnectorsGrant(beeId, grant).applied;
+    if (granted) this.log(`claude.connectors.${grant ? "attested" : "revoked"} bee=${beeId} via=bee.reconfigure${grant ? ` purpose=${grant.purpose} personalHome=${grant.personalHome}` : ""}`);
+    const restart = force || this.claudeAiConnectorsView(store.getBee(beeId)!).pending;
+    const result = store.reconfigureBee(beeId, args, env, restart ? { force: true } : undefined);
+    const outcome = result.outcome === "unchanged" && granted ? { outcome: "recorded" as const, bee: result.bee } : result;
+    return { ...outcome, claudeAiConnectors: this.claudeAiConnectorsView(store.getBee(beeId)!) };
+  }
+
+  private claudeConnectorsAttestationParam(params: Record<string, unknown>, verb: string, conn?: RpcConn): ClaudeConnectorsAttestation | null | undefined {
+    const attestation = parseClaudeConnectorsAttestation(params[CLAUDE_CONNECTORS_ATTESTATION_PARAM], verb);
+    if (attestation !== undefined && conn?.claudeConnectorsAuthority !== true) {
+      throw new RpcError("caller_not_trusted", "A claude.ai connector attestation requires the registered direct local authority");
+    }
+    return attestation;
   }
 
   private claudeContextLaunchFor(bee: BeeRow, args: readonly string[], env: Record<string, string>): ClaudeContextLaunch {
@@ -7294,9 +7400,10 @@ export class HiveDaemon {
 
   private viewOf(store: CoreStore, beeId: string): ViewResult {
     const bee = store.getBee(beeId);
+    const view = store.view(beeId);
     return {
       ...this.identityDiagnostic(beeId, store.currentRuntime(beeId)?.generation ?? null),
-      view: store.view(beeId),
+      view: bee ? { ...view, claudeAiConnectors: this.claudeAiConnectorsView(bee) } : view,
       bee: mirrorBeeRow(bee),
       runtime: bee ? store.currentRuntime(beeId) : null,
       move: bee ? (() => { const m = store.latestMoveOf(bee.id); return m ? toBeeMoveView(m) : null; })() : null,
@@ -8776,6 +8883,19 @@ export class HiveDaemon {
     }
     const res = this.mustStore().setAccountPenalty(account.id, penalty);
     this.log(`account.setPenalty id=${account.id} penalty=${penalty} applied=${res.applied}`);
+    return { account: this.mirrorAccount(res.account), applied: res.applied };
+  }
+
+  private rpcAccountSetClaudeAiConnectors(params: Record<string, unknown>): AccountUpdateResult {
+    const scope = params.scope;
+    if (typeof scope !== "string" || !(CLAUDE_AI_CONNECTORS_SCOPES as readonly string[]).includes(scope)) {
+      throw new RpcError("invalid_request", `account.setClaudeAiConnectors: scope must be one of ${CLAUDE_AI_CONNECTORS_SCOPES.join(", ")}`);
+    }
+    const account = this.requireAccount(params);
+    if (account.source === "leased") throw new RpcError("account_leased", `account ${account.id} is leased from ${knownAccountLease(account)?.authorityNodeId}; claude.ai connectors stay off on a leased copy.`);
+    if (account.harness !== "claude") throw new RpcError("invalid_request", `account.setClaudeAiConnectors: account ${account.id} is a ${account.harness} account; only Claude accounts have claude.ai connectors`);
+    const res = this.mustStore().setAccountClaudeAiConnectors(account.id, scope as ClaudeAiConnectorsScope);
+    this.log(`account.setClaudeAiConnectors id=${account.id} scope=${scope} applied=${res.applied}`);
     return { account: this.mirrorAccount(res.account), applied: res.applied };
   }
 

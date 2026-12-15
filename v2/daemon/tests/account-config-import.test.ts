@@ -31,6 +31,7 @@ function account(harness: string, homePath: string): AccountRow {
     native: false,
     shareId: null,
     shareEpoch: null,
+    claudeAiConnectors: harness === "claude" ? "champions" : "off",
     addedAt: 1,
     updatedAt: 1,
   };

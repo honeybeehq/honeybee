@@ -183,7 +183,7 @@ test("contextPolicy.get/set over RPC; a tagged claude bee boots with the workspa
     assert.equal(p.argv.includes("--model"), false);
     assert.equal(p.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, null);
     assert.equal(p.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, null);
-    assert.equal(p.env.ENABLE_CLAUDEAI_MCP_SERVERS, "true", "a bee env opt-in keeps the connectors");
+    assert.equal(p.env.ENABLE_CLAUDEAI_MCP_SERVERS, "false", "a bee env opt-in without a kernel attestation and a local account is clamped off");
 
     const forBee = await client.request<ContextPolicyResult>("contextPolicy.get", { beeId: tagged.beeId });
     assert.equal(forBee.workspace, "w1");

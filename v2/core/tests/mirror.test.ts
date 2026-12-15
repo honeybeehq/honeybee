@@ -339,6 +339,7 @@ test("mirror.2: value-level snapshot — a deterministic store serializes to the
       "pausedAt": null,
       "shareId": null,
       "shareEpoch": null,
+      "claudeAiConnectors": "off",
       "addedAt": 1016000,
       "updatedAt": 1016000,
       "credentialHealth": "absent",
