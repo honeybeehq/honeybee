@@ -8,7 +8,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,7 +116,7 @@ test("spawn-times.1: a prompted cold Cell spawn records one span that adds up; p
 });
 
 test("spawn-times.2: a warm-pool claim is a pool-hit span with its claim time", async () => {
-  const r = rig({ warmPoolFree: 1 });
+  const r = rig({ warmPoolFree: 1, retention: { minFreePercent: null, minFreeBytes: null } });
   let daemon: DaemonHandle | null = null;
   try {
     daemon = await startDaemon(r.dir);
@@ -137,6 +137,26 @@ test("spawn-times.2: a warm-pool claim is a pool-hit span with its claim time", 
     assert.equal(hit.gitImage, "off");
     assert.equal(hit.fileCount, 2);
     assertAddsUp(hit);
+  } finally {
+    await daemon?.stop();
+    r.cleanup();
+  }
+});
+
+test("spawn-times.3: the warm pool builds nothing while the Cells volume lacks headroom, and the next spawn is cold", async () => {
+  const r = rig({ warmPoolFree: 1, retention: { minFreePercent: 100, minFreeBytes: null } });
+  let daemon: DaemonHandle | null = null;
+  try {
+    daemon = await startDaemon(r.dir);
+    const client = await daemon.client();
+    await client.request<SpawnResult>("spawn", { name: "cold", agent: "cellstub", substrate: "cell", cell: { originRepo: r.origin }, prompt: "one" });
+    await spansAfter(client, 1, "cold span");
+    await waitFor(async () => /cell\.warmpool\.paused reason=disk free=\d+ total=\d+/.test(readFileSync(join(r.dir, "hived.log"), "utf8")) ? true : null, "pool paused", 30_000);
+    const again = await client.request<SpawnResult>("spawn", { name: "still-cold", agent: "cellstub", substrate: "cell", cell: { originRepo: r.origin }, prompt: "two" });
+    const both = await spansAfter(client, 2, "second span");
+    assert.equal(both.spans.find((s) => s.beeId === again.beeId)!.poolHit, false);
+    const poolRoot = join(r.cellsRoot, "_warmpool");
+    assert.ok(!existsSync(poolRoot) || readdirSync(poolRoot).every((repo) => !readdirSync(join(poolRoot, repo)).some((m) => m.startsWith("m-"))), "no pool member was built");
   } finally {
     await daemon?.stop();
     r.cleanup();

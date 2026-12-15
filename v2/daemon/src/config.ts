@@ -171,9 +171,11 @@ export interface CellsConfig {
   allowStubMove?: boolean;
   /**
    * Warm Cell pool: target free pre-provisioned members per repo (0 = off).
-   * Defaults to 1 on satellites, where every Cell is a `git clone --local`
-   * plus a full checkout, and 0 elsewhere. Overridden by env
-   * HIVE_CELL_WARMPOOL_FREE. See warmPool.ts.
+   * Defaults to 1 on every node kind (2026-12-15: Cell ledgers showed pool
+   * claims only on nodes labelled satellite; unlabeled nodes are workstations
+   * and always provisioned cold). The daemon pauses top-up while the Cells
+   * volume is below retention's free-space target.
+   * Overridden by env HIVE_CELL_WARMPOOL_FREE. See warmPool.ts.
    */
   warmPoolFree?: number;
   /** Warm pool hard cap on members per repo (default 32). */
@@ -825,7 +827,7 @@ export function cellRetentionOf(raw: unknown, nodeKind: NodeKind = "workstation"
 function cellsOf(raw: Record<string, unknown>, nodeKind: NodeKind): { root?: string; sandbox: boolean | null; kvm: boolean; warm: Record<string, string[]>; allowStubMove: boolean; warmPoolFree: number; warmPoolMaxSize: number; retention: ResolvedCellRetention } {
   const envFree = Number(process.env.HIVE_CELL_WARMPOOL_FREE);
   const envOverride = Number.isFinite(envFree) && envFree >= 0 ? Math.floor(envFree) : null;
-  const defaultWarmPoolFree = nodeKind === "satellite" ? 1 : 0;
+  const defaultWarmPoolFree = 1;
   const v = raw.cells;
   if (v === undefined) return { sandbox: null, kvm: false, warm: {}, allowStubMove: false, warmPoolFree: envOverride ?? defaultWarmPoolFree, warmPoolMaxSize: 32, retention: cellRetentionOf(undefined, nodeKind) };
   if (v === null || typeof v !== "object" || Array.isArray(v)) {

@@ -1,7 +1,7 @@
 import type { ExecutionStart } from "../../core/src/executionStart.ts";
 import { ExecutionFenceError } from "../../core/src/executionFence.ts";
 import { stateDirectory } from "../../harness/src/statePath.ts";
-import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { platform } from "node:os";
 import { Worker } from "node:worker_threads";
 import type { DriverObservation, LiveProcess } from "../../harness/src/driver.ts";
@@ -15,6 +15,8 @@ import type { WorkRestoreOutcome } from "./work.ts";
 import type { ProvisionTiming } from "../../core/src/spawnTiming.ts";
 import { describeSandboxTmpfs, SandboxTmpWatch, sandboxTmpfsCap, type SandboxTmpfsCap } from "./sandboxTmp.ts";
 import { claimFromPool, repoKeyFor } from "./warmPool.ts";
+import { probeCowWritable } from "./cow.ts";
+import { gitImagesRootForCells } from "./gitImage.ts";
 import type { PoolWorkerResult, RefreshRequest } from "./poolWorker.ts";
 import { deleteCell, type DeleteResult, type DirtyReportOptions } from "./remove.ts";
 import {
@@ -68,6 +70,10 @@ export interface CellServiceConfig {
    * (identical behaviour to before). See warmPool.ts.
    */
   warmPool?: { targetFree: number; maxSize?: number };
+  /** Whether the Cells volume has room for another pool member now; absent = always. Read from cached disk facts, never sampled here. */
+  warmPoolRoom?(): boolean;
+  /** Tests: whether the Cells volume can reflink; absent = probed once, on first use. */
+  cellsVolumeCow?: boolean;
   /** Tests: substitute the pool top-up worker entrypoint. */
   poolWorkerUrl?: URL;
   upstreamRefresh?: { root: string } & Partial<UpstreamRefreshPolicy>;
@@ -142,6 +148,7 @@ export class CellService {
   private readonly origins = new Map<string, TrackedOrigin>();
   private readonly upstreamPolicy: (UpstreamRefreshPolicy & { root: string }) | null;
   private upstreamTimer: ReturnType<typeof setInterval> | null = null;
+  private cellsCow: boolean | undefined;
 
   constructor(cfg: CellServiceConfig) {
     stateDirectory(cfg.cellsRoot, "cellsRoot");
@@ -149,6 +156,7 @@ export class CellService {
     if (cfg.upstreamRefresh !== undefined) stateDirectory(cfg.upstreamRefresh.root, "upstreamRefresh.root");
     this.cfg = cfg;
     this.upstreamPolicy = cfg.upstreamRefresh == null ? null : { ...DEFAULT_UPSTREAM_REFRESH, ...cfg.upstreamRefresh };
+    if (cfg.nodeKind === "workstation" && cfg.cellsVolumeCow === undefined) setImmediate(() => this.gitImagesUsable()).unref();
   }
 
   prepare(beeId: string, generation: number, execution: ExecutionStart | null, done: (failure?: string, retryable?: boolean) => void): PreparedStart | null {
@@ -176,7 +184,7 @@ export class CellService {
         request: spec.provision,
         opId,
         disableCow: this.cfg.disableCow ?? false,
-        useGitImages: this.cfg.nodeKind === "workstation",
+        useGitImages: this.gitImagesUsable(),
         gitImagesRoot: this.cfg.gitImagesRoot,
         claimFromPool: this.warmPoolEnabled(),
       },
@@ -263,7 +271,7 @@ export class CellService {
     const spec = this.cfg.resolveCell(beeId);
     const cell = provisionCell(this.cfg.cellsRoot, spec.provision, opId, {
       disableCow: this.cfg.disableCow ?? false,
-      useGitImages: this.cfg.nodeKind === "workstation",
+      useGitImages: this.gitImagesUsable(),
       gitImagesRoot: this.cfg.gitImagesRoot,
     });
     if (cell.wipRestore) this.logWipRestore(beeId, cell.wipRestore);
@@ -440,6 +448,29 @@ export class CellService {
     return (this.cfg.warmPool?.targetFree ?? 0) > 0;
   }
 
+  /**
+   * Git images only pay off where the Cells volume can reflink: on ext4 an
+   * image is built on the provisioning path and every placement from it
+   * fails its CoW probe. Probed once per daemon in the images root (beside the
+   * Cells root, so Cell listings never see the probe file), just after
+   * construction so the first spawn does not pay for it.
+   */
+  private gitImagesUsable(): boolean {
+    if (this.cfg.nodeKind !== "workstation") return false;
+    this.cellsCow ??= this.cfg.cellsVolumeCow ?? this.probeImagesCow();
+    return this.cellsCow;
+  }
+
+  private probeImagesCow(): boolean {
+    const root = this.cfg.gitImagesRoot ?? gitImagesRootForCells(this.cfg.cellsRoot);
+    try {
+      mkdirSync(root, { recursive: true });
+    } catch {
+      return false;
+    }
+    return probeCowWritable(root, root);
+  }
+
   /** Claim a pool member into the bee's reserved cell; null = cold provision. */
   private tryClaimFromPool(beeId: string): ProvisionedCell | null {
     let spec: CellSpec;
@@ -523,7 +554,7 @@ export class CellService {
     const now = Date.now();
     const policy = this.upstreamPolicy;
     const fetchDue = policy != null && now - origin.lastFetchAt >= policy.maxAgeMs;
-    const target = this.warmPoolEnabled() ? this.cfg.warmPool?.targetFree ?? 0 : 0;
+    const target = this.warmPoolEnabled() && (this.cfg.warmPoolRoom?.() ?? true) ? this.cfg.warmPool?.targetFree ?? 0 : 0;
     if (!fetchDue && target === 0) return;
     const request = origin.request;
     let repoKey: string;
@@ -547,7 +578,7 @@ export class CellService {
           maxSize: this.cfg.warmPool?.maxSize ?? 32,
           provisionOpts: {
             disableCow: this.cfg.disableCow ?? false,
-            useGitImages: this.cfg.nodeKind === "workstation",
+            useGitImages: this.gitImagesUsable(),
             ...(this.cfg.gitImagesRoot ? { gitImagesRoot: this.cfg.gitImagesRoot } : {}),
           },
           ...(fetchDue && policy != null ? { upstream: { root: policy.root, maxAgeMs: policy.maxAgeMs, timeoutMs: policy.timeoutMs } } : {}),

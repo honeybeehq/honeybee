@@ -316,6 +316,8 @@ export function makeDaemonDir(overrides: DaemonConfigOverrides = {}, options: { 
     },
     // Tests never shell out to Codex/Claude for titles unless they opt in.
     naming: { auto: false, ...(file.naming ?? {}) },
+    // The warm pool builds members in the background; Cell tests stay cold unless they opt in.
+    cells: { warmPoolFree: 0, ...(file.cells ?? {}) },
   };
   writeFileSync(join(dir, "config.json"), JSON.stringify(config, null, 2));
   return {

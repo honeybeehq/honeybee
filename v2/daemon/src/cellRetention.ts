@@ -242,6 +242,16 @@ export function pressureThresholds(totalBytes: number, minFreePercent: number | 
   return { floorBytes, targetBytes: floorBytes + bandBytes, bandBytes };
 }
 
+/**
+ * Whether the Cells volume can take another warm-pool member: free space at or above retention's
+ * hysteresis target, so a pre-built member never pushes the volume into eviction. No floor = room.
+ */
+export function warmPoolHasRoom(volume: { totalBytes: number; freeBytes: number }, policy: { minFreePercent: number | null; minFreeBytes: number | null }): boolean {
+  const bytesTermFits = policy.minFreeBytes == null || policy.minFreeBytes < volume.totalBytes;
+  const { targetBytes } = pressureThresholds(volume.totalBytes, policy.minFreePercent, bytesTermFits ? policy.minFreeBytes : null);
+  return targetBytes == null || volume.freeBytes >= targetBytes;
+}
+
 function summaryFrom(raw: Record<string, unknown> | null): CellGcPassSummary | null {
   if (raw == null) return null;
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);

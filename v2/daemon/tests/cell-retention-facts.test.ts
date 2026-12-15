@@ -16,7 +16,7 @@ import { gitEnv } from "../../driver-cell/src/git.ts";
 import { cellPaths } from "../../driver-cell/src/layout.ts";
 import { provisionCell } from "../../driver-cell/src/provision.ts";
 import { commitInCell, commitOn, g, makeOrigin } from "../../driver-cell/tests/helpers.ts";
-import { CellRetentionService, holdBreakdownOf } from "../src/cellRetention.ts";
+import { CellRetentionService, holdBreakdownOf, warmPoolHasRoom } from "../src/cellRetention.ts";
 import { defaultCellRetention, type ResolvedCellRetention } from "../src/config.ts";
 import { cellGcHoldLines } from "../../cli/src/main.ts";
 
@@ -194,4 +194,15 @@ test("facts: with work bundling on, a stash and side branches are work the bundl
   } finally {
     await r.cleanup();
   }
+});
+
+test("warmPoolHasRoom: a pool member is built only at or above retention's free-space target", () => {
+  const GIB = 1024 ** 3;
+  const workstation = { minFreePercent: 5, minFreeBytes: 20 * GIB };
+  assert.equal(warmPoolHasRoom({ totalBytes: 1000 * GIB, freeBytes: 500 * GIB }, workstation), true);
+  assert.equal(warmPoolHasRoom({ totalBytes: 1000 * GIB, freeBytes: 55 * GIB }, workstation), false, "floor 50 GiB + band 12.5 GiB");
+  assert.equal(warmPoolHasRoom({ totalBytes: 1000 * GIB, freeBytes: 63 * GIB }, workstation), true);
+  assert.equal(warmPoolHasRoom({ totalBytes: 100 * GIB, freeBytes: 21 * GIB }, workstation), false, "floor 20 GiB + band 5 GiB");
+  assert.equal(warmPoolHasRoom({ totalBytes: 10 * GIB, freeBytes: 1 * GIB }, { minFreePercent: null, minFreeBytes: 20 * GIB }), true, "a bytes floor larger than the volume is ignored, as retention ignores it");
+  assert.equal(warmPoolHasRoom({ totalBytes: 10 * GIB, freeBytes: 0 }, { minFreePercent: null, minFreeBytes: null }), true);
 });

@@ -133,7 +133,9 @@ pre-provisioned Cells (`v2/driver-cell/src/warmPool.ts`, `poolWorker.ts`, wired 
 `CellDriver.start`). Each spawn first tries to CLAIM a member by an atomic directory rename
 (plus a checkout delta when the wanted sha differs) instead of a cold `git clone --local` +
 checkout; every spawn then tops the pool back up in a worker off the event loop. Defaulted
-OFF (`cells.warmPoolFree=0`); enable via config or `HIVE_CELL_WARMPOOL_FREE` (used for B/A/A/B).
+OFF (`cells.warmPoolFree=0`) at the time; since 2026-12-15 it is one member on every node kind,
+topped up only while the Cells volume is at retention's free-space target (see
+`docs/performance/cell-spawn-spans.md`). `HIVE_CELL_WARMPOOL_FREE` still overrides (B/A/A/B).
 
 Microbench (`scripts/perf/cell-warmpool-bench.mjs --files 3900`): claim vs cold provision,
 Studio loaded 331,932 → 85,659 us (3.9x), netcup-1 idle ext4 94,759 → 41,865 us (2.3x). The

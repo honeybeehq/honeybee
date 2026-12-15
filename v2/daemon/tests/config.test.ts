@@ -360,14 +360,16 @@ test("config.naming: an invalid naming block disables naming with a reason inste
   });
 });
 
-test("config.warmPool: off on workstations, one member on satellites; file values parse; env HIVE_CELL_WARMPOOL_FREE overrides", () => {
+test("config.warmPool: one member on every node kind; file values parse; env HIVE_CELL_WARMPOOL_FREE overrides", () => {
   withDir((dir) => {
     const bare = loadNodeConfig(dir);
-    assert.equal(bare.cellWarmPoolFree, 0);
+    assert.equal(bare.cellWarmPoolFree, 1);
     assert.equal(bare.cellWarmPoolMaxSize, 32);
 
     writeFileSync(join(dir, "config.json"), JSON.stringify({ nodeKind: "satellite" }));
     assert.equal(loadNodeConfig(dir).cellWarmPoolFree, 1);
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ nodeKind: "workstation", cells: { warmPoolFree: 0 } }));
+    assert.equal(loadNodeConfig(dir).cellWarmPoolFree, 0);
     writeFileSync(join(dir, "config.json"), JSON.stringify({ nodeKind: "satellite", cells: { sandbox: true } }));
     assert.equal(loadNodeConfig(dir).cellWarmPoolFree, 1);
     writeFileSync(join(dir, "config.json"), JSON.stringify({ nodeKind: "satellite", cells: { warmPoolFree: 0 } }));

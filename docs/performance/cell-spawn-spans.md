@@ -62,3 +62,24 @@ The numbers are pooled means of the per-run means:
 Every delta is well inside the spread between runs of the same build:
 30–40 ms on metal-3 and 15–17 ms on mini03. Adjacent A/B pairs on metal-3
 differ by at most 4 ms. There is no measurable slowdown.
+
+## Warm pool and git images (2026-12-15)
+
+Cell ledgers showed warm-pool claims only on metal-1, the one node labelled
+`nodeKind: satellite`. A node without `nodeKind` is a workstation, and the
+pool defaulted to off there. `cells.warmPoolFree` now defaults to 1 on every
+node kind, with two guards:
+
+- **Disk headroom.** The pool tops up only while the Cells volume is above the
+  start floor and at or above Cell retention's free-space target (floor plus
+  hysteresis band, from `cells.retention.minFreePercent`/`minFreeBytes`). The
+  daemon reads this from the start floor's cached sample, so there is no extra
+  `statfs`. It logs `cell.warmpool.paused reason=disk` and `cell.warmpool.room`
+  on each change.
+- **Git images only where they reflink.** Workstations built a git image on
+  the provisioning path even on ext4, where every placement then failed its
+  copy-on-write probe and fell back to a clone. Images are now used only when a
+  one-time reflink probe in the images root succeeds. The probe runs just after
+  the Cell service starts, so it never lands on a spawn.
+
+Set `cells.warmPoolFree: 0` to turn the pool off on a node.
