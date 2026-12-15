@@ -313,6 +313,7 @@ export function codexAdapter(opts: CodexAdapterOptions): HarnessAdapter {
 
   return {
     harness: "codex",
+    agentOutput: codexAgentOutput,
     // Codex has a native active-turn accept point: turn/steer with the exact
     // turn id reported by turn/started.
     acceptsMidTurn: true,
@@ -1214,3 +1215,9 @@ export const codexTranscripts: TranscriptFamily = {
   restoreProjector: (state) => isCodexCheckpointState(state) ? createCodexProjector(state) : undefined,
   repair: repairCodexLine,
 };
+
+function codexAgentOutput(line: string): boolean {
+  return line.includes('"item/agentMessage/delta"')
+    || line.includes('"item/reasoning/')
+    || (line.includes('"item/started"') && !line.includes('"userMessage"'));
+}

@@ -11,6 +11,7 @@
  * place). Keeping cell.json and every other driver artifact inside box/
  * keeps the checkout byte-clean: `git status` inside a fresh cell is empty.
  */
+import { closeSync, openSync, readSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { stateDirectory } from "../../harness/src/statePath.ts";
 
@@ -90,4 +91,23 @@ export function looksLikeCellWrapper(wrapperDir: string, entries: string[]): boo
   const name = basename(resolve(wrapperDir));
   if (!SAFE_COMPONENT.test(name)) return false;
   return entries.some((e) => CELL_SPACE_DIRECTORY.test(e));
+}
+
+/**
+ * Tracked-file count of a checkout, from the git index header ("DIRC",
+ * version, entry count). Spawn-time telemetry reads it after the Cell is
+ * ready, off the critical path; null when the index is absent or foreign.
+ */
+export function indexEntryCount(spaceDir: string): number | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(join(spaceDir, ".git", "index"), "r");
+    const header = Buffer.alloc(12);
+    if (readSync(fd, header, 0, 12, 0) !== 12 || header.toString("latin1", 0, 4) !== "DIRC") return null;
+    return header.readUInt32BE(8);
+  } catch {
+    return null;
+  } finally {
+    if (fd != null) closeSync(fd);
+  }
 }

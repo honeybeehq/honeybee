@@ -195,6 +195,8 @@ import {
   turnLines,
 } from "./render.ts";
 import { bold, cyan, dim, errorLine, red, staleBanner, tildify, yellow } from "./style.ts";
+import { parseSince, renderSpawnTimes, summarizeSpawnTimes } from "./spawnTimes.ts";
+import type { CellSpawnSpan, CellSpawnTimesResult } from "../../daemon/src/protocol.ts";
 
 export interface CliIo {
   out(line: string): void;
@@ -2902,8 +2904,29 @@ async function cmdArchive(ctx: CliContext, parsed: Parsed): Promise<number> {
 async function cmdCell(ctx: CliContext, parsed: Parsed): Promise<number> {
   const sub = parsed.positional[1];
   const needle = parsed.positional[2];
-  const usage = "usage: hive cell move <bee> --cwd <dir> | cell move-get <moveId> | cell capture <bee> --onto <branch> [--rebase] [--idempotency-key k] | cell remove <bee> [--force] [--idempotency-key k] | cell exec <cellId> -- <argv…> | cell retained-remove <cellId> [--force] | cell gc [--apply] [--measure|--no-measure] | cell evict <bee> [--force] | cell park <bee> | cell keep-remove <bee>|--all | cell work verify <bee>|--all | cell work rewrite <bee>|--all [--apply]";
+  const usage = "usage: hive cell move <bee> --cwd <dir> | cell move-get <moveId> | cell capture <bee> --onto <branch> [--rebase] [--idempotency-key k] | cell remove <bee> [--force] [--idempotency-key k] | cell exec <cellId> -- <argv…> | cell retained-remove <cellId> [--force] | cell gc [--apply] [--measure|--no-measure] | cell evict <bee> [--force] | cell park <bee> | cell keep-remove <bee>|--all | cell work verify <bee>|--all | cell work rewrite <bee>|--all [--apply] | cell spawn-times [--since 7d]";
   switch (sub) {
+    case "spawn-times": {
+      const sinceRaw = parsed.flags.get("--since") as string | undefined;
+      const sinceMs = sinceRaw === undefined ? null : parseSince(sinceRaw);
+      return withClient(ctx, async (c) => {
+        const spans: CellSpawnSpan[] = [];
+        let after = 0;
+        let machine: CellSpawnTimesResult["machine"] | null = null;
+        for (;;) {
+          const r = await c.request<CellSpawnTimesResult>("cell.spawnTimes", { after, limit: 5_000 });
+          machine = r.machine;
+          spans.push(...r.spans);
+          if (r.spans.length < 5_000) break;
+          after = r.next;
+        }
+        const cutoff = sinceMs == null ? null : Date.now() - sinceMs;
+        const kept = cutoff == null ? spans : spans.filter((span) => span.at >= cutoff);
+        const groups = summarizeSpawnTimes(kept);
+        emit(ctx, renderSpawnTimes(machine!, groups, sinceRaw === undefined ? "all recorded" : `last ${sinceRaw}`), { machine, groups, spans: kept }, false);
+        return 0;
+      });
+    }
     case "gc": {
       const apply = parsed.flags.get("--apply") === true;
       const measure = parsed.flags.get("--measure") === true ? true : parsed.flags.get("--no-measure") === true ? false : undefined;

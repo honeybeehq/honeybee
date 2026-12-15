@@ -37,6 +37,7 @@ import type {
 import type { HarnessAdapter } from "../../adapters/src/index.ts";
 import {deliveryIdOf, type ReadinessRecovery} from "../../adapters/src/types.ts";
 import { executableNotFoundDetail, type SpawnCommandResolution } from "../../core/src/executables.ts";
+import { spawnClock, type SpawnMark } from "../../core/src/spawnTiming.ts";
 import { descendantsOf, processKey, readProcessTable, workChildren, type WorkChild } from "./processTree.ts";
 import { inspectProcess, sameProcess, processDisposition, legacyProcessCandidate, ProcessIdentityUnavailableError, verifyProcessIdentity, type ProcessIdentity } from "./psutil.ts";
 import { persistentSocketDir, socketPathFits } from "../../core/src/socketPath.ts";
@@ -71,6 +72,9 @@ export interface RuntimeHostConfig {
   resolve(beeId: string, generation?: number): SpawnSpec;
   prepare?(beeId: string, generation: number, execution: ExecutionStart | null, done: (failure?: string, retryable?: boolean) => void): PreparedStart | null;
   onObserved?(event: DriverObservation): void;
+  /** Cell spawn-time span marks: clock reads only, for runtimes this host launched. */
+  onSpawnMark?(beeId: string, generation: number, mark: SpawnMark, at: number): void;
+  spawnClock?: () => number;
   extraEvidence?(live: () => LiveProcess[], clearedBeeIds: string[]): FlagEvidence[];
   sessionLogDir: string;
   sessionLogPathFor?: (beeId: string) => string | null;
@@ -140,6 +144,7 @@ export interface ObservationCursorEvidence {
 }
 
 interface Runtime {
+  spawnMarks?: { booted: boolean; output: boolean };
   deliveryProtocol?: { authenticated: boolean; supported: boolean; legacy: boolean; pending: Set<number>; replies: Map<number, DeliveryStatus> };
   authFailureSince?: number;
   authFailures?: number;
@@ -593,6 +598,7 @@ export class RuntimeHost implements RuntimeDriver {
     writeFileSync(paths.config, JSON.stringify(hostConfig));
     const launch = this.hostCommandFor(paths.config);
     if (start) this.cfg.execution!.dispatch(start);
+    this.cfg.onSpawnMark?.(beeId, generation, "launched", (this.cfg.spawnClock ?? spawnClock)());
     const child = spawn(launch.command, launch.args, {
       env: nativeNodeEnv(),
       detached: true,
@@ -636,6 +642,7 @@ export class RuntimeHost implements RuntimeDriver {
       pendingWrites: [],
       socketBroken: false,
     };
+    if (this.cfg.onSpawnMark) proc.spawnMarks = { booted: false, output: false };
     this.procs.set(beeId, proc);
     if (start) child.on("message", (value: unknown) => {
       if (!value || typeof value !== "object") return;
@@ -1180,6 +1187,7 @@ export class RuntimeHost implements RuntimeDriver {
       }
       if (p.adapter?.readyAtSpawn) {
         this.cfg.onRuntimeReady?.(p.beeId, p.agentPid);
+        this.spawnMark(p, "booted");
         this.events.push({
           beeId: p.beeId,
           generation: p.generation,
@@ -1270,6 +1278,7 @@ export class RuntimeHost implements RuntimeDriver {
       this.sessions.push({beeId: p.beeId, generation: p.generation, sessionId: result.sessionId});
     }
     if (!result.synthetic) p.realEvidence = true;
+    this.spawnMark(p, "booted");
     this.events.push({beeId: p.beeId, generation: p.generation, kind: "booted", pid: p.pid, pidStartedAt: p.pidStartedAt, synthetic: result.synthetic});
     if (result.state === "idle") this.events.push({beeId: p.beeId, generation: p.generation, kind: "turn_ended", synthetic: result.synthetic});
   }
@@ -1339,6 +1348,7 @@ export class RuntimeHost implements RuntimeDriver {
         p.pendingObservationCursor = lineEndCursor;
         continue;
       }
+      if (p.spawnMarks?.booted && !p.spawnMarks.output && spawnOutputLine(p.adapter, signals, line)) this.spawnMark(p, "output");
       const lateBoot = p.phase !== "booting" && signals.some((sig) => sig.kind === "booted");
       for (const signal of signals) {
         if (lateBoot && signal.kind === "turn_ended") continue;
@@ -1775,6 +1785,7 @@ export class RuntimeHost implements RuntimeDriver {
     if (!p.realEvidence) {
       p.realEvidence = true;
       if (p.phase !== "booting") {
+        this.spawnMark(p, "booted");
         this.events.push({
           beeId: p.beeId,
           generation: p.generation,
@@ -1799,6 +1810,7 @@ export class RuntimeHost implements RuntimeDriver {
           if (signal.harnessVersion !== undefined) p.harnessVersion = signal.harnessVersion;
         }
         if (p.phase !== "booting") return;
+        this.spawnMark(p, "booted");
         p.phase = "running";
         p.readinessRecovery = undefined;
         p.helperBaseline = this.descendantKeys(p) ?? undefined;
@@ -1891,6 +1903,13 @@ export class RuntimeHost implements RuntimeDriver {
     }
   }
 
+  private spawnMark(p: Runtime, mark: "booted" | "output"): void {
+    const marks = p.spawnMarks;
+    if (!marks || marks[mark]) return;
+    marks[mark] = true;
+    this.cfg.onSpawnMark?.(p.beeId, p.generation, mark, (this.cfg.spawnClock ?? spawnClock)());
+  }
+
   private turnEvidence(p: Runtime): TurnEvidence {
     const proven = p.turn.observedFromStart && p.adapter?.reportsTurnProgress === true;
     return {
@@ -1954,4 +1973,20 @@ export class RuntimeHost implements RuntimeDriver {
     } catch {
     }
   }
+}
+
+/**
+ * The first agent output of a spawn, after boot: provider-served progress, a
+ * completed turn (never the boot-to-ready `turn_ended` on a booting line),
+ * the adapter's own output predicate, or — for adapters whose
+ * `turn_started` is minted from agent chunks (no progress signal, no
+ * predicate) — the first turn start.
+ */
+function spawnOutputLine(adapter: HarnessAdapter, signals: readonly { kind: string; synthetic?: boolean }[], line: string): boolean {
+  if (signals.some((signal) => signal.kind === "booted")) return false;
+  for (const signal of signals) {
+    if (signal.kind === "turn_progress" || (signal.kind === "turn_ended" && signal.synthetic !== true)) return true;
+  }
+  if (adapter.agentOutput) return adapter.agentOutput(line);
+  return adapter.reportsTurnProgress !== true && signals.some((signal) => signal.kind === "turn_started");
 }

@@ -12,6 +12,7 @@ import { isProvisioned, readLedger, type CellLedger } from "./ledger.ts";
 import { isNonRetryableProvisionError } from "./partialClone.ts";
 import { provisionCell, type ProvisionedCell, type ProvisionRequest, restoreWipAfterProvision } from "./provision.ts";
 import type { WorkRestoreOutcome } from "./work.ts";
+import type { ProvisionTiming } from "../../core/src/spawnTiming.ts";
 import { describeSandboxTmpfs, SandboxTmpWatch, sandboxTmpfsCap, type SandboxTmpfsCap } from "./sandboxTmp.ts";
 import { claimFromPool, repoKeyFor } from "./warmPool.ts";
 import type { PoolWorkerResult, RefreshRequest } from "./poolWorker.ts";
@@ -79,6 +80,9 @@ export interface CellServiceConfig {
   onCellMaterialized?(beeId: string, execution?: ExecutionStart): void;
   /** A work bundle was applied to the fresh checkout (verified or not); the owner decides what happens to the bundle. */
   onCellWorkRestored?(beeId: string, outcome: WorkRestoreOutcome): void;
+  /** Spawn-time span: what the background provisioning measured, then (later, off the critical path) its tracked-file count. */
+  onProvisionTiming?(beeId: string, generation: number, timing: ProvisionTiming): void;
+  onCellFiles?(beeId: string, generation: number, files: number | null): void;
 }
 
 export interface UpstreamRefreshPolicy {
@@ -115,6 +119,7 @@ interface ProvisionWorkerResult {
   retryable?: boolean;
   wipRestore?: { restored: boolean; reason: string | null; branches?: string[] };
   workRestore?: WorkRestoreOutcome;
+  timing?: ProvisionTiming;
 }
 
 /** `removeCell` refusal: the bee still has a live runtime — stop it first. */
@@ -183,6 +188,10 @@ export class CellService {
       if (message.wipRestore) this.logWipRestore(beeId, message.wipRestore);
       if (message.workRestore) this.noteWorkRestore(beeId, message.workRestore);
       if (message.ok) {
+        if (message.timing) this.cfg.onProvisionTiming?.(beeId, generation, message.timing);
+        if (this.cfg.onCellFiles) worker.on("message", (next: { kind?: string; files?: number | null }) => {
+          if (next?.kind === "files") this.cfg.onCellFiles?.(beeId, generation, typeof next.files === "number" ? next.files : null);
+        });
         this.maintenanceWorkers.add(worker);
         this.maintenanceByRuntime.set(`${pending.beeId}:g${pending.generation}`, worker);
         worker.unref();

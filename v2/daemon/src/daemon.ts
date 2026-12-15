@@ -332,7 +332,9 @@ import {
 } from "./coldWake.ts";
 import { createStoreAutoTitleDispatcher, type AutoTitleDispatcher } from "./autoTitle.ts";
 import { TitleGeneratorService } from "./namingService.ts";
-import { TelemetryStore, formatI1Violation } from "./telemetry.ts";
+import { CELL_SPAWN_READ_MAX, TelemetryStore, formatI1Violation } from "./telemetry.ts";
+import { CellSpawnTimings, cellSpawnMachine, type FinishedCellSpawn } from "./cellSpawnTiming.ts";
+import { spawnClock } from "../../core/src/spawnTiming.ts";
 import {
   createPerformanceProfiler,
   type PerformanceProfiler,
@@ -439,6 +441,8 @@ import { BEE_IMPORT_BUNDLE_BYTES_MAX,
   type TranscriptSegmentsStatus,
   type CellExecResult,
   type CellGcResult,
+  type CellSpawnMachine,
+  type CellSpawnTimesResult,
   type CellRemoveResult,
   type CellRetainedRemoveResult,
   type ChildrenResult,
@@ -968,6 +972,8 @@ export class HiveDaemon {
   private cells: CellService | null = null;
   private core: DaemonCore | null = null;
   private telemetry: TelemetryStore | null = null;
+  private spawnTimingsState: CellSpawnTimings | undefined;
+  private spawnMachine: CellSpawnMachine | null = null;
   private rpc: RpcServer | null = null;
   private tickTimer: NodeJS.Timeout | null = null;
   private tickRequested = false;
@@ -1292,6 +1298,8 @@ export class HiveDaemon {
       log: (op: string) => this.log(op),
       onCellMaterialized: (beeId: string, execution?: ExecutionStart) => this.onCellMaterialized(beeId,execution),
       onCellWorkRestored: (beeId: string, outcome: WorkRestoreOutcome) => this.onCellWorkRestored(beeId, outcome),
+      onProvisionTiming: (beeId, generation, timing) => this.spawnTimings.provisioned(beeId, generation, timing, spawnClock()),
+      onCellFiles: (beeId, generation, files) => this.spawnTimings.files(beeId, generation, files),
       ...(this.cfg.cellRetention.fetchUpstream ? { upstreamRefresh: { root: upstreamRootFor(this.cfg.dataDir) } } : {}),
       onUpstreamRefreshed: (originRepo, result) => {
         const sync = result.sync;
@@ -1326,9 +1334,16 @@ export class HiveDaemon {
       },
       socketDir: this.runnerSocketDir,
       resolve: (beeId: string, generation?: number) => this.resolveSpawnSpec(beeId, generation),
-      prepare: (beeId: string, generation: number, execution: ExecutionStart | null, done: (failure?: string) => void) =>
-        store.getBee(beeId)?.substrate === "cell" ? cells.prepare(beeId, generation, execution, done) : null,
-      onObserved: (event) => cells.observed(event),
+      prepare: (beeId: string, generation: number, execution: ExecutionStart | null, done: (failure?: string) => void) => {
+        if (store.getBee(beeId)?.substrate !== "cell") return null;
+        this.spawnTimings.started(beeId, generation, spawnClock());
+        return cells.prepare(beeId, generation, execution, done);
+      },
+      onObserved: (event) => {
+        cells.observed(event);
+        this.spawnTimings.observed(event);
+      },
+      onSpawnMark: (beeId, generation, mark, at) => this.spawnTimings.mark(beeId, generation, mark, at),
       extraEvidence: (live, cleared) => cells.evidence(live, cleared),
     });
     this.driver = driver;
@@ -2556,6 +2571,47 @@ export class HiveDaemon {
     }
   }
 
+  private get spawnTimings(): CellSpawnTimings {
+    return this.spawnTimingsState ??= new CellSpawnTimings((span) => this.recordCellSpawn(span));
+  }
+
+  private calledSpawn(params: Record<string, unknown>): Record<string, unknown> {
+    this.spawnTimings.called(params, spawnClock());
+    return params;
+  }
+
+  /** A finished Cell spawn span: resolved and written after this event-loop turn, into telemetry.sqlite3. */
+  private recordCellSpawn(span: FinishedCellSpawn): void {
+    setImmediate(() => {
+      const store = this.store;
+      const telemetry = this.telemetry;
+      if (!store || !telemetry || this.stopping) return;
+      try {
+        const bee = store.getBee(span.beeId);
+        const cell = bee?.cellId ? store.getCell(bee.cellId) : null;
+        const harness = bee ? this.cfg.agents[bee.agent]?.adapter ?? bee.agent : "unknown";
+        const repoKey = cell ? createHash("sha256").update(cell.originRepo).digest("hex").slice(0, 16) : null;
+        telemetry.recordCellSpawn({ ...span, harness, repoKey });
+        const ms = span.ms;
+        this.log(`cell.spawn.span bee=${span.beeId} gen=${span.generation} outcome=${span.outcome} pool=${span.poolHit ? "hit" : "miss"} copy=${span.copyMode ?? "-"} image=${span.gitImage} files=${span.fileCount ?? "-"} call=${ms.spawnCall ?? "-"} plan=${ms.cellPlan ?? "-"} queue=${ms.queueWait ?? "-"} provision=${ms.provision ?? "-"} checkout=${ms.checkout ?? "-"} env=${ms.envHooks ?? "-"} boot=${ms.agentBoot ?? "-"} output=${ms.firstOutput ?? "-"} ready=${ms.ready ?? "-"} total=${ms.total ?? "-"}`);
+      } catch (err) {
+        this.log(`cell.spawn.span_failed bee=${span.beeId} ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+  }
+
+  private rpcCellSpawnTimes(params: Record<string, unknown>): CellSpawnTimesResult {
+    const after = params.after === undefined ? 0 : params.after;
+    const limit = params.limit === undefined ? 1_000 : params.limit;
+    if (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0) throw new RpcError("invalid_request", "after must be a non-negative integer");
+    if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > CELL_SPAWN_READ_MAX) throw new RpcError("invalid_request", `limit must be an integer 1..${CELL_SPAWN_READ_MAX}`);
+    const telemetry = this.telemetry;
+    if (!telemetry) throw new RpcError("node_stopped", "daemon is shutting down");
+    this.spawnMachine ??= cellSpawnMachine(this.cfg.cellsRoot, this.cfg.nodeKind);
+    const spans = telemetry.listCellSpawns(after, limit);
+    return { machine: this.spawnMachine, spans, next: spans.length > 0 ? spans[spans.length - 1]!.id : after };
+  }
+
   private recordI1(v: I1ViolationEvent): void {
     const ops = this.opLog.slice(-OP_LOG_TAIL);
     const fresh = this.telemetry?.recordI1(v, ops) ?? false;
@@ -2712,7 +2768,7 @@ export class HiveDaemon {
         if (params.kind !== undefined) throw new RpcError("invalid_request", "spawn: kind is set by champion.start, never by the caller");
         this.assertApiaryTagWriter(verb, params);
         // The start command is due now; do not wait out the tick cadence.
-        return this.releasingRefusedClaim(() => this.rpcSpawnEffect(this.authenticatedSpawnParams(params, conn))).then((result) => { this.requestTick(); return result; });
+        return this.releasingRefusedClaim(() => this.rpcSpawnEffect(this.calledSpawn(this.authenticatedSpawnParams(params, conn)))).then((result) => { this.requestTick(); return result; });
       case "quota.recovery.wait": {
         const id = this.param(params, "quotaRecoveryId");
         const row = this.mustStore().getQuotaRecovery(id);
@@ -3107,6 +3163,8 @@ export class HiveDaemon {
         return params.all === true ? this.rpcCellWorkVerifyAll() : this.rpcCellWorkVerify(params);
       case "cell.work.rewrite":
         return this.rpcCellWorkRewrite(params);
+      case "cell.spawnTimes":
+        return this.rpcCellSpawnTimes(params);
       case "bee.rename":
         return this.withIdempotency(verb, params, () => this.rpcRename(params));
       case "bee.tag":
@@ -3727,6 +3785,7 @@ export class HiveDaemon {
     }
     const embedded = this.embeddedSpawnAccount(rawAgent, params.account !== undefined);
     const normalizedParams = embedded.agent === rawAgent ? params : { ...params, agent: embedded.agent };
+    this.spawnTimings.carry(params, normalizedParams);
     const agent = embedded.agent;
     const request = embedded.account ?? this.accountParam(params);
     const claim = this.allocationClaimParam(normalizedParams);
@@ -4522,6 +4581,7 @@ export class HiveDaemon {
     // ledger is written in the same call, AFTER the row exists (createBee
     // is the id/name gate) and before the spawn command is enqueued —
     // inside the idempotency transaction, so a failure here leaves no bee.
+    const planAt = spawnClock();
     const cell = substrate === "cell" ? this.planCell(id, name, this.cellParam(params)) : null;
     if (execution) store.checkSpawnPreparation(execution, "create_bee");
     const { bee: created } = store.createBee({
@@ -4566,7 +4626,9 @@ export class HiveDaemon {
       });
       this.log(`cell.reserve bee=${id} origin=${cell.reserve.originRepo} sha=${cell.reserve.sha} base=${cell.base.source}${cell.base.upstreamSha ? ` upstream=${cell.base.upstreamSha}` : ""} space=${cell.spaceDir}`);
     }
+    const planEnd = spawnClock();
     const cmd = store.enqueueCommand("spawn", id, {}, key == null ? {} : { idempotencyKey: key });
+    if (cell) this.spawnTimings.enqueued(params, id, spawnClock(), planEnd - planAt, typeof params.prompt === "string" && params.prompt.length > 0);
     const prompt = params.prompt === undefined || params.prompt === null
       ? null
       : this.param(params, "prompt");

@@ -148,6 +148,13 @@ export interface HarnessAdapter {
    */
   readonly reportsTurnProgress?: boolean;
   /**
+   * Spawn-time telemetry only: whether a raw stream line is the agent's own
+   * output (model text, reasoning, a tool call). Consulted until the first
+   * hit per runtime; never drives state. Adapters without it fall back to
+   * `turn_progress` / a completed turn / a chunk-minted `turn_started`.
+   */
+  agentOutput?(line: string): boolean;
+  /**
    * Whether the runtime is deliverable the moment it is spawned. claude's
    * stream-json mode emits NOTHING (not even init) until the first user
    * message arrives on stdin — waiting for a booted line deadlocks (found by

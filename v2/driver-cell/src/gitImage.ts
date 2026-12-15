@@ -34,6 +34,7 @@ import {
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { cowCopy, cowPlatform, probeCow, type CowPlatform } from "./cow.ts";
 import { adoptOriginRemote, git, gitEnv, hasCommit, tryGit } from "./git.ts";
+import { spawnClock } from "../../core/src/spawnTiming.ts";
 
 export const CELL_GIT_IMAGE_VERSION = 1 as const;
 const IMAGE_LOCK_STALE_MS = 30 * 60 * 1_000;
@@ -54,6 +55,8 @@ export interface GitImagePointer {
 export interface GitImagePlacement {
   repoKey: string;
   generation: string;
+  /** Spawn-time span: milliseconds spent placing the pack set into the Cell (init, CoW copy, configure, verify). */
+  copyMs?: number;
 }
 
 export type GitImageRefreshResult =
@@ -250,6 +253,7 @@ export function tryMaterializeGitImage(
   const imageRepo = imageGitDir(imagesRoot, image);
   if (!hasCommit(imageRepo, sha) || !probeCow(imageRepo, boxDir, platform)) return null;
 
+  const copyStartedAt = spawnClock();
   try {
     rmSync(spaceDir, { recursive: true, force: true });
     const initArgs = ["init"];
@@ -267,7 +271,7 @@ export function tryMaterializeGitImage(
       rmSync(spaceDir, { recursive: true, force: true });
       return null;
     }
-    return { repoKey: image.repoKey, generation: image.generation };
+    return { repoKey: image.repoKey, generation: image.generation, copyMs: spawnClock() - copyStartedAt };
   } catch {
     rmSync(spaceDir, { recursive: true, force: true });
     return null;

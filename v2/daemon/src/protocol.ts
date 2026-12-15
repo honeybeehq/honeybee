@@ -262,6 +262,12 @@ export const DAEMON_CAPABILITIES = [
   "bee.handoff.options.v1",
   "bee.reconfigure.force.v1",
   /**
+   * 2026-12-15 (no core schema change): `cell.spawnTimes` reads per-phase Cell
+   * spawn spans from the daemon's telemetry database, with this node's
+   * machine class. See `CellSpawnTimesResult`.
+   */
+  "cell.spawn_times.v1",
+  /**
    * v24 (2026-09-16): durable per-bee action queue — `action.*` verbs, the
    * `actions` + `actionQueues` snapshot tables and their `action.put` /
    * `action_queue.put` deltas, the authenticated `action.report` path and
@@ -810,6 +816,7 @@ export const RPC_VERBS = [
   "cell.keep.remove",
   "cell.work.verify",
   "cell.work.rewrite",
+  "cell.spawnTimes",
   // v23: durable session handoff (same-family reset / cross-family change).
   "bee.handoff",
   "bee.handoff.get",
@@ -3079,6 +3086,67 @@ export interface CellGcTrimOutcome {
   paths: string[];
   skipped: Array<{ path: string; why: string }>;
   bytes: number | null;
+}
+
+export type CellSpawnSpanOutcome = "output" | "ready" | "failed";
+
+/**
+ * Integer milliseconds per phase; null when the phase did not happen. Top
+ * level adds up: spawnCall + queueWait + provision + envHooks + agentBoot =
+ * ready; ready + firstOutput = total. The provisioning subphases (poolClaim …
+ * restore) plus provisionOther add up to provision; cellPlan is inside
+ * spawnCall.
+ */
+export interface CellSpawnSpanMs {
+  spawnCall: number | null;
+  cellPlan: number | null;
+  queueWait: number | null;
+  provision: number | null;
+  poolClaim: number | null;
+  gitImage: number | null;
+  packCopy: number | null;
+  hygiene: number | null;
+  checkout: number | null;
+  warm: number | null;
+  restore: number | null;
+  provisionOther: number | null;
+  envHooks: number | null;
+  agentBoot: number | null;
+  firstOutput: number | null;
+  ready: number | null;
+  total: number | null;
+}
+
+export interface CellSpawnSpan {
+  id: number;
+  at: number;
+  beeId: string;
+  generation: number;
+  harness: string;
+  repoKey: string | null;
+  outcome: CellSpawnSpanOutcome;
+  poolHit: boolean;
+  copyKind: "cow" | "cold" | null;
+  copyMode: "image-cow" | "cow" | "clone" | null;
+  gitImage: "hit" | "miss" | "refresh" | "off";
+  fileCount: number | null;
+  fileBucket: "lt1k" | "1k_5k" | "5k_20k" | "20k_100k" | "ge100k" | null;
+  ms: CellSpawnSpanMs;
+}
+
+export interface CellSpawnMachine {
+  os: string;
+  arch: string;
+  fs: string | null;
+  cpus: number;
+  memoryGb: number;
+  nodeKind: "workstation" | "satellite" | "cloud";
+}
+
+export interface CellSpawnTimesResult {
+  machine: CellSpawnMachine;
+  spans: CellSpawnSpan[];
+  next: number;
 }
 
 export interface CellGcResult {

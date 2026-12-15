@@ -81,6 +81,7 @@ export const RPC_ACCESS = {
   "cell.keep.remove": "mutate",
   "cell.work.verify": "read",
   "cell.work.rewrite": "mutate",
+  "cell.spawnTimes": "read",
   "bee.handoff": "mutate",
   "bee.handoff.get": "read",
   "bee.rename": "mutate",

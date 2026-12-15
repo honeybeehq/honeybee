@@ -33,6 +33,7 @@ import { availableParallelism } from "node:os";
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
 import { cowCopy, cowPlatform, probeCow, type CowPlatform } from "./cow.ts";
+import { spawnClock, type GitImageOutcome, type ProvisionTiming } from "../../core/src/spawnTiming.ts";
 import { adoptOriginRemote, git } from "./git.ts";
 import { assertCloneFallbackHasCommitObjects, assertSourceHasCommitObjects } from "./partialClone.ts";
 import {
@@ -82,10 +83,27 @@ export interface ProvisionedCell {
   replayed: boolean;
   wipRestore?: { restored: boolean; reason: string | null; branches?: string[] };
   workRestore?: WorkRestoreOutcome;
+  /** Spawn-time span of this provisioning (clock reads only). */
+  timing?: ProvisionTiming;
 }
 
 export function restoreWipAfterProvision(cell: ProvisionedCell, req: ProvisionRequest): ProvisionedCell {
-  return restoreWorkAfterProvision(restoreWipRefAfterProvision(cell, req), req);
+  if ((!req.restoreWip || cell.replayed) && !req.restoreWork) return cell;
+  const startedAt = spawnClock();
+  const restored = restoreWorkAfterProvision(restoreWipRefAfterProvision(cell, req), req);
+  if (restored.timing) restored.timing = { ...restored.timing, ms: { ...restored.timing.ms, restore: spawnClock() - startedAt } };
+  return restored;
+}
+
+export function emptyProvisionTiming(overrides: Partial<Omit<ProvisionTiming, "ms">> = {}): ProvisionTiming {
+  return {
+    poolHit: false,
+    copyMode: null,
+    gitImage: "off",
+    replayed: false,
+    ...overrides,
+    ms: { poolClaim: null, gitImage: null, packCopy: null, hygiene: null, checkout: null, warm: null, restore: null },
+  };
 }
 
 function restoreWipRefAfterProvision(cell: ProvisionedCell, req: ProvisionRequest): ProvisionedCell {
@@ -161,7 +179,7 @@ function materializeProvisionGitImage(
     gitImageBusyWaitMs: number;
     now: () => number;
   },
-): GitImagePlacement | null {
+): { placement: GitImagePlacement | null; outcome: GitImageOutcome } {
   const materialize = (): GitImagePlacement | null => tryMaterializeGitImage(
     cfg.gitImagesRoot,
     req.originRepo,
@@ -173,7 +191,7 @@ function materializeProvisionGitImage(
   );
 
   const current = materialize();
-  if (current != null) return current;
+  if (current != null) return { placement: current, outcome: "hit" };
 
   const deadline = performance.now() + cfg.gitImageBusyWaitMs;
   for (;;) {
@@ -184,19 +202,22 @@ function materializeProvisionGitImage(
         now: cfg.now,
       });
     } catch {
-      return null;
+      return { placement: null, outcome: "miss" };
     }
 
-    if (refresh.status !== "busy") return materialize();
+    if (refresh.status !== "busy") {
+      const placed = materialize();
+      return { placement: placed, outcome: placed == null ? "miss" : "refresh" };
+    }
 
     const remaining = deadline - performance.now();
-    if (remaining <= 0) return null;
+    if (remaining <= 0) return { placement: null, outcome: "miss" };
     sleepSync(Math.min(GIT_IMAGE_BUSY_POLL_MS, remaining));
 
     // Avoid acquiring the lock when the concurrent worker just published the
     // exact requested graph; otherwise loop and extend whatever it published.
     const published = materialize();
-    if (published != null) return published;
+    if (published != null) return { placement: published, outcome: "refresh" };
   }
 }
 
@@ -372,9 +393,11 @@ function runProvisionOperation(
       sha: ledger.sha,
       originRepo: ledger.origin,
       replayed: true,
+      timing: emptyProvisionTiming({ copyMode: ledger.copy_mode ?? null, replayed: true }),
     };
   }
 
+  const timing = emptyProvisionTiming();
   const op = operationOf(ledger, opId, cfg.now());
   const save = (): void => writeLedger(paths.ledgerPath, ledger);
   save();
@@ -392,15 +415,24 @@ function runProvisionOperation(
     rmSync(paths.spaceDir, { recursive: true, force: true });
     let mode: CopyMode = "clone";
     let image: { repoKey: string; generation: string } | undefined;
+    const placeStartedAt = spawnClock();
     if (cfg.useGitImages && !cfg.disableCow && cfg.platform != null) {
-      image = materializeProvisionGitImage(paths, req, {
+      const placed = materializeProvisionGitImage(paths, req, {
         platform: cfg.platform,
         gitImagesRoot: cfg.gitImagesRoot,
         gitImageBusyWaitMs: cfg.gitImageBusyWaitMs,
         now: cfg.now,
-      }) ?? undefined;
-      if (image != null) mode = "image-cow";
+      });
+      if (placed.placement != null) {
+        const { copyMs, ...placement } = placed.placement;
+        image = placement;
+        timing.ms.packCopy = copyMs ?? null;
+        mode = "image-cow";
+      }
+      timing.gitImage = placed.outcome;
     }
+    const imageEndedAt = spawnClock();
+    if (timing.gitImage !== "off") timing.ms.gitImage = imageEndedAt - placeStartedAt - (timing.ms.packCopy ?? 0);
     if (mode === "clone" && !cfg.disableCow && cfg.platform != null && probeCow(originGitDir, paths.boxDir, cfg.platform)) {
       mkdirSync(paths.spaceDir, { recursive: true });
       if (cowCopy(cfg.platform, originGitDir, join(paths.spaceDir, ".git"), { recursive: true })) {
@@ -416,13 +448,16 @@ function runProvisionOperation(
       git(paths.boxDir, ["clone", "--local", "--no-checkout", req.originRepo, paths.spaceDir]);
       adoptOriginRemote(req.originRepo, paths.spaceDir, { trackingRefs: true });
     }
+    if (mode !== "image-cow") timing.ms.packCopy = spawnClock() - imageEndedAt;
     op.steps.git_placed = { mode, at: cfg.now(), ...(image == null ? {} : { image }) };
     ledger.copy_mode = mode;
     save();
   }
 
   // ---- hygiene: CoW copies carry the user's live .git state -------------
+  timing.copyMode = op.steps.git_placed.mode;
   if (op.steps.hygiene == null) {
+    const hygieneStartedAt = spawnClock();
     if (op.steps.git_placed.mode === "cow") {
       mkdirSync(paths.emptyHooksDir, { recursive: true });
       const gitDir = join(paths.spaceDir, ".git");
@@ -430,6 +465,7 @@ function runProvisionOperation(
       git(paths.spaceDir, ["config", "core.hooksPath", paths.emptyHooksDir]);
       git(paths.spaceDir, ["config", "core.fsmonitor", "false"]);
     }
+    timing.ms.hygiene = spawnClock() - hygieneStartedAt;
     op.steps.hygiene = { at: cfg.now() };
     save();
   }
@@ -438,13 +474,16 @@ function runProvisionOperation(
   if (op.steps.checkout == null) {
     // --force: a CoW-copied index describes the origin's working tree, not
     // this empty space; force makes checkout write every tracked file.
+    const checkoutStartedAt = spawnClock();
     git(paths.spaceDir, [...PARALLEL_CHECKOUT_CONFIG, "checkout", "--force", "--detach", "--no-recurse-submodules", req.sha]);
+    timing.ms.checkout = spawnClock() - checkoutStartedAt;
     op.steps.checkout = { sha: req.sha, at: cfg.now() };
     save();
   }
 
   // ---- warm artifacts (A5: CoW-only, opt-in, default off) ---------------
   if (op.steps.warm == null) {
+    const warmStartedAt = spawnClock();
     const wanted = (req.warmArtifacts ?? []).filter((d) => d.length > 0);
     let record: WarmRecord;
     if (wanted.length === 0) {
@@ -465,6 +504,7 @@ function runProvisionOperation(
       }
       record = { mode: "cow", dirs: copied };
     }
+    timing.ms.warm = spawnClock() - warmStartedAt;
     op.steps.warm = { ...record, at: cfg.now() };
     save();
   }
@@ -479,5 +519,6 @@ function runProvisionOperation(
     sha: req.sha,
     originRepo: req.originRepo,
     replayed: false,
+    timing,
   };
 }
