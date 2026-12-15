@@ -1709,6 +1709,7 @@ export class HiveDaemon {
       account.harness,
       account.homePath,
       bee.cwd,
+      account.harness === "claude" ? this.accounts?.claudeKeychainEpoch(account) ?? 0 : 0,
     ]);
   }
 
@@ -3107,7 +3108,8 @@ export class HiveDaemon {
         if (attestation === undefined) return this.rpcBeeReconfigure(params, conn);
         const beeId = this.requireBee(params);
         return this.inClaudeConnectorsOrder(beeId, async () => {
-          if (!attestation) return this.rpcBeeReconfigure(params, conn);
+          const key = this.idempotencyKeyOf(params);
+          if (!attestation || (key != null && this.mustStore().lookupRpcResult(key))) return this.rpcBeeReconfigure(params, conn);
           const before = this.claudeConnectorsAttestable(beeId);
           await this.verifyClaudeLoginOf(before.account);
           const after = this.claudeConnectorsAttestable(beeId);
@@ -3299,12 +3301,8 @@ export class HiveDaemon {
         return this.withIdempotency(verb, params, () =>
           this.rpcEnqueue("delete", this.param(params, "beeId"), {}, params),
         );
-      case "view": {
-        const beeId = this.param(params, "beeId");
-        const account = this.claudeConnectorsEvidenceAccount(beeId);
-        if (!account) return this.viewOf(this.mustStore(), beeId);
-        return this.accounts!.refreshClaudeEffectiveCredential(account).then(() => this.viewOf(this.mustStore(), beeId));
-      }
+      case "view":
+        return this.viewWithFreshClaudeEvidence(this.param(params, "beeId"));
       case "list":
         if (conn.confinement === "confined") {
           const owner = peerOwner(conn);
@@ -6641,8 +6639,7 @@ export class HiveDaemon {
   /** What the next launch decides, projected onto an admitted handoff's target until it switches. */
   private nextClaudeAiConnectors(bee: BeeRow): ClaudeAiConnectorsDecision {
     const store = this.mustStore();
-    const handoff = bee.activeHandoffId ? store.getBeeHandoff(bee.activeHandoffId) : null;
-    const preSwitch = handoff && handoff.targetGeneration === null && (handoff.phase === "stopping" || handoff.phase === "summarizing") ? handoff : null;
+    const preSwitch = this.preSwitchHandoff(bee);
     const next: BeeRow = preSwitch ? { ...bee, agent: preSwitch.to.agent, args: preSwitch.to.args, account: preSwitch.to.account, env: preSwitch.targetEnv } : bee;
     const grant = preSwitch ? store.claudeConnectorsGrantAfterHandoff(preSwitch.id) : undefined;
     const spec = this.cfg.agents[next.agent];
@@ -6722,13 +6719,40 @@ export class HiveDaemon {
     return { account: bee.account, handoffs: store.latestHandoffOf(beeId)?.id ?? "" };
   }
 
-  /** The local Claude account whose effective credential a granted bee's view depends on. */
-  private claudeConnectorsEvidenceAccount(beeId: string): AccountRow | null {
+  /** The admitted handoff whose target the next launch takes, until it switches. */
+  private preSwitchHandoff(bee: BeeRow): BeeHandoffRow | null {
+    const handoff = bee.activeHandoffId ? this.mustStore().getBeeHandoff(bee.activeHandoffId) : null;
+    return handoff && handoff.targetGeneration === null && (handoff.phase === "stopping" || handoff.phase === "summarizing") ? handoff : null;
+  }
+
+  /** The local Claude account whose effective credential the next launch's decision depends on, with what it was projected from. */
+  private claudeConnectorsEvidence(beeId: string): { account: AccountRow; projection: string } | null {
     const store = this.mustStore();
     const bee = store.getBee(beeId);
-    if (!bee?.account || !this.accounts || (this.cfg.agents[bee.agent]?.adapter ?? bee.agent) !== "claude" || !store.claudeConnectorsGrant(beeId)) return null;
-    const account = store.getAccount(bee.account);
-    return account?.harness === "claude" && account.source === "local" ? account : null;
+    if (!bee || !this.accounts) return null;
+    const handoff = this.preSwitchHandoff(bee);
+    const agent = handoff ? handoff.to.agent : bee.agent;
+    const accountId = handoff ? handoff.to.account : bee.account;
+    const grant = handoff ? store.claudeConnectorsGrantAfterHandoff(handoff.id) : store.claudeConnectorsGrant(beeId);
+    if (!accountId || !grant || (this.cfg.agents[agent]?.adapter ?? agent) !== "claude") return null;
+    const account = store.getAccount(accountId);
+    if (account?.harness !== "claude" || account.source !== "local") return null;
+    return { account, projection: JSON.stringify([handoff?.id ?? null, handoff?.phase ?? null, accountId, agent]) };
+  }
+
+  /** `view` reads the credential evidence of the account the next launch uses, re-reading while the projection moves under it. */
+  private viewWithFreshClaudeEvidence(beeId: string): ReturnType<HiveDaemon["viewOf"]> | Promise<ReturnType<HiveDaemon["viewOf"]>> {
+    const first = this.claudeConnectorsEvidence(beeId);
+    if (!first) return this.viewOf(this.mustStore(), beeId);
+    return (async () => {
+      let evidence: { account: AccountRow; projection: string } | null = first;
+      for (let attempt = 0; evidence && attempt < 3; attempt += 1) {
+        await this.accounts!.refreshClaudeEffectiveCredential(evidence.account);
+        const after = this.claudeConnectorsEvidence(beeId);
+        evidence = after && after.projection !== evidence.projection ? after : null;
+      }
+      return this.viewOf(this.mustStore(), beeId);
+    })();
   }
 
   /** One bee's attestation changes commit in arrival order, so a slow verification never lands after a later revocation. */

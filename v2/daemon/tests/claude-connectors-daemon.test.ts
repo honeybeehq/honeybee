@@ -58,14 +58,19 @@ async function rig(opts: { platform?: "linux" | "darwin" } = {}) {
   const credential = (token: string) => JSON.stringify({ claudeAiOauth: { accessToken: token, refreshToken: `${token}-refresh`, expiresAt: 4102444800000 } });
   const keychain = new Map<string, string>();
   const providerGate: { wait: Promise<void> | null } = { wait: null };
-  const keychainGate: { wait: Promise<void> | null } = { wait: null };
+  const keychainGate: { wait: Promise<void> | null; readback: Promise<void> | null } = { wait: null, readback: null };
   let keychainUnavailable = false;
   internal.accounts = new AccountsService({
     store, cfg, log: () => {}, platform: opts.platform ?? "linux", env: { HOME: machine }, home: machine,
     fetchers: { claudeIdentity: async (token) => { if (providerGate.wait) await providerGate.wait; return provider.get(token) ?? null; } },
     keychainStateReader: async (home) => keychainUnavailable ? { status: "unavailable" } : keychain.has(home) ? { status: "present", raw: keychain.get(home)! } : { status: "absent" },
     keychainReader: async () => null, keychainRemover: async () => false,
-    keychainWriter: async (home, raw) => { if (keychainGate.wait) await keychainGate.wait; keychain.set(home, raw); return true; },
+    keychainWriter: async (home, raw) => {
+      if (keychainGate.wait) await keychainGate.wait;
+      keychain.set(home, raw);
+      if (keychainGate.readback) await keychainGate.readback;
+      return true;
+    },
     gatewayMcpSeeder: async () => ({ status: "seeded", written: [] }),
   });
   const login = (id: string, accountUuid: string, token = `token-${id}-${accountUuid}`) => {
@@ -676,5 +681,69 @@ test("round 4 #3: view re-reads the Keychain instead of trusting a stale read", 
     for (let read = 0; read < 2; read++) {
       assert.deepEqual(await r.view(bee), { allowed: false, reason: "off_unattested", pending: true }, "a Keychain-only switch shows on the next view");
     }
+  } finally { r.close(); }
+});
+
+test("round 5 #1: nothing read while Honeybee is writing the Keychain is believed", async () => {
+  const r = await rig({ platform: "darwin" });
+  try {
+    const home = join(r.homes, "claude-me");
+    r.provider.set("keychain-a", { accountUuid: "uuid-claude-me", organizationUuid: "org-1" });
+    r.keychain.set(home, r.credential("keychain-a"));
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    r.stop(bee);
+    r.provider.set("keychain-b", { accountUuid: "uuid-b", organizationUuid: "org-1" });
+    const land = gate();
+    const readback = gate();
+    r.keychainGate.wait = land.wait;
+    r.keychainGate.readback = readback.wait;
+    const account = r.store.getAccount("claude-me")!;
+    const write = r.internal.accounts.writeClaudeKeychain(account, r.credential("keychain-b"));
+    const refresh = r.internal.accounts.refreshClaudeEffectiveCredential(account);
+    await tick();
+    assert.equal(r.env(bee), "false", "a read made while the write is in flight is not evidence");
+    r.keychainGate.wait = null;
+    land.release();
+    await tick();
+    assert.equal(r.keychain.get(home), r.credential("keychain-b"));
+    assert.equal(r.env(bee), "false", "the Keychain holds B but the write's readback is pending");
+    r.keychainGate.readback = null;
+    readback.release();
+    await write;
+    await refresh;
+    assert.equal(await r.launch(bee), "false", "fresh evidence after the write names B, not the pinned A");
+  } finally { r.close(); }
+});
+
+test("round 5 #2: a queued handoff's view reads the target account's Keychain", async () => {
+  const r = await rig({ platform: "darwin" });
+  try {
+    const target = join(r.homes, "claude-other");
+    r.provider.set("other-a", { accountUuid: "uuid-claude-other", organizationUuid: "org-1" });
+    r.keychain.set(target, r.credential("other-a"));
+    await r.verify("claude-other");
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    await r.call("bee.handoff", { beeId: bee, idempotencyKey: "h-target", expected: { generation: 1 }, target: { agent: "claude", account: "claude-other" }, claudeConnectorsAttestation: champion }, kernel);
+    assert.deepEqual(await r.view(bee), { allowed: true, reason: "allowed", pending: false });
+    r.keychain.set(target, r.credential("other-b"));
+    for (let read = 0; read < 2; read++) {
+      assert.deepEqual(await r.view(bee), { allowed: false, reason: "off_unattested", pending: true }, "the target's Keychain-only switch shows");
+    }
+  } finally { r.close(); }
+});
+
+test("round 5 #3: a keyed re-attestation replays its receipt during a handoff", async () => {
+  const r = await rig();
+  try {
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    const first = await r.call<{ outcome: string }>("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: { ...champion, homeEpoch: "home-2" }, idempotencyKey: "re-attest-1" }, kernel);
+    await r.call("bee.handoff", { beeId: bee, idempotencyKey: "h-replay", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" } }, kernel);
+    const replay = await r.call<{ outcome: string; deduped?: boolean }>("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: { ...champion, homeEpoch: "home-2" }, idempotencyKey: "re-attest-1" }, kernel);
+    assert.equal(replay.deduped, true);
+    assert.equal(replay.outcome, first.outcome);
+    await assert.rejects(async () => r.call("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: champion, idempotencyKey: "re-attest-2" }, kernel), code("handoff_in_progress"), "a new keyed request still meets the guard");
   } finally { r.close(); }
 });

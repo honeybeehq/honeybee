@@ -1091,10 +1091,7 @@ export class AccountsService {
     this.home = opts.home ?? homedir();
     this.keychainReader = opts.keychainReader ?? readClaudeKeychain;
     const keychainWriter = opts.keychainWriter ?? writeClaudeKeychainEntry;
-    this.keychainWriter = (homePath, credentials) => {
-      this.invalidateClaudeKeychain(homePath);
-      return keychainWriter(homePath, credentials).finally(() => this.invalidateClaudeKeychain(homePath));
-    };
+    this.keychainWriter = (homePath, credentials) => this.mutatingClaudeKeychain(homePath, () => keychainWriter(homePath, credentials));
     this.cursorAuthReader = opts.cursorAuthReader ?? readCursorLiveAuth;
     this.fetchers = {
       claudeUsage: opts.fetchers?.claudeUsage ?? defaultClaudeUsage(this.cfg.accounts.limitsFetchTimeoutMs),
@@ -1136,10 +1133,7 @@ export class AccountsService {
       assertHome: home => { if (claudeKeychainService(home) === "Claude Code-credentials" || existsSync(home) && existsSync(resolve(homedir(), ".claude")) && realpathSync(home) === realpathSync(resolve(homedir(), ".claude"))) throw new RpcError("account_lease_conflict", "Native backup and lease operations require a per-home Keychain item; the default/global item is excluded."); },
       read: centralKeychainReader,
       publish: (account, raw, state) => this.publishClaudeMaterial(account, JSON.parse(raw) as Record<string, unknown>, state),
-      remove: (homePath, ...rest) => {
-        this.invalidateClaudeKeychain(homePath);
-        return (opts.keychainRemover ?? removeClaudeKeychainEntry)(homePath, ...rest).finally(() => this.invalidateClaudeKeychain(homePath));
-      },
+      remove: (homePath, ...rest) => this.mutatingClaudeKeychain(homePath, () => (opts.keychainRemover ?? removeClaudeKeychainEntry)(homePath, ...rest)),
       matchesMaterial: (stored, installed) => {
         const actual = parseClaudeCredentials(stored);
         const expected = parseClaudeCredentials(installed);
@@ -2618,9 +2612,34 @@ export class AccountsService {
   private claudeKeychainReads = 0;
   private readonly claudeKeychainApplied = new Map<string, number>();
 
+  private readonly claudeKeychainMutations = new Map<string, Set<Promise<unknown>>>();
+
   private invalidateClaudeKeychain(homePath: string): void {
     this.claudeKeychainEpochs.set(homePath, (this.claudeKeychainEpochs.get(homePath) ?? 0) + 1);
     this.claudeKeychainSeen.set(homePath, { source: "unknown" });
+  }
+
+  /** A Keychain write or removal is in flight from its first byte to its readback: nothing read meanwhile is believed. */
+  private mutatingClaudeKeychain<T>(homePath: string, mutate: () => Promise<T>): Promise<T> {
+    this.invalidateClaudeKeychain(homePath);
+    const pending = this.claudeKeychainMutations.get(homePath) ?? new Set<Promise<unknown>>();
+    this.claudeKeychainMutations.set(homePath, pending);
+    const mutation: Promise<T> = Promise.resolve().then(mutate).finally(() => {
+      pending.delete(mutation);
+      if (pending.size === 0 && this.claudeKeychainMutations.get(homePath) === pending) this.claudeKeychainMutations.delete(homePath);
+      this.invalidateClaudeKeychain(homePath);
+    });
+    pending.add(mutation);
+    return mutation;
+  }
+
+  /** Changes whenever Honeybee starts or finishes changing this Claude home's Keychain item. */
+  claudeKeychainEpoch(account: Pick<AccountRow, "homePath">): number {
+    return this.claudeKeychainEpochs.get(account.homePath) ?? 0;
+  }
+
+  private claudeCredentialSettling(account: AccountRow): Promise<unknown>[] {
+    return [...(this.nativeKeychainSeeds.get(account.id) ?? []), ...(this.claudeKeychainMutations.get(account.homePath) ?? [])];
   }
 
   /** Re-read the credential a Claude runtime on this account reads, so synchronous checks see current evidence. */
@@ -2630,13 +2649,13 @@ export class AccountsService {
 
   /** The credential a Claude runtime on this account reads now, after any Keychain seed in flight; null when it cannot be established. */
   private async claudeEffectiveCredential(account: AccountRow): Promise<string | null> {
-    for (let seeds = this.nativeKeychainSeeds.get(account.id); seeds && seeds.size > 0; seeds = this.nativeKeychainSeeds.get(account.id)) await Promise.allSettled([...seeds]);
+    for (let settling = this.claudeCredentialSettling(account); settling.length > 0; settling = this.claudeCredentialSettling(account)) await Promise.allSettled(settling);
     if (this.platform !== "darwin") return readIfFile(join(account.homePath, ".credentials.json"));
     const home = account.homePath;
     const epoch = this.claudeKeychainEpochs.get(home) ?? 0;
     const read = ++this.claudeKeychainReads;
     const state = await this.keychainStateReader(home).catch((): KeychainState => ({ status: "unavailable" }));
-    if ((this.claudeKeychainEpochs.get(home) ?? 0) !== epoch || (this.nativeKeychainSeeds.get(account.id)?.size ?? 0) > 0) return null;
+    if ((this.claudeKeychainEpochs.get(home) ?? 0) !== epoch || this.claudeCredentialSettling(account).length > 0) return null;
     const newest = read > (this.claudeKeychainApplied.get(home) ?? 0);
     if (newest) this.claudeKeychainApplied.set(home, read);
     const seen = state.status === "present" ? { source: "keychain" as const, revision: claudeCredentialRevisionOf(state.raw) }
@@ -2648,7 +2667,7 @@ export class AccountsService {
 
   /** The revision `claudeEffectiveCredential` would read, synchronously: on macOS from the last Keychain read. */
   private claudeEffectiveRevision(account: AccountRow): string | null {
-    if ((this.nativeKeychainSeeds.get(account.id)?.size ?? 0) > 0) return null;
+    if (this.claudeCredentialSettling(account).length > 0) return null;
     const seen = this.platform === "darwin" ? this.claudeKeychainSeen.get(account.homePath) : { source: "file" as const };
     if (seen === undefined) {
       this.claudeKeychainSeen.set(account.homePath, { source: "unknown" });
