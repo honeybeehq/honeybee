@@ -3107,7 +3107,13 @@ export class HiveDaemon {
         if (attestation === undefined) return this.rpcBeeReconfigure(params, conn);
         const beeId = this.requireBee(params);
         return this.inClaudeConnectorsOrder(beeId, async () => {
-          if (attestation) await this.verifyClaudeLoginOf(this.mustStore().getBee(beeId)?.account ?? null);
+          if (!attestation) return this.rpcBeeReconfigure(params, conn);
+          const before = this.claudeConnectorsAttestable(beeId);
+          await this.verifyClaudeLoginOf(before.account);
+          const after = this.claudeConnectorsAttestable(beeId);
+          if (after.account !== before.account || after.handoffs !== before.handoffs) {
+            throw new RpcError("handoff_in_progress", `bee ${beeId} changed account or handoff while its login was verified; re-attest`);
+          }
           return this.rpcBeeReconfigure(params, conn);
         });
       }
@@ -3123,8 +3129,12 @@ export class HiveDaemon {
         // Observation drain must commit outside the admission transaction: a
         // refusal must not roll back facts already consumed from the driver.
         this.core?.observe();
+      {
         this.claudeConnectorsAttestationParam(params, "bee.handoff", conn);
-        return this.releasingRefusedClaim(() => this.rpcBeeHandoffWithAdmission(params));
+        const handoffBee = typeof params.beeId === "string" ? params.beeId : null;
+        if (handoffBee === null || !this.claudeConnectorsChanges.has(handoffBee)) return this.releasingRefusedClaim(() => this.rpcBeeHandoffWithAdmission(params));
+        return this.inClaudeConnectorsOrder(handoffBee, async () => this.releasingRefusedClaim(() => this.rpcBeeHandoffWithAdmission(params)));
+      }
       case "bee.handoff.get":
         return this.rpcBeeHandoffGet(params);
       case "action.enqueue":
@@ -3289,8 +3299,12 @@ export class HiveDaemon {
         return this.withIdempotency(verb, params, () =>
           this.rpcEnqueue("delete", this.param(params, "beeId"), {}, params),
         );
-      case "view":
-        return this.viewOf(this.mustStore(), this.param(params, "beeId"));
+      case "view": {
+        const beeId = this.param(params, "beeId");
+        const account = this.claudeConnectorsEvidenceAccount(beeId);
+        if (!account) return this.viewOf(this.mustStore(), beeId);
+        return this.accounts!.refreshClaudeEffectiveCredential(account).then(() => this.viewOf(this.mustStore(), beeId));
+      }
       case "list":
         if (conn.confinement === "confined") {
           const owner = peerOwner(conn);
@@ -6698,6 +6712,24 @@ export class HiveDaemon {
   }
 
   private readonly claudeConnectorsChanges = new Map<string, Promise<unknown>>();
+
+  /** The facts a re-attestation is verified against; refuses while a handoff is in flight, since its switch moves the account. */
+  private claudeConnectorsAttestable(beeId: string): { account: string | null; handoffs: string } {
+    const store = this.mustStore();
+    const bee = store.getBee(beeId);
+    if (!bee) throw new RpcError("bee_not_found", `bee ${beeId} not found`);
+    if (bee.activeHandoffId) throw new RpcError("handoff_in_progress", `bee ${beeId} has an in-flight handoff ${bee.activeHandoffId}; re-attest after its switch`);
+    return { account: bee.account, handoffs: store.latestHandoffOf(beeId)?.id ?? "" };
+  }
+
+  /** The local Claude account whose effective credential a granted bee's view depends on. */
+  private claudeConnectorsEvidenceAccount(beeId: string): AccountRow | null {
+    const store = this.mustStore();
+    const bee = store.getBee(beeId);
+    if (!bee?.account || !this.accounts || (this.cfg.agents[bee.agent]?.adapter ?? bee.agent) !== "claude" || !store.claudeConnectorsGrant(beeId)) return null;
+    const account = store.getAccount(bee.account);
+    return account?.harness === "claude" && account.source === "local" ? account : null;
+  }
 
   /** One bee's attestation changes commit in arrival order, so a slow verification never lands after a later revocation. */
   private inClaudeConnectorsOrder<T>(beeId: string, change: () => Promise<T>): Promise<T> {

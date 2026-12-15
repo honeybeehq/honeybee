@@ -58,12 +58,14 @@ async function rig(opts: { platform?: "linux" | "darwin" } = {}) {
   const credential = (token: string) => JSON.stringify({ claudeAiOauth: { accessToken: token, refreshToken: `${token}-refresh`, expiresAt: 4102444800000 } });
   const keychain = new Map<string, string>();
   const providerGate: { wait: Promise<void> | null } = { wait: null };
+  const keychainGate: { wait: Promise<void> | null } = { wait: null };
   let keychainUnavailable = false;
   internal.accounts = new AccountsService({
     store, cfg, log: () => {}, platform: opts.platform ?? "linux", env: { HOME: machine }, home: machine,
     fetchers: { claudeIdentity: async (token) => { if (providerGate.wait) await providerGate.wait; return provider.get(token) ?? null; } },
     keychainStateReader: async (home) => keychainUnavailable ? { status: "unavailable" } : keychain.has(home) ? { status: "present", raw: keychain.get(home)! } : { status: "absent" },
-    keychainReader: async () => null, keychainWriter: async () => false, keychainRemover: async () => false,
+    keychainReader: async () => null, keychainRemover: async () => false,
+    keychainWriter: async (home, raw) => { if (keychainGate.wait) await keychainGate.wait; keychain.set(home, raw); return true; },
     gatewayMcpSeeder: async () => ({ status: "seeded", written: [] }),
   });
   const login = (id: string, accountUuid: string, token = `token-${id}-${accountUuid}`) => {
@@ -112,7 +114,7 @@ async function rig(opts: { platform?: "linux" | "darwin" } = {}) {
     assert.equal(captured.ok, true);
   };
   const setKeychainUnavailable = (value: boolean) => { keychainUnavailable = value; };
-  return { root, cfg, homes, machine, vault, store, internal, provider, credential, keychain, providerGate, setKeychainUnavailable, call, spawn, env, launch, stop, view, login, relogin, verify, close() { store.close(); rmSync(root, { recursive: true, force: true }); } };
+  return { root, cfg, homes, machine, vault, store, internal, provider, credential, keychain, providerGate, keychainGate, setKeychainUnavailable, call, spawn, env, launch, stop, view, login, relogin, verify, close() { store.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
 test("trust matrix over the real spawn, fork and launch paths", async () => {
@@ -599,5 +601,80 @@ test("round 3 #5: a staged revocation also refuses a competing attestation", asy
     await r.call("bee.handoff", { beeId: bee, idempotencyKey: "h-revoke", expected: { generation: 1 }, target: { agent: "claude", account: "claude-me" }, claudeConnectorsAttestation: null }, kernel);
     await assert.rejects(async () => r.call("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: champion }, kernel), code("handoff_in_progress"));
     assert.deepEqual(await r.view(bee), { allowed: false, reason: "off_unattested", pending: true });
+  } finally { r.close(); }
+});
+
+const gate = () => { let release!: () => void; const wait = new Promise<void>((resolve) => { release = resolve; }); return { wait, release }; };
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("round 4 #1: a handoff cannot slip between a re-attestation's verification and its commit", async () => {
+  const r = await rig();
+  try {
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    r.login("claude-me", "uuid-claude-me", "token-rotated");
+    const provider = gate();
+    r.providerGate.wait = provider.wait;
+    const attest = Promise.resolve(r.call("bee.reconfigure", { beeId: bee, claudeConnectorsAttestation: champion }, kernel));
+    const handoff = Promise.resolve(r.call<{ id: string }>("bee.handoff", { beeId: bee, idempotencyKey: "h-race", expected: { generation: 1 }, target: { agent: "claude", account: "claude-other" }, claudeConnectorsAttestation: null }, kernel));
+    await tick();
+    const switchHandoff = () => {
+      const active = r.store.getBee(bee)!.activeHandoffId;
+      if (!active || r.store.getBeeHandoff(active)!.targetGeneration !== null) return;
+      if (r.store.currentRuntime(bee)!.state !== "stopped") r.stop(bee);
+      r.store.setBeeHandoffPhase(active, "summarizing");
+      r.store.switchBeeHandoff(active, null);
+    };
+    switchHandoff();
+    r.providerGate.wait = null;
+    provider.release();
+    await Promise.allSettled([attest, handoff]);
+    switchHandoff();
+    assert.equal(r.store.getBee(bee)!.account, "claude-other");
+    assert.equal(r.store.claudeConnectorsGrant(bee), null, "the handoff's revocation is the last word");
+    assert.equal(await r.launch(bee), "false");
+  } finally { r.close(); }
+});
+
+test("round 4 #2: verification waits for the Keychain seed of an empty-home activation", async () => {
+  const r = await rig({ platform: "darwin" });
+  try {
+    const home = join(r.homes, "claude-me");
+    r.provider.set("keychain-a", { accountUuid: "uuid-claude-me", organizationUuid: "org-1" });
+    r.keychain.set(home, r.credential("keychain-a"));
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    r.stop(bee);
+    r.provider.set("vault-b", { accountUuid: "uuid-b", organizationUuid: "org-1" });
+    writeFileSync(join(r.vault, "claude", "claude-me", ".credentials.json"), r.credential("vault-b"));
+    rmSync(home, { recursive: true, force: true });
+    const seed = gate();
+    r.keychainGate.wait = seed.wait;
+    const account = r.store.getAccount("claude-me")!;
+    await r.internal.accounts.activateForSpawn(account, { cwd: r.root });
+    assert.equal(r.env(bee), "false", "the seed is still writing the vault login into the Keychain");
+    const verified = r.internal.verifyClaudeConnectorsLogin(bee, account);
+    await tick();
+    r.keychainGate.wait = null;
+    seed.release();
+    await verified;
+    assert.equal(r.keychain.get(home), r.credential("vault-b"));
+    assert.equal(await r.launch(bee), "false", "the seeded Keychain login is B, not the pinned A");
+  } finally { r.close(); }
+});
+
+test("round 4 #3: view re-reads the Keychain instead of trusting a stale read", async () => {
+  const r = await rig({ platform: "darwin" });
+  try {
+    const home = join(r.homes, "claude-me");
+    r.provider.set("keychain-a", { accountUuid: "uuid-claude-me", organizationUuid: "org-1" });
+    r.keychain.set(home, r.credential("keychain-a"));
+    const bee = await r.spawn("champion", { claudeConnectorsAttestation: champion });
+    assert.equal(await r.launch(bee), undefined);
+    assert.deepEqual(await r.view(bee), { allowed: true, reason: "allowed", pending: false });
+    r.keychain.set(home, r.credential("keychain-b"));
+    for (let read = 0; read < 2; read++) {
+      assert.deepEqual(await r.view(bee), { allowed: false, reason: "off_unattested", pending: true }, "a Keychain-only switch shows on the next view");
+    }
   } finally { r.close(); }
 });
