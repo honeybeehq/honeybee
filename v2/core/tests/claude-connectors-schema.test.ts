@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openCoreStore, replayAudit, SCHEMA_VERSION, type AuditRow, type ClaudeConnectorsGrant } from "../src/index.ts";
+import { hashBeeHandoffRequest, openCoreStore, replayAudit, SCHEMA_VERSION, type AuditRow, type ClaudeConnectorsGrant, type CoreStore } from "../src/index.ts";
 import { MIN_READER_SCHEMA } from "../src/schema.ts";
 
 const grant = (beeId: string): ClaudeConnectorsGrant => ({ beeId, purpose: "champion", personalHome: true, homeEpoch: "h1", executor: "claude", identities: {}, attestedAt: 1 });
@@ -122,5 +122,44 @@ test("replay matches dumpState across the upgrade and older-runtime writes that 
     assert.deepEqual(replayAudit(olderRuntime), dump);
     assert.deepEqual(replayAudit(store.auditRows()), dump);
     store.close();
+  } finally { h.cleanup(); }
+});
+
+test("on open, staged grants a runtime without them left behind are reconciled before any launch", () => {
+  const h = harness();
+  try {
+    let store: CoreStore = h.open();
+    const queued = (name: string) => {
+      const { bee } = store.createBee({ name, agent: "claude", substrate: "hsr", cwd: "/tmp", sessionLogPath: `/tmp/logs/${name}.jsonl` });
+      store.updateRuntimeState(bee.id, 1, "running", { pid: 1, pidStartedAt: 1 });
+      store.setClaudeConnectorsGrant(bee.id, grant(bee.id));
+      const target = { agent: "claude", args: null, account: null };
+      const request = { beeId: bee.id, expected: { generation: 1 }, target, instruction: null, stopAt: "idle" as const };
+      const handoff = store.admitBeeHandoff({ ...request, idempotencyKey: `h-${name}`, requestHash: hashBeeHandoffRequest(request), target: { ...target, env: {} } });
+      return { beeId: bee.id, handoffId: handoff.id };
+    };
+    const switched = queued("switched");
+    store.stageClaudeConnectorsGrant(switched.handoffId, null);
+    const failed = queued("failed");
+    store.stageClaudeConnectorsGrant(failed.handoffId, null);
+    const active = queued("active");
+    store.stageClaudeConnectorsGrant(active.handoffId, grant(active.beeId));
+    store.close();
+
+    const v65 = new DatabaseSync(h.path);
+    v65.prepare("UPDATE bee_handoffs SET phase = 'complete', target_generation = 2 WHERE id = ?").run(switched.handoffId);
+    v65.prepare("UPDATE bee_handoffs SET phase = 'failed' WHERE id = ?").run(failed.handoffId);
+    v65.prepare("UPDATE bees SET active_handoff_id = NULL WHERE id IN (?, ?)").run(switched.beeId, failed.beeId);
+    v65.close();
+
+    store = h.open();
+    assert.equal(store.claudeConnectorsGrant(switched.beeId), null, "a switch made without the stage drops the stale grant until a fresh attestation");
+    assert.equal(store.claudeConnectorsGrant(failed.beeId)?.purpose, "champion", "a pre-switch failure keeps the bee's own grant");
+    assert.equal(store.claudeConnectorsGrant(active.beeId)?.purpose, "champion");
+    assert.equal(store.hasStagedClaudeConnectorsGrant(active.beeId), true, "an active unswitched handoff keeps its stage");
+    store.close();
+    const after = new DatabaseSync(h.path);
+    assert.deepEqual((after.prepare("SELECT handoff_id FROM bee_claude_connector_staged_grants").all() as Array<{ handoff_id: string }>).map((row) => row.handoff_id), [active.handoffId]);
+    after.close();
   } finally { h.cleanup(); }
 });

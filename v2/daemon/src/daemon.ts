@@ -1803,7 +1803,7 @@ export class HiveDaemon {
           ...(spec?.command ? { command: spec.command, env: { ...process.env, ...(spec.env ?? {}) } } : {}),
           ...(spec ? { launchEnv: this.runtimeEnvOf(bee, spec, "account_activation") } : {}),
         });
-      }).then(
+      }).then(() => this.verifyClaudeConnectorsLogin(beeId, account)).then(
         () => {
           if (execution && lease) { hooks.finish(execution,lease,true); hooks.check(execution,"account_activation_ready"); }
           if (this.accountActivations.get(beeId) !== state) return;
@@ -2786,10 +2786,13 @@ export class HiveDaemon {
         return this.mustStore().reserveHumanRefNamespace(this.param(params, "installationId"));
       case "spawn":
         if (params.kind !== undefined) throw new RpcError("invalid_request", "spawn: kind is set by champion.start, never by the caller");
-        this.claudeConnectorsAttestationParam(params, "spawn", conn);
+      {
+        const attestation = this.claudeConnectorsAttestationParam(params, "spawn", conn);
         this.assertApiaryTagWriter(verb, params);
+        const verified = attestation && typeof params.account === "string" ? this.verifyClaudeLoginOf(params.account) : Promise.resolve();
         // The start command is due now; do not wait out the tick cadence.
-        return this.releasingRefusedClaim(() => this.rpcSpawnEffect(this.calledSpawn(this.authenticatedSpawnParams(params, conn)))).then((result) => { this.requestTick(); return result; });
+        return verified.then(() => this.releasingRefusedClaim(() => this.rpcSpawnEffect(this.calledSpawn(this.authenticatedSpawnParams(params, conn))))).then((result) => { this.requestTick(); return result; });
+      }
       case "quota.recovery.wait": {
         const id = this.param(params, "quotaRecoveryId");
         const row = this.mustStore().getQuotaRecovery(id);
@@ -3099,17 +3102,11 @@ export class HiveDaemon {
       case "bee.reconfigure":
         // Observation drain must commit outside the idempotency transaction:
         // a refusal must not roll back facts already consumed from the driver.
-        this.core?.observe();
-        return this.withIdempotency(verb, params, () => {
-          const beeId = this.requireBee(params);
-          const force = this.optionalBool(params, "force", "bee.reconfigure");
-          const attestation = this.claudeConnectorsAttestationParam(params, "bee.reconfigure", conn);
-          const args = params.args === undefined && (force || attestation !== undefined)
-            ? this.mustStore().getBee(beeId)!.args
-            : this.argsParam(params, "bee.reconfigure", true);
-          if (attestation === undefined) return this.mustStore().reconfigureBee(beeId, args, this.envSetParam(params, "bee.reconfigure", beeId), force ? { force: true } : undefined);
-          return this.mustStore().transact(() => this.reconfigureClaudeConnectors(beeId, args, this.envSetParam(params, "bee.reconfigure", beeId), force, attestation));
-        });
+        if (this.claudeConnectorsAttestationParam(params, "bee.reconfigure", conn)) {
+          const bee = this.mustStore().getBee(this.requireBee(params));
+          return this.verifyClaudeLoginOf(bee?.account ?? null).then(() => this.rpcBeeReconfigure(params, conn));
+        }
+        return this.rpcBeeReconfigure(params, conn);
       case "cell.capture":
         return this.withIdempotency(verb, params, () => this.rpcCellCapture(params));
       case "cell.remove":
@@ -6660,6 +6657,9 @@ export class HiveDaemon {
   private reconfigureClaudeConnectors(beeId: string, args: string[] | null, env: Record<string, string> | undefined, force: boolean, attestation: ClaudeConnectorsAttestation | null) {
     const store = this.mustStore();
     const bee = store.getBee(beeId)!;
+    if (attestation !== null && store.hasStagedClaudeConnectorsGrant(beeId)) {
+      throw new RpcError("handoff_in_progress", `bee ${beeId} has an in-flight handoff ${bee.activeHandoffId ?? ""} carrying its own attestation; revoke it or wait for the switch`);
+    }
     const executor = this.cfg.agents[bee.agent]?.adapter ?? bee.agent;
     const grant = attestation === null ? null : this.claudeConnectorsGrantFor(beeId, executor, bee.account, attestation);
     const granted = store.setClaudeConnectorsGrant(beeId, grant).applied;
@@ -6668,6 +6668,35 @@ export class HiveDaemon {
     const result = store.reconfigureBee(beeId, args, env, restart ? { force: true } : undefined);
     const outcome = result.outcome === "unchanged" && granted ? { outcome: "recorded" as const, bee: result.bee } : result;
     return { ...outcome, claudeAiConnectors: this.claudeAiConnectorsView(store.getBee(beeId)!) };
+  }
+
+  private rpcBeeReconfigure(params: Record<string, unknown>, conn: RpcConn) {
+    // Observation drain must commit outside the idempotency transaction:
+    // a refusal must not roll back facts already consumed from the driver.
+    this.core?.observe();
+    return this.withIdempotency("bee.reconfigure", params, () => {
+      const beeId = this.requireBee(params);
+      const force = this.optionalBool(params, "force", "bee.reconfigure");
+      const attestation = this.claudeConnectorsAttestationParam(params, "bee.reconfigure", conn);
+      const args = params.args === undefined && (force || attestation !== undefined)
+        ? this.mustStore().getBee(beeId)!.args
+        : this.argsParam(params, "bee.reconfigure", true);
+      if (attestation === undefined) return this.mustStore().reconfigureBee(beeId, args, this.envSetParam(params, "bee.reconfigure", beeId), force ? { force: true } : undefined);
+      return this.mustStore().transact(() => this.reconfigureClaudeConnectors(beeId, args, this.envSetParam(params, "bee.reconfigure", beeId), force, attestation));
+    });
+  }
+
+  /** Before a granted Claude bee launches, verify a login whose credential changed since it was last verified. */
+  private async verifyClaudeConnectorsLogin(beeId: string, account: AccountRow): Promise<void> {
+    const bee = this.store?.getBee(beeId);
+    if (!bee || !this.accounts || (this.cfg.agents[bee.agent]?.adapter ?? bee.agent) !== "claude" || !this.mustStore().claudeConnectorsGrant(beeId)) return;
+    await this.accounts.verifyClaudeLoginIdentity(account).catch(() => null);
+  }
+
+  /** Check the login an attestation will pin against the provider before the grant is written. */
+  private async verifyClaudeLoginOf(accountId: string | null): Promise<void> {
+    const account = accountId && this.accounts ? this.mustStore().getAccount(accountId) : null;
+    if (account) await this.accounts!.verifyClaudeLoginIdentity(account);
   }
 
   private claudeConnectorsAttestationParam(params: Record<string, unknown>, verb: string, conn?: RpcConn): ClaudeConnectorsAttestation | null | undefined {

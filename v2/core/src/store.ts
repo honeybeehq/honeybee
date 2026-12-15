@@ -1133,6 +1133,12 @@ function parseClaudeConnectorsGrant(raw: unknown, beeId: string): ClaudeConnecto
   };
 }
 
+export interface AccountLoginIdentity {
+  fingerprint: string | null;
+  revision: string | null;
+  loginAt: number | null;
+}
+
 function sameClaudeConnectorsGrant(a: ClaudeConnectorsGrant, b: ClaudeConnectorsGrant): boolean {
   const pins = (grant: ClaudeConnectorsGrant) => JSON.stringify(Object.entries(grant.identities).sort(([x], [y]) => x < y ? -1 : x > y ? 1 : 0));
   return a.purpose === b.purpose && a.personalHome === b.personalHome && a.homeEpoch === b.homeEpoch && a.executor === b.executor && pins(a) === pins(b);
@@ -2598,6 +2604,7 @@ export class CoreStore {
     }
     this.db.exec(PHONE_PROVENANCE_SQL);
     this.db.exec(BEE_CLAUDE_CONNECTOR_GRANTS_SQL);
+    this.reconcileStagedClaudeConnectorsGrants();
     this.db.exec(DELIVERY_CONFIRMATION_SQL);
     this.stmt("INSERT OR IGNORE INTO meta(key,value) SELECT 'confirmation_legacy_max_message_id', CAST(COALESCE(MAX(id),0) AS TEXT) FROM mailbox").run();
     if (!this.stmt("SELECT 1 FROM meta WHERE key = 'confirmation_legacy_generations'").get()) {
@@ -8763,9 +8770,9 @@ export class CoreStore {
       this.mustGetBee(beeId);
       const before = this.claudeConnectorsGrant(beeId);
       if (grant === null) {
-        if (!this.stmt("SELECT 1 FROM bee_claude_connector_grants WHERE bee_id = ?").get(beeId)) return { applied: false };
-        this.stmt("DELETE FROM bee_claude_connector_grants WHERE bee_id = ?").run(beeId);
-        return { applied: true };
+        const staged = this.stmt("UPDATE bee_claude_connector_staged_grants SET grant_json = NULL WHERE bee_id = ? AND grant_json IS NOT NULL").run(beeId).changes > 0;
+        const held = this.stmt("DELETE FROM bee_claude_connector_grants WHERE bee_id = ?").run(beeId).changes > 0;
+        return { applied: staged || held };
       }
       if (parseClaudeConnectorsGrant(JSON.stringify(grant), beeId) === null) throw new CoreError("setClaudeConnectorsGrant: invalid grant");
       if (before && sameClaudeConnectorsGrant(before, grant)) return { applied: false };
@@ -8783,6 +8790,28 @@ export class CoreStore {
       this.stmt("INSERT INTO bee_claude_connector_staged_grants(handoff_id, bee_id, grant_json) VALUES(?, ?, ?) ON CONFLICT(handoff_id) DO UPDATE SET grant_json = excluded.grant_json")
         .run(handoffId, handoff.beeId, grant === null ? null : JSON.stringify(grant));
     });
+  }
+
+  /** Whether an admitted handoff carries an attestation for this bee that its switch will install. */
+  hasStagedClaudeConnectorsGrant(beeId: string): boolean {
+    return this.stmt("SELECT 1 FROM bee_claude_connector_staged_grants WHERE bee_id = ? AND grant_json IS NOT NULL").get(beeId) !== undefined;
+  }
+
+  /**
+   * A runtime that does not know staged grants may have finished or failed their handoffs. A
+   * switch it made never installed the stage, so the bee's grant no longer matches its harness
+   * and account: drop it and require a fresh attestation. A handoff that failed before switching
+   * discards its stage; an active one keeps it.
+   */
+  private reconcileStagedClaudeConnectorsGrants(): void {
+    const rows = this.stmt(`SELECT s.handoff_id, s.bee_id, h.phase, h.target_generation FROM bee_claude_connector_staged_grants s
+      LEFT JOIN bee_handoffs h ON h.id = s.handoff_id`).all() as Row[];
+    for (const row of rows) {
+      const switched = row.target_generation !== null || row.phase === "starting" || row.phase === "complete";
+      if (row.phase !== null && !switched && row.phase !== "failed") continue;
+      if (switched) this.stmt("DELETE FROM bee_claude_connector_grants WHERE bee_id = ?").run(String(row.bee_id));
+      this.stmt("DELETE FROM bee_claude_connector_staged_grants WHERE handoff_id = ?").run(String(row.handoff_id));
+    }
   }
 
   /** The grant a bee holds once this handoff switches: its staged attestation over the bee's pins, else the bee's own grant. */
@@ -8806,10 +8835,18 @@ export class CoreStore {
     this.stmt("DELETE FROM bee_claude_connector_staged_grants WHERE handoff_id = ?").run(handoffId);
   }
 
-  /** The identity fingerprint the account's last completed login verified; null fingerprint = that login's identity is unknown. */
-  accountLoginIdentity(accountId: string): { fingerprint: string | null; loginAt: number } | null {
-    const row = this.stmt("SELECT fingerprint, login_at FROM account_login_identities WHERE account = ?").get(accountId) as Row | undefined;
-    return row ? { fingerprint: (row.fingerprint as string | null) ?? null, loginAt: Number(row.login_at) } : null;
+  /** The login identity verified for one credential revision of the account; a null fingerprint is an unverified login. */
+  accountLoginIdentity(accountId: string): AccountLoginIdentity | null {
+    const row = this.stmt("SELECT fingerprint, revision, login_at FROM account_login_identities WHERE account = ?").get(accountId) as Row | undefined;
+    return row ? { fingerprint: (row.fingerprint as string | null) ?? null, revision: (row.revision as string | null) ?? null, loginAt: row.login_at === null ? null : Number(row.login_at) } : null;
+  }
+
+  recordAccountLoginIdentity(accountId: string, identity: AccountLoginIdentity): void {
+    this.tx(() => {
+      this.mustGetAccount(accountId);
+      this.stmt("INSERT INTO account_login_identities(account, fingerprint, revision, login_at) VALUES(?, ?, ?, ?) ON CONFLICT(account) DO UPDATE SET fingerprint = excluded.fingerprint, revision = excluded.revision, login_at = excluded.login_at")
+        .run(accountId, identity.fingerprint, identity.revision, identity.loginAt);
+    });
   }
 
   /** Pin the login a grant first runs on for an account; an existing pin never moves. */
@@ -8858,12 +8895,11 @@ export class CoreStore {
   }
 
   /** v7 — a completed login: status ok + last_login_at (contrary evidence for auth_needed). */
-  recordAccountLogin(id: string, at?: number, loginIdentity: string | null = null): { account: AccountRow; applied: boolean } {
+  recordAccountLogin(id: string, at?: number, loginIdentity: { fingerprint: string; revision: string } | null = null): { account: AccountRow; applied: boolean } {
     return this.tx(() => {
       const before = this.mustGetAccount(id);
       const loginAt = at ?? this.now();
-      this.stmt("INSERT INTO account_login_identities(account, fingerprint, login_at) VALUES(?, ?, ?) ON CONFLICT(account) DO UPDATE SET fingerprint = excluded.fingerprint, login_at = excluded.login_at")
-        .run(id, loginIdentity, loginAt);
+      this.recordAccountLoginIdentity(id, { fingerprint: loginIdentity?.fingerprint ?? null, revision: loginIdentity?.revision ?? null, loginAt });
       // A paused account stays paused (the operator parked it); auth_needed clears.
       const status: AccountStatus = before.status === "paused" ? "paused" : "ok";
       return this.applyAccountUpdate(id, { status, lastLoginAt: loginAt }, "login completed");

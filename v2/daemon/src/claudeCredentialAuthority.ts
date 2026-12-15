@@ -6,7 +6,6 @@ import { dirname, join, basename } from "node:path";
 import { parseClaudeCredentials, type AccountCredentialAuthority, type AccountRow, type CoreStore, type CredentialRefreshFailure } from "../../core/src/index.ts";
 import { describeRefreshFailure, sanitizeProviderText, type CredentialRefreshTransportFailure, type CredentialRefreshResult, type CredentialRefreshTransport } from "./claudeRefreshTransport.ts";
 import type { ClaudeIdentity } from "./login/transports.ts";
-import { claudeIdentityFingerprint } from "./claudeConnectors.ts";
 
 export interface AuthorityDocument {
   generation: number;
@@ -215,7 +214,7 @@ export class CredentialAuthority {
     if (refreshTokenExpiresAt !== undefined || value.login) {
       this.options.store.setAccountRefreshTokenExpiry(account.id, refreshTokenExpiresAt ?? null, value.login ? "central credential logged in" : "central credential refreshed");
     }
-    if (value.login) this.options.store.recordAccountLogin(account.id, value.login.at, value.identity ? claudeIdentityFingerprint(value.identity) : null);
+    if (value.login) this.options.store.recordAccountLogin(account.id, value.login.at);
     const ready = this.put(account, "ready", value);
     this.credentialWorks(account);
     this.options.onRefreshed?.(account);

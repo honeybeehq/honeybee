@@ -2571,9 +2571,9 @@ export class AccountsService {
 
   /**
    * An opaque fingerprint of the login a local Claude account holds now; null when unknown.
-   * The native login is what the machine's own `.claude.json` names. Any other account is
-   * bound to the identity its last completed login verified; only an account with no login
-   * recorded since that record existed falls back to its home's `.claude.json`.
+   * The native login is what the machine's own `.claude.json` names. Any other account holds
+   * the identity verified for its current credential revision and last login: a replaced,
+   * refreshed or restored credential is unknown until `verifyClaudeLoginIdentity` checks it.
    */
   claudeLoginFingerprint(account: AccountRow): string | null {
     if (account.harness !== "claude" || account.source !== "local") return null;
@@ -2583,9 +2583,25 @@ export class AccountsService {
       return identity ? claudeIdentityFingerprint(identity) : null;
     }
     const recorded = this.store.accountLoginIdentity(account.id);
-    if (recorded) return recorded.loginAt === account.lastLoginAt ? recorded.fingerprint : null;
-    const identity = claudeHomeIdentity(account.homePath) ?? claudeHomeIdentity(this.vaultDirOf(account));
-    return identity ? claudeIdentityFingerprint(identity) : null;
+    if (!recorded?.fingerprint || recorded.loginAt !== account.lastLoginAt || recorded.revision !== this.credentialRevision(account)) return null;
+    return recorded.fingerprint;
+  }
+
+  /** Ask the provider whose login the account's current credential is, and record it for that revision. */
+  async verifyClaudeLoginIdentity(account: AccountRow): Promise<string | null> {
+    const known = this.claudeLoginFingerprint(account);
+    if (known || account.harness !== "claude" || account.source !== "local" || this.isNative(account)) return known;
+    const revision = this.credentialRevision(account);
+    const raw = readIfFile(join(account.homePath, ".credentials.json")) ?? readIfFile(join(this.vaultDirOf(account), ".credentials.json"));
+    const accessToken = parseClaudeCredentials(raw)?.accessToken;
+    if (!accessToken) return null;
+    const identity = await this.fetchers.claudeIdentity(accessToken).catch(() => null);
+    const current = this.store.getAccount(account.id);
+    if (!identity || !current || this.credentialRevision(current) !== revision) return null;
+    const fingerprint = claudeIdentityFingerprint(identity);
+    this.store.recordAccountLoginIdentity(account.id, { fingerprint, revision, loginAt: current.lastLoginAt ?? null });
+    this.log(`account.claude.identity_verified account=${account.id} revision=${revision}`);
+    return fingerprint;
   }
 
   /** The mirror shape of an account row: the store row plus the derived health (never stored). */
@@ -5354,8 +5370,8 @@ export class AccountsService {
     const captured = captureHomeToVault(account.harness, account.homePath, this.vaultDirOf(account), overrides);
     if (!captured.includes(primaryFile)) return { ok: false, reason: "primary_not_captured" };
     const at = this.now();
-    const loginIdentity = account.harness !== "claude" ? null : opts.loginIdentity !== undefined ? opts.loginIdentity : claudeHomeIdentity(account.homePath);
-    this.store.recordAccountLogin(account.id, at, loginIdentity ? claudeIdentityFingerprint(loginIdentity) : null);
+    const verified = account.harness === "claude" && opts.loginIdentity ? { fingerprint: claudeIdentityFingerprint(opts.loginIdentity), revision: this.credentialRevision(account) } : null;
+    this.store.recordAccountLogin(account.id, at, verified);
     const refreshTokenExpiresAt = account.harness === "claude" ? parseClaudeCredentials(primaryRaw)?.refreshTokenExpiresAt ?? null : null;
     const updated = this.store.setAccountRefreshTokenExpiry(account.id, refreshTokenExpiresAt, "credential captured").account;
     return { ok: true, account: this.relabelPlaceholder(updated, () => accountLabelEmail(opts.email) ?? this.signedInEmail(updated, primaryRaw, overrides)), captured, at };
