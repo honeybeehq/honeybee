@@ -161,6 +161,32 @@ home and credentials stay the same, the daemon logs
   refused with `transcript_unavailable` and the bee stays on its current
   account.
 
+#### claude.ai connectors
+
+Honeybee turns claude.ai cloud connectors off for every Claude launch by
+setting `ENABLE_CLAUDEAI_MCP_SERVERS=false` (`v2/daemon/src/claudeConnectors.ts:11,86-93`).
+A launch gets them back only when all of these hold
+(`v2/daemon/src/claudeConnectors.ts:45-62`):
+
+- the account is a local Claude login (never a leased copy or another harness);
+- the account's scope is not `off`;
+- the Apiary kernel attested the bee on `spawn`, `bee.handoff` or
+  `bee.reconfigure` (`claudeConnectorsAttestation`), the bee runs in a personal
+  home, and the account's login is the one the grant was first used with;
+- the bee is a Champion, or a personal chat while the scope is `personal`;
+- no layer (agent spec, bee or account env) sets the variable to `false` or `0`.
+
+The account scope is `off`, `champions` (the default) or `personal`. It is
+always `off` for leased and non-Claude accounts
+(`v2/core/src/accountLease.ts:55-58`). There is no CLI for it: only the
+registered direct local authority sets it, with the
+`account.setClaudeAiConnectors {id, scope}` RPC. It refuses a leased account
+(`account_leased`) and a non-Claude account or unknown scope
+(`invalid_request`) (`v2/daemon/src/daemon.ts:9016-9023`). A change applies at
+each bee's next launch (`v2/daemon/src/protocol.ts:1445-1451`).
+`view.claudeAiConnectors` shows `{allowed, reason, pending}`; `pending` means
+the running generation launched with a different decision.
+
 ### Codex
 
 - `codex-browser` (the default): sign in with ChatGPT. `codex login` waits for
