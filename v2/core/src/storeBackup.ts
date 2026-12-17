@@ -127,8 +127,13 @@ export function verifyStoreBackupFile(path: string): StoreBackupVerification {
 export const ONLINE_BACKUP_STEP_PAGES = 64;
 export const ONLINE_BACKUP_SYNC_EVERY_STEPS = 32;
 export const ONLINE_BACKUP_MAX_RESTARTS = 3;
+export const ONLINE_BACKUP_STEP_BUDGET_FACTOR = 2;
+export const ONLINE_BACKUP_STEP_BUDGET_SLACK = 32;
 
-class OnlineBackupRestarted extends Error {}
+class OnlineBackupRestarted extends Error {
+  readonly reason: string;
+  constructor(reason: string) { super(reason); this.reason = reason; }
+}
 
 export interface OnlineBackupOptions {
   verify?: (path: string) => Promise<StoreBackupVerification>;
@@ -140,6 +145,7 @@ export interface OnlineBackupOptions {
 
 async function copyStoreOnline(db: DatabaseSync, temporary: string, restarts: () => number, options: OnlineBackupOptions): Promise<void> {
   let steps = 0;
+  let stepBudget: number | undefined;
   let flush: Promise<void> | null = null;
   let fd: number | undefined;
   try {
@@ -147,7 +153,9 @@ async function copyStoreOnline(db: DatabaseSync, temporary: string, restarts: ()
       rate: ONLINE_BACKUP_STEP_PAGES,
       progress: (pages) => {
         options.signal?.throwIfAborted();
-        if (restarts() > ONLINE_BACKUP_MAX_RESTARTS) throw new OnlineBackupRestarted();
+        if (restarts() > ONLINE_BACKUP_MAX_RESTARTS) throw new OnlineBackupRestarted(`write transactions rolled back ${ONLINE_BACKUP_MAX_RESTARTS + 1} times during the copy`);
+        stepBudget ??= Math.ceil(pages.totalPages / ONLINE_BACKUP_STEP_PAGES) * ONLINE_BACKUP_STEP_BUDGET_FACTOR + ONLINE_BACKUP_STEP_BUDGET_SLACK;
+        if (steps >= stepBudget && pages.remainingPages > 0) throw new OnlineBackupRestarted(`writes outpaced the copy for ${steps} steps`);
         options.progress?.(pages);
         if (++steps % ONLINE_BACKUP_SYNC_EVERY_STEPS !== 0 || flush) return;
         const open = fd ??= openSync(temporary, "r");
@@ -168,7 +176,7 @@ export async function backupStoreOnline(db: DatabaseSync, storePath: string, sou
     catch (error) {
       if (!(error instanceof OnlineBackupRestarted)) throw error;
       discardBackup(target);
-      options.blocking?.(`write transactions rolled back ${ONLINE_BACKUP_MAX_RESTARTS + 1} times during the copy`);
+      options.blocking?.(error.reason);
       return backupStore(db, storePath, sourceBuild);
     }
     chmodSync(target.temporary, 0o600);
