@@ -1382,6 +1382,7 @@ export interface ImportedCredentials {
  */
 export interface AccountImportParams {
   harness: string;
+  subscriptionOnly?: boolean;
   label?: string;
   id?: string;
   penalty?: number;
@@ -2667,6 +2668,7 @@ export interface HarnessFact {
    * harness offers no native account on this node.
    */
   nativeLogin: boolean;
+  subscriptionLogin?: boolean;
 }
 
 export interface HealthResult {

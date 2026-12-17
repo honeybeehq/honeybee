@@ -1262,6 +1262,7 @@ export class HiveDaemon {
       onCredentialValidated: (accountId, by) => this.credentialValidatedQuietly(accountId, by),
     });
     const accounts = this.accounts;
+    if (accounts.platform === "darwin" && accounts.nativeAccount("codex")) await accounts.nativeLoginSource("codex");
     this.quotaRecovery = new QuotaRecovery(store, row => this.recoverQuota(row.id));
     this.authResume = new AuthResume({
       store,
@@ -2354,7 +2355,7 @@ export class HiveDaemon {
     // whatever bee.env says later.
     if (generation !== undefined) {
       const homeKey = homeEnvFor(adapterName);
-      const home = homeKey ? launched.env?.[homeKey] ?? process.env[homeKey] : undefined;
+      const home = homeKey ? launched.env?.[homeKey] ?? (runtimeLaunch.account?.native ? runtimeLaunch.account.homePath : process.env[homeKey]) : undefined;
       store.recordRuntimeCredentialHome(beeId, generation, home && home.length > 0 ? home : null, launched.cwd ?? bee.cwd);
     }
     return launched;
@@ -6617,6 +6618,7 @@ export class HiveDaemon {
       ...beeEnv,
       ...accountEnv,
     };
+    if (account) this.accounts?.useNativeHome(account, env);
     const harness = spec.adapter ?? bee.agent;
     if (harness === "agy") env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
     const claudeAiConnectors = this.claudeAiConnectorsDecision(bee, harness, account, [spec.env, beeEnv, accountEnv], grant);
@@ -8400,6 +8402,7 @@ export class HiveDaemon {
       const unisolated = kinds.map((kind) => this.accounts?.isolationRefusal(kind) ?? null).find((reason) => reason !== null) ?? null;
       const nativeKind = kinds.find((kind) => this.accounts?.nativeRecipe(kind));
       const native = nativeKind !== undefined;
+      const login = nativeKind === undefined ? null : await this.accounts?.nativeLoginSource(nativeKind);
       harnesses.push({
         harness,
         command: spec.command,
@@ -8408,7 +8411,8 @@ export class HiveDaemon {
         source: resolved?.source ?? null,
         version: !resolved ? null : unisolated ? readVersionStamp(resolved.path, spec.versionStamps ?? []) : await this.probeHarnessVersion(resolved.path, kinds, env, spec.versionStamps ?? []),
         unavailable: native ? null : unisolated,
-        nativeLogin: nativeKind !== undefined && (await this.accounts?.nativeLoginSource(nativeKind)) != null,
+        nativeLogin: login != null,
+        ...(nativeKind === "claude" || nativeKind === "codex" ? { subscriptionLogin: login?.subscription === true } : {}),
       });
     }
     return { harnesses };
@@ -8934,22 +8938,25 @@ export class HiveDaemon {
     const home = accounts.nativeHomeOf(harness);
     if (!recipe || !native || home === null) throw new RpcError("account_unavailable", `account.import: ${harness} has no login on this computer that Honeybee can adopt`);
     return this.withAsyncIdempotency("account.import", params, async () => {
+      const subscription = params.subscriptionOnly === true;
+      const source = await accounts.nativeLoginSource(harness);
       const existing = accounts.nativeAccount(harness);
+      if (subscription && (!source?.subscription || (existing && existing.homePath !== source.home))) throw new RpcError("no_credentials_to_import", "The subscription is no longer signed in.");
       if (existing) {
         const moved = accounts.nativeHomeRefusal(existing);
         if (moved) throw new RpcError("account_unavailable", moved);
-        return { account: accounts.mirrorRow(existing), created: false, credentialHealth: accounts.credentialHealthOf(existing), source: { home, files: accounts.nativeLoginFiles(harness) } };
+        return { account: accounts.mirrorRow(existing), created: false, credentialHealth: accounts.credentialHealthOf(existing), source: { home: existing.homePath, files: source?.files ?? [] } };
       }
-      const files = (await accounts.nativeLoginSource(harness))?.files ?? [];
-      if (files.length === 0) throw new RpcError("no_credentials_to_import", `account.import: no ${harness} login found at ${home}; sign in there first (${recipe.login.command} ${recipe.login.args.join(" ")})`, { checked: accounts.nativeLoginPaths(harness) });
+      const files = source?.files ?? [];
+      if (!source || files.length === 0) throw new RpcError("no_credentials_to_import", `account.import: no ${harness} login found at ${home}; sign in there first (${recipe.login.command} ${recipe.login.args.join(" ")})`, { checked: accounts.nativeLoginPaths(harness) });
       const label = typeof params.label === "string" ? params.label : native.label;
       const id = typeof params.id === "string" ? params.id : accountIdFor(harness, label);
       if (!isAccountId(id)) throw new RpcError("invalid_request", "Account id must be a bounded safe account identity.");
       if (this.mustStore().getAccount(id)) throw new RpcError("invalid_request", `account already exists: ${id}`);
-      const account = this.mustStore().createAccount({ id, harness, label, homePath: home, penalty: typeof params.penalty === "number" ? params.penalty : 0, native: true, status: accounts.honestStatus({ harness, id, homePath: home, native: true }, "ok") });
+      const account = this.mustStore().createAccount({ id, harness, label, homePath: source.home, penalty: typeof params.penalty === "number" ? params.penalty : 0, native: true, status: accounts.honestStatus({ harness, id, homePath: source.home, native: true }, "ok") });
       const credentialHealth = accounts.credentialHealthOf(account);
-      this.log(`account.import id=${id} harness=${harness} home=${home} files=${files.join(",")} status=${account.status} credentialHealth=${credentialHealth}`);
-      return { account: accounts.mirrorRow(account), created: true, credentialHealth, source: { home, files } };
+      this.log(`account.import id=${id} harness=${harness} home=${source.home} files=${files.join(",")} status=${account.status} credentialHealth=${credentialHealth}`);
+      return { account: accounts.mirrorRow(account), created: true, credentialHealth, source: { home: source.home, files } };
     });
   }
 

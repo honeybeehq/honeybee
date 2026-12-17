@@ -60,7 +60,11 @@ only when the provider answered an authenticated read. If the probe reports
 
 `add <harness> --native` and `account import <harness>` adopt this computer's
 own harness login as the node's native account. Honeybee does not copy or change
-that login, and it stays signed in.
+that login, and it stays signed in. For Claude and Codex, Honeybee checks the
+configured directory and the standard directory, and asks the CLI for the
+sign-in type when macOS holds it in Keychain. `node.harnesses` reports
+`subscriptionLogin` separately. `account.import` with `subscriptionOnly`
+rechecks that a subscription is still present before adopting it.
 
 ### Log in
 
@@ -137,8 +141,9 @@ home and credentials stay the same, the daemon logs
 
 ### Claude
 
-- One method: `claude-oauth`. Approve access in your browser, then paste the
-  code it shows. This works from a browser on another computer.
+- `claude-browser` returns approval to a one-use localhost callback on this
+  computer. Honeybee checks the state and exchanges the grant with PKCE.
+  The default `claude-oauth` accepts a pasted response from any computer.
 - On macOS the credential lives in the Keychain item for the account home. The
   vault keeps it as `.credentials.json`. Honeybee names the item's account the
   way Claude Code does: `$USER`, or `claude-code-user` when that name has

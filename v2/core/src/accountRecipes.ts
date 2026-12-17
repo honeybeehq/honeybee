@@ -490,6 +490,15 @@ export const ACCOUNT_RECIPES: Readonly<Record<string, IdentityRecipe>> = {
       authorizationUrl: { hosts: ["claude.com"], paths: ["/cai/oauth/authorize"], parameters: ["client_id", "response_type", "redirect_uri", "scope", "code_challenge", "code_challenge_method", "state"], claudeCodeFlag: true },
       methods: [
         {
+          id: "claude-browser",
+          kind: "browser",
+          label: "Sign in with Claude",
+          description: "Approve access in the browser on this computer.",
+          remoteCapable: false,
+          fields: [],
+          run: { mode: "direct", runner: "claude_oauth" },
+        },
+        {
           id: "claude-oauth",
           kind: "browser_code",
           label: "Sign in with Claude",

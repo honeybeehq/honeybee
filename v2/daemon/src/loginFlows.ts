@@ -195,7 +195,9 @@ export class LoginFlowService {
     }
     const remote = opts.remote === true;
     const platform = this.accounts.platform;
-    const methods = loginMethodsFor(account.harness, platform);
+    const methods = loginMethodsFor(account.harness, platform).filter((method) =>
+      opts.methodId === "claude-browser" ? method.id === opts.methodId : method.id !== "claude-browser",
+    );
     const flow = this.store.createLoginFlow({
       id: randomUUID(),
       account: account.id,
@@ -225,6 +227,7 @@ export class LoginFlowService {
 
   /** Switch method on an active flow: stop the current runner, bump the revision, start the new method. */
   async selectMethod(flowId: string, methodId: string): Promise<LoginFlowRow> {
+    if (this.publishing(flowId)) throw new LoginFlowRefusal("login_flow_refused", "Sign-in is finishing.");
     const flow = this.mustActive(flowId);
     const account = this.store.getAccount(flow.account);
     if (account) this.accounts.assertLocalAccount(account);
@@ -294,6 +297,7 @@ export class LoginFlowService {
 
   private async retryOnce(flowId: string, opts: { replaceAccount?: boolean }): Promise<LoginFlowRow> {
     const flow = this.mustFlow(flowId);
+    if (this.publishing(flowId)) throw new LoginFlowRefusal("login_flow_refused", "Sign-in is finishing.");
     if (flow.phase === "succeeded") throw new LoginFlowRefusal("login_flow_refused", `login flow ${flowId} already succeeded`);
     const account = this.store.getAccount(flow.account);
     if (!account) throw new LoginFlowRefusal("login_flow_not_found", `login flow ${flowId} belongs to a removed account`);
@@ -344,7 +348,7 @@ export class LoginFlowService {
   /** Cancel: stop the worker, mark cancelled. Terminal flows are a no-op (a completed login is never un-done). */
   cancel(flowId: string): { flow: LoginFlowRow; applied: boolean } {
     const flow = this.mustFlow(flowId);
-    if (isTerminal(flow.phase)) return { flow, applied: false };
+    if (isTerminal(flow.phase) || this.publishing(flowId)) return { flow, applied: false };
     void this.stopRunner(flowId);
     const updated = this.patch(flowId, { phase: "cancelled", detail: null, inputFields: [], error: err("cancelled_by_user", "Sign-in cancelled."), retryable: true }, "cancelled");
     this.log(`account.login.cancel flow=${flowId}`);
@@ -420,7 +424,7 @@ export class LoginFlowService {
           this.store.removeLoginFlow(flowId, "account_removed");
           continue;
         }
-        if (now > flow.expiresAt) {
+        if (now > flow.expiresAt && !this.publishing(flowId)) {
           void this.stopRunner(flowId);
           this.patch(flowId, { phase: "expired", detail: null, inputFields: [], error: err("timeout", "The sign-in took too long and expired. Retry to get a fresh sign-in."), retryable: true }, "expired");
           this.log(`account.login.expired flow=${flowId}`);
@@ -609,6 +613,7 @@ export class LoginFlowService {
       return this.fail(flowId, err("provider_error", "The sign-in response was refused because it may contain submitted credentials."), true);
     }
     const safePatch = { ...patch };
+    if (patch.phase && isTerminal(patch.phase)) safePatch.authorizationUrl = null;
     if (safePatch.error) safePatch.error = { ...safePatch.error, message: redactor.redact(safePatch.error.message).slice(0, LOGIN_ERROR_MESSAGE_MAX_CHARS) };
     if (safePatch.detail) safePatch.detail = redactor.redact(safePatch.detail);
     const updated = this.store.updateLoginFlow(flowId, safePatch, reason).flow;
@@ -651,6 +656,11 @@ export class LoginFlowService {
   private stillActive(flowId: string): boolean {
     const flow = this.store.getLoginFlow(flowId);
     return flow !== null && !isTerminal(flow.phase);
+  }
+
+  private publishing(flowId: string): boolean {
+    const runner = this.runners.get(flowId);
+    return runner instanceof ClaudeOauthRunner && runner.publishing();
   }
 
   private stopRunner(flowId: string): Promise<void> {

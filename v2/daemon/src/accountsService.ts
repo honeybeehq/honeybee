@@ -1,3 +1,4 @@
+import { nativeSubscription, type NativeSource } from "./nativeSubscription.ts";
 import { cursorAgentForSpawn } from "./cursorCli.ts";
 import { StartRefusedError } from "../../harness/src/driver.ts";
 import { LEASE_UNKNOWN_MESSAGE, accountLeaseUnknown, knownAccountLease, presentAccountLease } from "../../core/src/accountLease.ts";
@@ -2249,7 +2250,7 @@ export class AccountsService {
   credentialed(account: Pick<AccountRow, "harness" | "id" | "homePath"> & Partial<Pick<AccountRow, "native">>): boolean {
     const recipe = recipeFor(account.harness);
     if (!recipe) return true;
-    return dirHasCredentials(this.vaultDirOf(account), recipe) || dirHasCredentials(account.homePath, recipe) || this.nativeKeychainOwned({ harness: account.harness, native: account.native === true });
+    return (!account.native && dirHasCredentials(this.vaultDirOf(account), recipe)) || dirHasCredentials(account.homePath, recipe) || this.nativeLoginOutsideFile({ harness: account.harness, homePath: account.homePath, native: account.native === true });
   }
 
   /** Why this node cannot hold `harness` accounts at all (the recipe's `unisolatedOn` reason for this platform), else null. */
@@ -2279,7 +2280,7 @@ export class AccountsService {
   nativeHomeRefusal(account: AccountRow): string | null {
     if (!this.isNative(account)) return null;
     const home = this.nativeHomeOf(account.harness);
-    if (home !== null && home === account.homePath) return null;
+    if (home !== null && (home === account.homePath || this.defaultSubscriptionHome(account.harness) === account.homePath)) return null;
     const now = home === null ? `has no native ${account.harness} sign-in on this computer` : `resolves this computer's ${account.harness} home to ${home}`;
     return `account ${account.id} is this computer's own ${account.harness} sign-in at ${account.homePath}, but the Honeybee daemon now ${now}; Honeybee will not run it as an ordinary account. Restart the Honeybee daemon with the HOME and XDG_CONFIG_HOME it had when ${account.label} was added.`;
   }
@@ -2312,12 +2313,46 @@ export class AccountsService {
     return primaryPath !== undefined && this.validPrimaryCredential(harness, primary, readIfFile(primaryPath)) ? present.map(file => file.rel) : [];
   }
 
-  async nativeLoginSource(harness: string): Promise<{ home: string; files: string[] } | null> {
+  private defaultSubscriptionHome(harness: string): string | null {
+    return harness === "claude" || harness === "codex" ? resolve(this.home, "." + harness) : null;
+  }
+
+  async nativeLoginSource(harness: string): Promise<NativeSource | null> {
     const home = this.nativeHomeOf(harness);
     if (home === null || !recipeFor(harness)) return null;
+    if (harness === "claude" || harness === "codex") {
+      const existing = this.nativeAccount(harness);
+      if (existing && this.nativeHomeRefusal(existing)) return null;
+      const homes = existing ? [existing.homePath] : [...new Set([home, this.defaultSubscriptionHome(harness)!])];
+      let other: NativeSource | null = null;
+      for (const candidate of homes) {
+        if ([this.cfg.accounts.homesDir, resolve(this.home, ".hive/homes")].some(root => resolve(root) === candidate || pathStrictlyInside(root, candidate))) continue;
+        const source = await nativeSubscription(harness, candidate, this.platform === "darwin", this.now(), this.home, this.cfg.agents[harness]?.command ?? harness);
+        if (harness === "codex") {
+          if (source?.files.includes("keychain")) this.codexKeyrings.add(candidate);
+          else this.codexKeyrings.delete(candidate);
+        }
+        if (source?.subscription) return source;
+        other ??= source;
+      }
+      return other;
+    }
     const files = this.nativeLoginFiles(harness);
-    if (files.length === 0 && harness === "claude" && await this.nativeKeychainLogin(home)) files.push("keychain");
     return files.length > 0 ? { home, files } : null;
+  }
+
+  useNativeHome(account: AccountRow, env: Record<string, string>): void {
+    if (!this.isNative(account) || !this.defaultSubscriptionHome(account.harness)) return;
+    env.HOME = this.home;
+    if (account.harness === "claude") {
+      Object.assign(env, CLAUDE_COMPETING_AUTH_ENV_SCRUB);
+      if (this.defaultSubscriptionHome("claude") === account.homePath) delete env.CLAUDE_CONFIG_DIR;
+      else env.CLAUDE_CONFIG_DIR = account.homePath;
+    } else {
+      env.OPENAI_API_KEY = "";
+      env.CODEX_API_KEY = "";
+      env.CODEX_HOME = account.homePath;
+    }
   }
 
   /** The machine-side credential paths `nativeLoginFiles` looks at. */
@@ -2325,17 +2360,13 @@ export class AccountsService {
     return resolveVendorHome(harness, this.env, this.home)?.files.filter(file => file.role === "credential").map(file => file.path) ?? [];
   }
 
-  /** H6: whether the machine's own Claude login lives in the Keychain item for `home` (macOS). */
-  async nativeKeychainLogin(home: string): Promise<boolean> {
-    if (this.platform !== "darwin") return false;
-    const state = await this.keychainStateReader(home).catch((): KeychainState => ({ status: "unavailable" }));
-    return state.status === "present" && this.validPrimaryCredential("claude", ".credentials.json", state.raw);
+  private nativeLoginOutsideFile(account: Pick<AccountRow, "harness" | "native" | "homePath">): boolean {
+    if (!account.native) return false;
+    if (account.harness === "claude") return this.platform === "darwin";
+    return account.harness === "codex" && this.platform === "darwin" && this.codexKeyrings.has(account.homePath);
   }
 
-  /** A native Claude login on macOS lives in the user's Keychain, which the user's own Claude reads; Honeybee judges it present without a file. */
-  private nativeKeychainOwned(account: Pick<AccountRow, "harness" | "native">): boolean {
-    return account.native === true && account.harness === "claude" && this.platform === "darwin";
-  }
+  private readonly codexKeyrings = new Set<string>();
 
   foreignHomeRefusal(account: AccountRow, what: string): string | null {
     const native = this.nativeRefusal(account);
@@ -2375,8 +2406,8 @@ export class AccountsService {
     const primary = primaryCredentialFile(recipe);
     const source = dirHasCredentials(account.homePath, recipe)
       ? account.homePath
-      : dirHasCredentials(this.vaultDirOf(account), recipe) ? this.vaultDirOf(account) : null;
-    if (source === null) return this.nativeKeychainOwned(account) ? "present" : "absent";
+      : !account.native && dirHasCredentials(this.vaultDirOf(account), recipe) ? this.vaultDirOf(account) : null;
+    if (source === null) return this.nativeLoginOutsideFile(account) ? "present" : "absent";
     if (account.harness === "muse") return this.museDocumentState(readIfFile(join(source, primary)), this.isNative(account));
     if (account.harness === "cursor") return this.cursorAdmissionRefusal(account) ? "expired" : "present";
     if (account.harness === "agy") return this.agyDocumentState(source, account.source);
@@ -2493,7 +2524,7 @@ export class AccountsService {
     const recipe = recipeFor(account.harness);
     const primary = recipe?.credentialFiles[0];
     if (!recipe || !primary) return AUTH_CREDENTIAL_UNREADABLE;
-    for (const dir of [account.homePath, this.vaultDirOf(account)]) {
+    for (const dir of "native" in account && account.native ? [account.homePath] : [account.homePath, this.vaultDirOf(account)]) {
       const raw = readIfFile(join(dir, primary));
       if (raw === null) continue;
       if (account.harness !== "agy") return createHash("sha256").update(raw).digest("hex").slice(0, 16);
@@ -3580,8 +3611,10 @@ export class AccountsService {
   async resetLimits(account: AccountRow, idempotencyKey: string, creditId?: string): Promise<{ outcome: CodexResetOutcome; limits: AccountLimitsRow }> {
     this.assertLocalAccount(account);
     if (account.harness !== "codex") throw new ResetLimitsRefusal("harness_mismatch", "account.resetLimits is only supported for Codex accounts");
-    const activated = activateHomeIfEmpty(account.harness, account.homePath, this.vaultDirOf(account), { yolo: true });
-    if (activated.activated) this.log(`account.activate account=${account.id} home=${account.homePath} copied=${activated.copied.join(",")} by=limits_reset`);
+    if (!this.isNative(account)) {
+      const activated = activateHomeIfEmpty(account.harness, account.homePath, this.vaultDirOf(account), { yolo: true });
+      if (activated.activated) this.log(`account.activate account=${account.id} home=${account.homePath} copied=${activated.copied.join(",")} by=limits_reset`);
+    }
     const result = await this.fetchers.codexResetLimits(account.homePath, idempotencyKey, creditId);
     if (!result.ok) throw new ResetLimitsRefusal(result.code, result.error);
     const input = parseCodexRateLimits(result.limits);
@@ -3681,6 +3714,7 @@ export class AccountsService {
           return { readable: false, unreadableReason: "auth_expired", error: "no OAuth token found in home, keychain, or vault" };
         }
         if (credential.expiresAt <= this.now() || credential.accessToken.trim().length === 0) {
+          if (this.isNative(account)) return { readable: false, unreadableReason: "refresh_deferred", error: "Claude manages this computer's own sign-in." };
           const damagedHome = this.claudeDocumentState(readIfFile(join(account.homePath, ".credentials.json"))) === "damaged";
           const refreshed = await this.refreshClaudeCredential(account, 0, damagedHome ? 0 : undefined);
           if (refreshed.kind === "ok") credential = refreshed.credential;
@@ -3698,7 +3732,7 @@ export class AccountsService {
         }
         const usage = await this.fetchers.claudeUsage(credential.accessToken);
         const result = parseClaudeUsage(usage, credential.subscriptionType ?? null);
-        if (result.readable) await this.repairDamagedClaudeHome(account, credential);
+        if (result.readable && !this.isNative(account)) await this.repairDamagedClaudeHome(account, credential);
         return result;
       }
       case "codex": {
@@ -3715,8 +3749,10 @@ export class AccountsService {
         // still sits in the vault until the first spawn activates the home.
         // Activate the EMPTY home now (the identical rule the spawn path
         // applies; a populated home is untouched) so the probe sees it.
-        const activated = activateHomeIfEmpty(account.harness, account.homePath, this.vaultDirOf(account), { yolo: true });
-        if (activated.activated) this.log(`account.activate account=${account.id} home=${account.homePath} copied=${activated.copied.join(",")} by=limits_probe`);
+        if (!this.isNative(account)) {
+          const activated = activateHomeIfEmpty(account.harness, account.homePath, this.vaultDirOf(account), { yolo: true });
+          if (activated.activated) this.log(`account.activate account=${account.id} home=${account.homePath} copied=${activated.copied.join(",")} by=limits_probe`);
+        }
         const result = await this.fetchers.codexRateLimits(account.homePath);
         if (!result.ok) return { readable: false, unreadableReason: result.unreadableReason, error: result.error };
         return parseCodexRateLimits(result.limits);
@@ -3985,7 +4021,7 @@ export class AccountsService {
       : await this.keychainReader(account.homePath).catch(() => null);
     push(homeRaw, "home");
     push(keychainRaw, "keychain");
-    push(readIfFile(join(this.vaultDirOf(account), ".credentials.json")), "vault");
+    if (!this.isNative(account)) push(readIfFile(join(this.vaultDirOf(account), ".credentials.json")), "vault");
     const liveChains = candidates.filter(candidate => candidate.source !== "vault" && hasRefreshToken(candidate));
     const keychain = liveChains.find(candidate => candidate.source === "keychain");
     const home = liveChains.find(candidate => candidate.source === "home");
