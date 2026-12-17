@@ -233,23 +233,23 @@ function mailCounts(db: DatabaseSync): number[] {
 test("online backup copies a consistent store while it keeps writing, and leaves a plain rollback-mode file", { timeout: 60_000 }, async () => {
   const { path, store } = paddedStore(40);
   const before = store.undeliveredMessages("inbox").length;
-  let writing = true;
+  let copied = 0;
   let written = 0;
-  const writer = (async () => {
-    while (writing) {
+  const blocking: string[] = [];
+  const running = store.backupOnline("online-build", {
+    blocking: (reason) => blocking.push(reason),
+    progress: ({ totalPages, remainingPages }) => {
+      const pages = totalPages - remainingPages;
+      if (remainingPages === 0 || pages <= copied) return;
+      copied = pages;
       store.send("inbox", `during ${written++}`, { sender: "operator" });
       if (written % 7 === 0) assert.throws(() => store.transact(() => { store.getBee("inbox"); throw new Error("nothing written"); }), /nothing written/);
-      await new Promise((resume) => setImmediate(resume));
-    }
-  })();
-  const blocking: string[] = [];
-  const running = store.backupOnline("online-build", { blocking: (reason) => blocking.push(reason) });
+    },
+  });
   await assert.rejects(store.backupOnline("second"), /already running/);
   const receipt = await running;
-  writing = false;
-  await writer;
   assert.deepEqual(blocking, [], "rollbacks that wrote nothing do not restart the copy");
-  assert.ok(written > 0, "the store accepted writes during the copy");
+  assert.ok(written >= 7, "the copy spanned both writes and a read-only rollback");
   assert.equal(receipt.integrityCheck, "ok");
   assert.equal(receipt.sourceBuild, "online-build");
   assert.equal(receipt.sha256, createHash("sha256").update(readFileSync(receipt.backupPath)).digest("hex"));
