@@ -6,7 +6,7 @@
  * or dirty member is never handed out; concurrent spawns cannot double-claim.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -195,10 +195,74 @@ test("reapPool drops stale-sha members and keeps current ones", () => {
     const sha2 = commitOn(origin.repo, "src/added.ts", "export const two = 2;\n", "second");
     buildPoolMember(cellsRoot, { originRepo: origin.repo, repoName: "origin", sha: sha2 }, OPTS, BUILD);
     assert.equal(poolMemberCount(cellsRoot, repoKey), 2);
-    const removed = reapPool(cellsRoot, repoKey, sha2);
-    assert.equal(removed, 1, "the sha1 member is stale");
+    const { reaped } = reapPool(cellsRoot, repoKey, sha2);
+    assert.equal(reaped, 1, "the sha1 member is stale");
     assert.equal(poolMemberCount(cellsRoot, repoKey), 1);
     assert.equal(listPoolMembers(cellsRoot, repoKey)[0]!.sha, sha2);
+  } finally {
+    cleanup();
+  }
+});
+
+test("reapPool with the origin advances a stale member to the current sha", () => {
+  const { cellsRoot, origin, cleanup } = setup();
+  try {
+    const repoKey = repoKeyFor(origin.repo, "origin");
+    buildPoolMember(cellsRoot, { originRepo: origin.repo, repoName: "origin", sha: origin.sha }, OPTS, BUILD);
+    const sha2 = commitOn(origin.repo, "src/added.ts", "export const two = 2;\n", "second");
+    const refresh = reapPool(cellsRoot, repoKey, sha2, { originRepo: origin.repo, racyIndexWindowMs: 0 });
+    assert.deepEqual(refresh, { advanced: 1, reaped: 0 });
+    const [member] = listPoolMembers(cellsRoot, repoKey);
+    assert.equal(member!.sha, sha2);
+    assert.equal(g(member!.paths.spaceDir, ["rev-parse", "HEAD"]), sha2);
+    assert.equal(g(member!.paths.spaceDir, ["status", "--porcelain"]), "");
+    assert.deepEqual(readdirSync(join(cellsRoot, "_warmpool", repoKey)), [member!.memberId]);
+
+    const req = reserve(cellsRoot, origin, "bee-advanced", sha2);
+    const claimed = claimFromPool(cellsRoot, req);
+    assert.ok(claimed);
+    assert.equal(readLedger(cellPaths(cellsRoot, req.wrapper, req.repoName, req.cellId).ledgerPath)!.sha, sha2);
+  } finally {
+    cleanup();
+  }
+});
+
+test("reapPool discards a dirty stale member instead of advancing it", () => {
+  const { cellsRoot, origin, cleanup } = setup();
+  try {
+    const repoKey = repoKeyFor(origin.repo, "origin");
+    buildPoolMember(cellsRoot, { originRepo: origin.repo, repoName: "origin", sha: origin.sha }, OPTS, BUILD);
+    writeFileSync(join(listPoolMembers(cellsRoot, repoKey)[0]!.paths.spaceDir, "DIRTY.txt"), "uncommitted\n");
+    const sha2 = commitOn(origin.repo, "src/added.ts", "export const two = 2;\n", "second");
+    assert.deepEqual(reapPool(cellsRoot, repoKey, sha2, { originRepo: origin.repo, racyIndexWindowMs: 0 }), { advanced: 0, reaped: 1 });
+    assert.equal(poolMemberCount(cellsRoot, repoKey), 0);
+    assert.deepEqual(readdirSync(join(cellsRoot, "_warmpool", repoKey)), []);
+  } finally {
+    cleanup();
+  }
+});
+
+test("a member without refs negotiates its fetch from its own HEAD", () => {
+  const { root, cellsRoot, origin, cleanup } = setup();
+  const trace = join(root, "packet-trace.txt");
+  try {
+    buildPoolMember(cellsRoot, { originRepo: origin.repo, repoName: "origin", sha: origin.sha }, OPTS, BUILD);
+    const [member] = listPoolMembers(cellsRoot, repoKeyFor(origin.repo, "origin"));
+    const space = member!.paths.spaceDir;
+    for (const ref of g(space, ["for-each-ref", "--format=%(refname)"]).split("\n").filter(Boolean)) g(space, ["update-ref", "-d", ref]);
+    const sha2 = commitOn(origin.repo, "src/added.ts", "export const two = 2;\n", "second");
+    const req = reserve(cellsRoot, origin, "bee-norefs", sha2);
+    process.env.GIT_TRACE_PACKET = trace;
+    const claimed = (() => {
+      try {
+        return claimFromPool(cellsRoot, req);
+      } finally {
+        delete process.env.GIT_TRACE_PACKET;
+      }
+    })();
+    assert.ok(claimed);
+    assert.equal(g(cellPaths(cellsRoot, req.wrapper, req.repoName, req.cellId).spaceDir, ["rev-parse", "HEAD"]), sha2);
+    assert.match(readFileSync(trace, "utf8"), new RegExp(`fetch> have ${origin.sha}`), "the fetch must offer the member's HEAD so only the delta is sent");
   } finally {
     cleanup();
   }

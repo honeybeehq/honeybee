@@ -54,6 +54,7 @@ export const WARM_POOL_DIR = "_warmpool";
 export const WARM_POOL_BEE = "__warmpool__";
 const MEMBER_PREFIX = "m-";
 const BUILD_PREFIX = "build-";
+const ADVANCE_PREFIX = "advance-";
 const DISCARD_PREFIX = ".discard-";
 export const RACY_INDEX_WINDOW_MS = 1_100;
 
@@ -153,7 +154,7 @@ export function claimFromPool(
       discardMember(member.wrapperDir);
       continue;
     }
-    if (!exact && !reachCommit(member.paths.spaceDir, req.originRepo, req.sha)) continue;
+    if (!exact && !reachCommit(member.paths.spaceDir, req.originRepo, req.sha, member.sha)) continue;
     // Atomic claim: the first rename wins; a raced loser sees ENOENT.
     mkdirSync(beePaths.wrapperDir, { recursive: true });
     try {
@@ -231,10 +232,13 @@ function isClean(spaceDir: string): boolean {
   }
 }
 
-function reachCommit(spaceDir: string, originRepo: string, sha: string): boolean {
+function reachCommit(spaceDir: string, originRepo: string, sha: string, haveSha: string): boolean {
   try {
     if (hasCommit(spaceDir, sha)) return true;
-    tryGit(spaceDir, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--upload-pack=git-upload-pack", "--no-write-fetch-head", originRepo, sha]);
+    tryGit(spaceDir, [
+      "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--upload-pack=git-upload-pack", "--no-write-fetch-head",
+      `--negotiation-tip=${haveSha}`, originRepo, sha,
+    ]);
     return hasCommit(spaceDir, sha);
   } catch {
     return false;
@@ -312,22 +316,76 @@ export function buildPoolMember(
   return memberId;
 }
 
-/** Discard members whose sha is not the current one and any dirty member. */
-export function reapPool(cellsRoot: string, repoKey: string, keepSha: string): number {
+export interface PoolRefresh {
+  advanced: number;
+  reaped: number;
+}
+
+export function reapPool(
+  cellsRoot: string,
+  repoKey: string,
+  keepSha: string,
+  opts: { originRepo?: string; racyIndexWindowMs?: number; now?: () => number } = {},
+): PoolRefresh {
   const root = poolRootFor(cellsRoot, repoKey);
   const members = listPoolMembers(cellsRoot, repoKey);
   const memberIds = new Set(members.map((member) => member.memberId));
   for (const leftover of poolEntries(root).filter((entry) => !memberIds.has(entry))) {
     rmSync(join(root, leftover), { recursive: true, force: true });
   }
-  let removed = 0;
+  const refresh: PoolRefresh = { advanced: 0, reaped: 0 };
   for (const member of members) {
-    if (member.sha !== keepSha || !isClean(member.paths.spaceDir)) {
-      discardMember(member.wrapperDir);
-      removed++;
+    if (member.sha === keepSha) continue;
+    if (opts.originRepo != null && advanceMember(root, member, opts.originRepo, keepSha, opts)) {
+      refresh.advanced++;
+      continue;
     }
+    discardMember(member.wrapperDir);
+    refresh.reaped++;
   }
-  return removed;
+  return refresh;
+}
+
+function advanceMember(
+  root: string,
+  member: PoolMember,
+  originRepo: string,
+  sha: string,
+  opts: { racyIndexWindowMs?: number; now?: () => number },
+): boolean {
+  const now = opts.now ?? Date.now;
+  const advancingId = `${ADVANCE_PREFIX}${member.memberId.slice(MEMBER_PREFIX.length)}`;
+  const advancingDir = join(root, advancingId);
+  try {
+    renameSync(member.wrapperDir, advancingDir);
+  } catch {
+    return false;
+  }
+  const advanced = ((): boolean => {
+    const parsed = parseSpaceName(member.ledger.spaceName);
+    const op = completedOperationFrom(member.ledger);
+    if (parsed == null || op == null) return false;
+    const paths = cellPaths(root, advancingId, parsed.repoName, parsed.cellId);
+    if (!isClean(paths.spaceDir) || !reachCommit(paths.spaceDir, originRepo, sha, member.sha)) return false;
+    const checkout = tryGit(paths.spaceDir, [...PARALLEL_CHECKOUT_CONFIG, "checkout", "--quiet", "--force", "--detach", "--no-recurse-submodules", sha]);
+    if (checkout.status !== 0) return false;
+    settleIndex(paths.spaceDir, opts.racyIndexWindowMs ?? RACY_INDEX_WINDOW_MS);
+    member.ledger.sha = sha;
+    if (op.steps.checkout) op.steps.checkout = { sha, at: now() };
+    writeLedger(paths.ledgerPath, member.ledger);
+    return true;
+  })();
+  if (!advanced) {
+    rmSync(advancingDir, { recursive: true, force: true });
+    return false;
+  }
+  try {
+    renameSync(advancingDir, member.wrapperDir);
+    return true;
+  } catch {
+    rmSync(advancingDir, { recursive: true, force: true });
+    return false;
+  }
 }
 
 /** Guard: refuse a cells root that is not an absolute path (never operate on cwd). */

@@ -5,9 +5,10 @@
  * loop (contract: Cell provisioning stays off the hot lane).
  *
  * One message = optionally refresh the origin's upstream mirror and move the
- * origin's default tracking ref to it, then build up
- * to `target` members at the origin's Cell base, one at a time, stopping early
- * on `maxSize` or any error (reported back, non-fatal to the daemon).
+ * origin's default tracking ref to it, advance stale members to the origin's
+ * Cell base, then build up to `target` members at that base, one at a time,
+ * stopping early on `maxSize` or any error (reported back, non-fatal to the
+ * daemon).
  */
 import { parentPort, workerData } from "node:worker_threads";
 import { buildPoolMember, poolMemberCount, reapPool, repoKeyFor, type TopUpRequest } from "./warmPool.ts";
@@ -20,6 +21,7 @@ export interface PoolWorkerData {
   cellsRoot: string;
   request: RefreshRequest;
   target: number;
+  grow?: boolean;
   maxSize: number;
   provisionOpts: ProvisionOptions;
   upstream?: { root: string; maxAgeMs: number; timeoutMs: number };
@@ -28,6 +30,7 @@ export interface PoolWorkerData {
 export interface PoolWorkerResult {
   ok: boolean;
   built: number;
+  advanced: number;
   reaped: number;
   count: number;
   sha?: string;
@@ -36,7 +39,7 @@ export interface PoolWorkerResult {
 }
 
 const data = workerData as PoolWorkerData;
-const result: PoolWorkerResult = { ok: true, built: 0, reaped: 0, count: 0 };
+const result: PoolWorkerResult = { ok: true, built: 0, advanced: 0, reaped: 0, count: 0 };
 try {
   if (data.upstream != null) {
     result.sync = syncOriginFromMirror(data.request.originRepo, data.upstream.root, data.upstream);
@@ -47,9 +50,11 @@ try {
     if (data.target > 0) {
       const request: TopUpRequest = { ...data.request, sha };
       const repoKey = repoKeyFor(request.originRepo, request.repoName);
-      result.reaped = reapPool(data.cellsRoot, repoKey, sha);
+      const refresh = reapPool(data.cellsRoot, repoKey, sha, { originRepo: request.originRepo });
+      result.advanced = refresh.advanced;
+      result.reaped = refresh.reaped;
       let count = poolMemberCount(data.cellsRoot, repoKey);
-      while (count < data.target && count < data.maxSize) {
+      while (data.grow !== false && count < data.target && count < data.maxSize) {
         const built = buildPoolMember(data.cellsRoot, request, data.provisionOpts, { maxSize: data.maxSize });
         if (built == null) break;
         result.built++;

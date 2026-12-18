@@ -83,3 +83,55 @@ node kind, with two guards:
   the Cell service starts, so it never lands on a spawn.
 
 Set `cells.warmPoolFree: 0` to turn the pool off on a node.
+
+## Warm-pool claims that refetched the whole history (2026-12-18)
+
+On the Studio, 45 of 50 spawns over a day were pool claims, yet `poolClaim`
+took 5649 ms median and 7606 ms p90. A cold copy-on-write provision took
+1598 ms.
+
+The pool tops up right after a spawn, at that moment's Cell base. The next
+spawn usually wants a newer commit, so the claim fetched it from the origin.
+Members placed from a git image (`image-cow`) have no refs, so `git fetch`
+offered no `have` lines and the origin sent the full history: about 550 MB and
+15 s for one commit on the apiary origin. `clone` members on ext4 keep
+`refs/remotes/origin/*`, so metal-2 never paid this.
+
+The fix:
+
+- The claim fetch passes `--negotiation-tip=<member sha>`. The same one-commit
+  fetch takes 0.1 s.
+- The top-up worker advances a stale member in place instead of discarding it.
+  It renames the member out of the claimable set, fetches, checks out, settles
+  the index and renames it back.
+- With the pool on, the refresh timer (every 2 minutes, origins used in the
+  last 24 hours) also runs without `fetchUpstream`. Without an upstream policy
+  it only advances existing members and never builds new ones.
+
+Scratch daemons from `v2/daemon/tests/helpers.ts`, stub harness,
+`warmPoolFree: 1`, origin = a local clone of digitech-next (12,173 files on the
+Studio, 9,673 on metal-2). Each round commits three files to the origin, waits,
+spawns, waits for ready and stops. 16 rounds per run, all pool hits. Values are
+median/p90 ms.
+
+| Host | Build | Wait | poolClaim | provision | agentBoot | ready − spawnCall |
+| --- | --- | --- | --- | --- | --- | --- |
+| Studio (APFS) | before | 125 s | 3880/7361 | 3930/7445 | 110/112 | 4038/7563 |
+| Studio (APFS) | after | 125 s | 95/129 | 140/193 | 110/113 | 255/305 |
+| Studio (APFS) | after | 15 s | 231/694 | 275/1376 | 112/177 | 391/1595 |
+| metal-2 (ext4) | before | 125 s | 330/354 | 447/473 | 132/140 | 584/621 |
+| metal-2 (ext4) | after | 125 s | 196/227 | 303/328 | 132/141 | 441/471 |
+| metal-2 (ext4) | before | 15 s | 349/406 | 465/584 | 128/156 | 604/1466 |
+| metal-2 (ext4) | after | 15 s | 333/353 | 443/1869 | 133/141 | 587/2012 |
+
+A 125 s wait lets one refresh tick advance the member, so the claim is
+exact. A 15 s wait claims a member one commit behind. `ready` is reported
+without `spawnCall` because the test daemon's spawn call grows about 130 ms per
+spawn in both builds. The 15 s p90s carry 1–2 s `provisionOther` spikes that
+recur at 60 s marks in both builds and are not caused by the pool.
+
+The `agentBoot` rise in production, from 366 to 1321 ms median, comes from the
+harness mix rather than the pool. Per harness, the medians barely moved:
+agy 1314 → 1478, codex 292 → 370, claude 57 → 61 ms. A scheduled agy bee made
+69% of the pool claims, and agy boots in about 1.3 s however the Cell was
+provisioned. The stub's `agentBoot` is the same in both builds.

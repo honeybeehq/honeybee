@@ -506,25 +506,26 @@ export class CellService {
     }
     const tracked: TrackedOrigin = { request, lastUsedAt: usedAt, lastFetchAt: 0 };
     this.origins.set(request.originRepo, tracked);
-    this.ensureUpstreamTimer();
+    this.ensureRefreshTimer();
     return tracked;
   }
 
-  private ensureUpstreamTimer(): void {
-    if (this.upstreamPolicy == null || this.upstreamTimer != null) return;
-    this.upstreamTimer = setInterval(() => this.refreshRecentOrigins(), this.upstreamPolicy.intervalMs);
+  private ensureRefreshTimer(): void {
+    if (this.upstreamTimer != null || (this.upstreamPolicy == null && !this.warmPoolEnabled())) return;
+    this.upstreamTimer = setInterval(() => this.refreshRecentOrigins(), (this.upstreamPolicy ?? DEFAULT_UPSTREAM_REFRESH).intervalMs);
     this.upstreamTimer.unref();
   }
 
   private refreshRecentOrigins(): void {
-    if (this.upstreamPolicy == null) return;
+    if (this.upstreamPolicy == null && !this.warmPoolEnabled()) return;
     const now = Date.now();
+    const recentMs = (this.upstreamPolicy ?? DEFAULT_UPSTREAM_REFRESH).recentMs;
     for (const [originRepo, origin] of this.origins) {
-      if (now - origin.lastUsedAt > this.upstreamPolicy.recentMs) {
+      if (now - origin.lastUsedAt > recentMs) {
         this.origins.delete(originRepo);
         continue;
       }
-      this.scheduleRefresh(origin);
+      this.scheduleRefresh(origin, { grow: this.upstreamPolicy != null });
     }
   }
 
@@ -542,7 +543,7 @@ export class CellService {
       repoName: p.repoName,
       ...(p.warmArtifacts && p.warmArtifacts.length > 0 ? { warmArtifacts: [...p.warmArtifacts] } : {}),
     }, Date.now());
-    this.scheduleRefresh(origin);
+    this.scheduleRefresh(origin, { grow: true });
   }
 
   /**
@@ -550,7 +551,7 @@ export class CellService {
    * resulting Cell base, in a worker off the event loop. Single-flight per
    * repoKey: a burst of spawns for one repo shares one in-flight worker.
    */
-  private scheduleRefresh(origin: TrackedOrigin): void {
+  private scheduleRefresh(origin: TrackedOrigin, opts: { grow: boolean }): void {
     const now = Date.now();
     const policy = this.upstreamPolicy;
     const fetchDue = policy != null && now - origin.lastFetchAt >= policy.maxAgeMs;
@@ -575,6 +576,7 @@ export class CellService {
           cellsRoot: this.cfg.cellsRoot,
           request,
           target,
+          grow: opts.grow,
           maxSize: this.cfg.warmPool?.maxSize ?? 32,
           provisionOpts: {
             disableCow: this.cfg.disableCow ?? false,
