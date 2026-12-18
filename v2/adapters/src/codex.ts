@@ -53,6 +53,7 @@ import {
   type EncodeContext,
   type HarnessAdapter,
   type InterruptContext,
+  type TurnStop,
 } from "./types.ts";
 import { asObject, epochMsFromSeconds, nonEmptyString, toNumber as finiteNumber } from "./types.ts";
 import { quotaSourceId } from "./quota.ts";
@@ -291,16 +292,41 @@ export function codexAdapter(opts: CodexAdapterOptions): HarnessAdapter {
       case "turn/completed": {
         const turn = asObject(params.turn);
         const err = asObject(turn?.error);
-        // Completion is a lifecycle edge, not proof that the provider served
-        // the turn. Failed/interrupted/unknown outcomes preserve boundaries.
+        const willRetry = params.willRetry ?? turn?.willRetry ?? err?.willRetry;
         const evidence = err
           ? errorSignals(String(err.message ?? "codex turn failed"), err.codexErrorInfo)
           : turn?.status === "completed" ? successfulTurnClears() : [];
-        return [...evidence, { kind: "turn_ended", ...(threadId ? { threadId } : {}) }];
+        const failed = turn?.status === "failed" && evidence.length === 0 && (willRetry === false || err !== undefined);
+        const detail = String(err?.message ?? params.message ?? "codex turn failed").slice(0, 500);
+        const stop: TurnStop | undefined = failed ? { reason: "provider_error", stopReason: "failed", detail } : undefined;
+        return [
+          ...evidence,
+          {
+            kind: "turn_ended",
+            ...(threadId ? { threadId } : {}),
+            ...(stop ? { stop } : {}),
+            ...(failed && willRetry === false ? { threadFailed: true } : {}),
+          },
+        ];
+      }
+      case "thread/status/changed": {
+        const status = asObject(params.status);
+        const statusType = typeof params.status === "string" ? params.status : status?.type;
+        if (statusType === "systemError") {
+          const detail = String(status?.message ?? status?.detail ?? params.message ?? "codex thread entered systemError").slice(0, 500);
+          return [{ kind: "thread_error", ...(threadId ? { threadId } : {}), detail, fatal: true, stopReason: "systemError" }];
+        }
+        return [];
       }
       case "error": {
         const err = asObject(params.error);
-        return errorSignals(String(err?.message ?? params.message ?? "codex error"), err?.codexErrorInfo);
+        const message = String(err?.message ?? params.message ?? "codex error");
+        const signals = errorSignals(message, err?.codexErrorInfo);
+        if (signals.length > 0) return signals;
+        if (params.willRetry === false) {
+          return [{ kind: "thread_error", ...(threadId ? { threadId } : {}), detail: message.slice(0, 500), fatal: false, stopReason: "failed" }];
+        }
+        return [];
       }
       case "account/rateLimits/updated":
         return codexRateLimitSignals(params.rateLimits);

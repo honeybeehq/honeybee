@@ -61,7 +61,7 @@ export function deriveBeeView(
   const accountRequired = (opts.agyAgent ?? bee.agent === "agy") && !bee.account
     ? { code: "agy_account_required" as const, message: `this agy session has no agy account; bind one with hive bee swap-account ${bee.name ?? beeId} <agy account>` }
     : undefined;
-  const waitingForYou = accountRequired !== undefined && !working || !working && (flags.includes("auth_needed") || opts.runtimeStartHeld === true || opts.threadWriterLock === "retries_stopped") || opts.deliveryConfirmations?.some(row => row.state === "held") === true || stalledQuotaRecovery || !opts.automaticQuotaRecovery && (state === "idle" || (state === "stopped" && unreadOutput));
+  const waitingForYou = accountRequired !== undefined && !working || !working && (flags.includes("auth_needed") || opts.runtimeStartHeld === true || opts.threadWriterLock === "retries_stopped" || turnStop?.reason === "provider_error") || opts.deliveryConfirmations?.some(row => row.state === "held") === true || stalledQuotaRecovery || !opts.automaticQuotaRecovery && (state === "idle" || (state === "stopped" && unreadOutput));
   return {
     beeId,
     ...(opts.deliveryConfirmations?.length ? { deliveryConfirmations: opts.deliveryConfirmations } : {}),

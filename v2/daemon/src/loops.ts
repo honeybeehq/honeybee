@@ -832,7 +832,7 @@ export class DaemonCore {
       this.log(`obs.skip bee=${obs.beeId} gen=${obs.generation} kind=booted reason=already_${rt.state}`);
       return;
     }
-    if (obs.kind === "turn_ended" && obs.synthetic === true && this.store.undeliveredMessages(obs.beeId).length > 0) {
+    if (obs.kind === "turn_ended" && obs.synthetic === true && rt.bootEvidence === "synthetic" && this.store.undeliveredMessages(obs.beeId).length > 0) {
       // The readyAtSpawn boot-to-ready edge with mail already waiting: the
       // delivery loop opens a real turn this same step (synthetic-boot
       // `running` is provisional — every urgency is eligible there), so
@@ -842,6 +842,11 @@ export class DaemonCore {
       return;
     }
     if (rt.state === target) {
+      if (obs.kind === "turn_ended" && obs.threadFailed === true && rt.state === "idle") {
+        if (obs.stop) this.store.recordTurnStop(obs.beeId, obs.generation, obs.stop);
+        this.stopFailedThread(obs.beeId, obs.generation, obs.stop?.stopReason ?? "systemError");
+        return;
+      }
       this.log(`obs.skip bee=${obs.beeId} gen=${obs.generation} kind=${obs.kind} reason=already_${target}`);
       return;
     }
@@ -912,9 +917,18 @@ export class DaemonCore {
         obs.kind === "turn_ended" && obs.synthetic !== true ? { recordOutput: true, endedQuiet: obs.endedQuiet, lastMessage: obs.lastMessage, stop: obs.stop } : this.turnOpenerOf(obs),
       );
       if (obs.kind === "turn_ended" && obs.stop && obs.held) this.holdStoppedTurn(obs.beeId, obs.generation, obs.stop, obs.held);
+      if (obs.kind === "turn_ended" && obs.threadFailed === true) {
+        this.stopFailedThread(obs.beeId, obs.generation, obs.stop?.stopReason ?? "systemError");
+      }
       this.log(`obs.${obs.kind} bee=${obs.beeId} gen=${obs.generation}${obs.synthetic ? " synthetic" : ""}`);
       if ((obs.kind === "turn_ended" && obs.synthetic !== true) || obs.kind === "exited") this.onTranscriptQuiet(obs.beeId, obs.generation, obs.kind);
     }
+  }
+
+  private stopFailedThread(beeId: string, generation: number, reason: string): void {
+    if (this.store.hasPendingStopCommand(beeId, generation)) return;
+    this.store.enqueueCommand("stop", beeId, { cause: "stopped_by_system", reason: "thread_system_error" });
+    this.log(`policy.thread_failed_stop bee=${beeId} gen=${generation} reason=${reason}`);
   }
 
   private turnTriggerSourceOf(msg: MessageRow, peer: boolean): TurnTriggerSource {

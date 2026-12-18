@@ -431,3 +431,50 @@ test("codex: only an unrecognised thread/resume error logs a warning", (t) => {
   assert.equal(warn.mock.callCount(), 1);
   assert.match(String(warn.mock.calls[0]!.arguments[0]), /thread\/resume error not recognised.*-32600.*held by a different writer/);
 });
+
+test("codex: thread/status/changed systemError and non-retryable failed turn emit provider_error stop and thread failure", () => {
+  const errLine = JSON.stringify({
+    jsonrpc: "2.0",
+    method: "error",
+    params: { threadId: "t-err", turnId: "u-1", error: { message: '{"detail":"Bad Request"}' }, willRetry: false },
+  });
+  assert.deepEqual(adapter.parseLine(errLine), [
+    { kind: "thread_error", threadId: "t-err", detail: '{"detail":"Bad Request"}', fatal: false, stopReason: "failed" },
+  ]);
+
+  const statusLine = JSON.stringify({
+    jsonrpc: "2.0",
+    method: "thread/status/changed",
+    params: { threadId: "t-err", status: { type: "systemError" } },
+  });
+  assert.deepEqual(adapter.parseLine(statusLine), [
+    { kind: "thread_error", threadId: "t-err", detail: "codex thread entered systemError", fatal: true, stopReason: "systemError" },
+  ]);
+
+  const completedLine = JSON.stringify({
+    jsonrpc: "2.0",
+    method: "turn/completed",
+    params: {
+      threadId: "t-err",
+      willRetry: false,
+      turn: { id: "u-1", status: "failed", error: { message: '{"detail":"Bad Request"}' } },
+    },
+  });
+  assert.deepEqual(adapter.parseLine(completedLine), [
+    {
+      kind: "turn_ended",
+      threadId: "t-err",
+      stop: { reason: "provider_error", stopReason: "failed", detail: '{"detail":"Bad Request"}' },
+      threadFailed: true,
+    },
+  ]);
+
+  assert.deepEqual(
+    adapter.parseLine(JSON.stringify({ jsonrpc: "2.0", method: "thread/status/changed", params: { threadId: "t-err", status: { type: "idle" } } })),
+    [],
+  );
+  assert.deepEqual(
+    adapter.parseLine(JSON.stringify({ jsonrpc: "2.0", method: "thread/status/changed", params: { threadId: "t-err", status: { type: "active" } } })),
+    [],
+  );
+});

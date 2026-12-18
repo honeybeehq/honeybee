@@ -46,7 +46,8 @@ export type AdapterSignal =
    * threads on the root bee's stream.
    */
   | { kind: "turn_started"; turnId?: string; threadId?: string }
-  | { kind: "turn_ended"; threadId?: string; stop?: TurnStop }
+  | { kind: "turn_ended"; threadId?: string; stop?: TurnStop; threadFailed?: boolean }
+  | { kind: "thread_error"; threadId?: string; detail: string; fatal: boolean; stopReason?: string }
   /**
    * The provider served real work inside the current turn (model output, a
    * tool call). Only adapters with `reportsTurnProgress` emit it; its absence

@@ -59,6 +59,7 @@ let threadId = null;
 let turnTimer = null;
 let currentTurnId = null;
 let lateEffect = null;
+let threadSystemError = false;
 process.on("SIGTERM", () => {
   if (lateEffect && rollout) {
     appendFileSync(rollout, JSON.stringify({ type: "fixture_late_effect", nonce: lateEffect }) + "\n");
@@ -89,7 +90,7 @@ rl.on("line", (raw) => {
       return;
     case "thread/read":
       if (msg.params?.threadId !== threadId) emit({id: msg.id, error: {code: -32600, message: "unknown thread"}});
-      else emit({id: msg.id, result: {thread: {id: threadId, cwd: process.cwd(), status: {type: currentTurnId ? "active" : "idle"}, turns: currentTurnId ? [{id: currentTurnId, status: "inProgress"}] : []}}});
+      else emit({id: msg.id, result: {thread: {id: threadId, cwd: process.cwd(), status: {type: threadSystemError ? "systemError" : currentTurnId ? "active" : "idle"}, turns: currentTurnId ? [{id: currentTurnId, status: "inProgress"}] : []}}});
       return;
     case "thread/start":
       threadId = randomUUID();
@@ -120,6 +121,16 @@ rl.on("line", (raw) => {
       else setTimeout(() => emit({ id: msg.id, result: {} }), Number(process.env.FAKE_CODEX_RECONNECT_DELAY_MS ?? "0"));
       return;
     case "turn/start": {
+      if (threadSystemError) {
+        if (process.env.FAKE_CODEX_SYSTEM_ERROR_REFUSE === "1") {
+          emit({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "thread is in systemError" } });
+        }
+        return;
+      }
+      if (process.env.FAKE_CODEX_REFUSE_MARKER && existsSync(process.env.FAKE_CODEX_REFUSE_MARKER)) {
+        emit({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "thread is in systemError" } });
+        return;
+      }
       if (process.env.FAKE_DELIVERY_REFUSE_ONCE === "1") {
         delete process.env.FAKE_DELIVERY_REFUSE_ONCE;
         emit({jsonrpc: "2.0", id: msg.id, error: {code: -32600, message: "fixture refused before acceptance"}});
@@ -171,6 +182,18 @@ rl.on("line", (raw) => {
         };
         if (quotaMode === "delayed") turnTimer = setTimeout(fail, 200);
         else fail();
+        return;
+      }
+      if (String(text).includes("@systemError")) {
+        const error = { message: '{"detail":"Bad Request"}' };
+        if (process.env.FAKE_CODEX_REFUSE_MARKER && String(text).includes("@systemErrorRefuse")) {
+          writeFileSync(process.env.FAKE_CODEX_REFUSE_MARKER, "systemError");
+        }
+        threadSystemError = true;
+        currentTurnId = null;
+        emit({ jsonrpc: "2.0", method: "error", params: { threadId, turnId, error, willRetry: false } });
+        emit({ jsonrpc: "2.0", method: "thread/status/changed", params: { threadId, status: { type: "systemError" } } });
+        emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error }, willRetry: false } });
         return;
       }
       if (String(text).includes("@quiet")) {

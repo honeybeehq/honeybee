@@ -6209,7 +6209,41 @@ export class CoreStore {
 
   private applyTurnEndTrigger(beeId: string, generation: number, at: number, endedQuiet?: boolean, stop?: import("./quota.ts").TurnStop): TurnTrigger | null {
     const open = this.openTurnOf(beeId, generation);
-    return open === null ? null : this.writeTurnTrigger(beeId, { ...open, endedAt: at, ...(endedQuiet !== undefined ? { endedQuiet } : {}), ...(stop ? { stop } : {}) });
+    if (open !== null) {
+      return this.writeTurnTrigger(beeId, { ...open, endedAt: at, ...(endedQuiet !== undefined ? { endedQuiet } : {}), ...(stop ? { stop } : {}) });
+    }
+    if (!stop) return null;
+    const existing = this.mustGetBee(beeId).lastTurnTrigger;
+    const base = existing !== null && existing.generation === generation
+      ? existing
+      : { kind: "other" as const, from: null, messageId: null, generation, startedAt: at, humanAt: null };
+    return this.writeTurnTrigger(beeId, { ...base, endedAt: at, ...(endedQuiet !== undefined ? { endedQuiet } : {}), stop });
+  }
+
+  recordTurnStop(beeId: string, generation: number, stop: import("./quota.ts").TurnStop): { applied: boolean } {
+    return this.tx(() => {
+      this.mustGetBee(beeId);
+      const current = this.currentRuntime(beeId);
+      if (!current || current.generation !== generation || current.state === "stopped") return { applied: false };
+      const existing = this.mustGetBee(beeId).lastTurnTrigger;
+      if (
+        existing !== null
+        && existing.generation === generation
+        && existing.endedAt !== null
+        && existing.stop?.reason === stop.reason
+        && existing.stop?.stopReason === stop.stopReason
+        && existing.stop?.detail === stop.detail
+      ) {
+        return { applied: false };
+      }
+      const at = this.now();
+      const base: TurnTrigger = existing !== null && existing.generation === generation
+        ? existing
+        : { kind: "other", from: null, messageId: null, generation, startedAt: at, humanAt: null, endedAt: null };
+      const turnTrigger = this.writeTurnTrigger(beeId, { ...base, endedAt: base.endedAt ?? at, stop });
+      this.audit("runtime.updated", beeId, { runtime: current, turnTrigger });
+      return { applied: true };
+    });
   }
 
   // -------------------------------------------------------------------------

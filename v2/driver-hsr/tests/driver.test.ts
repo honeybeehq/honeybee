@@ -1083,3 +1083,44 @@ test("codex native subagent lifecycle cannot start or end the root bee turn", (t
   assert.equal(processState.turnId, null);
   assert.equal(ofKind(driver.observe(), "turn_ended").length, 1);
 });
+
+test("codex thread_error scopes by threadId and marks only the root thread failed", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "hive-drv-codex-syserr-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const driver = new RuntimeHost({
+    sessionLogDir: join(dir, "logs"),
+    resolve: () => { throw new Error("state-machine test does not spawn"); },
+  });
+  const processState = {
+    beeId: "codex-syserr-scope",
+    generation: 1,
+    phase: "running" as "booting" | "running" | "idle",
+    sessionId: "root-thread",
+    turnId: "root-turn" as string | null,
+    realEvidence: true,
+    turn: { messageIds: [] as number[], progressed: false, observedFromStart: true },
+  };
+  const onSignal = (signal: AdapterSignal) => {
+    (driver as unknown as { onSignal(p: typeof processState, signal: AdapterSignal): void })
+      .onSignal(processState, signal);
+  };
+
+  onSignal({ kind: "thread_error", threadId: "child-thread", detail: "child failed", fatal: true, stopReason: "systemError" });
+  assert.equal(processState.phase, "running");
+  assert.deepEqual(driver.observe(), []);
+
+  onSignal({ kind: "thread_error", threadId: "root-thread", detail: '{"detail":"Bad Request"}', fatal: false, stopReason: "failed" });
+  assert.equal(processState.phase, "running");
+  assert.deepEqual(driver.observe(), []);
+
+  onSignal({ kind: "thread_error", threadId: "root-thread", detail: "codex thread entered systemError", fatal: true, stopReason: "systemError" });
+  assert.equal(processState.phase, "idle");
+  assert.equal(processState.turnId, null);
+  const events = driver.observe();
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.kind, "turn_ended");
+  assert.equal(events[0]?.threadFailed, true);
+  assert.equal(events[0]?.stop?.reason, "provider_error");
+  assert.equal(events[0]?.stop?.stopReason, "systemError");
+  assert.match(events[0]?.stop?.detail ?? "", /Bad Request/);
+});

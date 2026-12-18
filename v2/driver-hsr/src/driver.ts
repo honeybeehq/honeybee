@@ -176,6 +176,8 @@ interface Runtime {
   confirmedDeliveries: Set<number>;
   reconnectReplies: Map<string, string | null>;
   stopCause: StopCause | null;
+  threadError?: { detail: string; stopReason: string };
+  threadFailed?: { detail: string; stopReason: string };
   killTimer: NodeJS.Timeout | null;
   stdoutRest: Buffer;
   exited: boolean;
@@ -210,6 +212,7 @@ interface RecoveredAdapterContext {
   confirmedDeliveries: Set<number>;
   reconnectReplies: Map<string, string | null>;
   quiet: TurnQuiet;
+  threadFailed?: { detail: string; stopReason: string };
 }
 
 function recoverAdapterContext(
@@ -222,6 +225,8 @@ function recoverAdapterContext(
   let sessionId = providerSessionId;
   let turnId: string | null = null;
   let phase: "running" | "idle" | undefined;
+  let threadError: { detail: string; stopReason: string } | undefined;
+  let threadFailed: { detail: string; stopReason: string } | undefined;
   const confirmedDeliveries = new Set<number>();
   const reconnectReplies = new Map<string, string | null>();
   let fd: number | null = null;
@@ -260,10 +265,42 @@ function recoverAdapterContext(
             confirmedDeliveries.delete(signal.messageId);
             continue;
           }
-          if (signal.kind !== "turn_started" && signal.kind !== "turn_ended") continue;
+          if (signal.kind !== "turn_started" && signal.kind !== "turn_ended" && signal.kind !== "thread_error") continue;
           if (signal.threadId && sessionId && signal.threadId !== sessionId) continue;
-          if (signal.kind === "turn_started") { turnId = signal.turnId ?? null; phase = "running"; }
-          else { turnId = null; quiet.end(); phase = "idle"; }
+          if (signal.kind === "thread_error") {
+            if (signal.fatal) {
+              const rawDetail = threadError?.detail ?? threadFailed?.detail ?? signal.detail;
+              const detail = rawDetail.startsWith("codex thread systemError") || rawDetail === signal.detail
+                ? rawDetail
+                : `codex thread systemError: ${rawDetail}`.slice(0, 500);
+              threadFailed = { detail, stopReason: signal.stopReason ?? "systemError" };
+              threadError = undefined;
+              turnId = null;
+              quiet.end();
+              phase = "idle";
+            } else {
+              threadError = { detail: signal.detail, stopReason: signal.stopReason ?? "failed" };
+            }
+            continue;
+          }
+          if (signal.kind === "turn_started") {
+            turnId = signal.turnId ?? null;
+            phase = "running";
+            threadError = undefined;
+          } else {
+            if (signal.threadFailed === true || (signal.stop?.reason === "provider_error" && threadError !== undefined)) {
+              if (!threadFailed) {
+                threadFailed = {
+                  detail: (signal.stop?.detail ?? threadError?.detail ?? "codex turn failed").slice(0, 500),
+                  stopReason: signal.stop?.stopReason ?? threadError?.stopReason ?? "failed",
+                };
+              }
+            }
+            threadError = undefined;
+            turnId = null;
+            quiet.end();
+            phase = "idle";
+          }
         }
       }
       rest = Buffer.from(data.subarray(lineStart));
@@ -272,7 +309,7 @@ function recoverAdapterContext(
   } finally {
     if (fd != null) closeSync(fd);
   }
-  return { sessionId, turnId, confirmedDeliveries, reconnectReplies, quiet, phase };
+  return { sessionId, turnId, confirmedDeliveries, reconnectReplies, quiet, phase, ...(threadFailed ? { threadFailed } : {}) };
 }
 
 export class ReconnectToolsControlError extends Error {
@@ -939,7 +976,7 @@ export class RuntimeHost implements RuntimeDriver {
     this.refreshDeliveryProtocol(p);
     if (p.exited || !p.processIdentity || !p.deliveryProtocol?.authenticated || p.socketBroken
       || !p.socket || p.socket.destroyed || !p.socket.writable || !p.deliveryProtocol.supported && !p.deliveryProtocol.legacy
-      || p.phase === "booting" || p.stopCause || p.phase === "running" && !p.adapter.acceptsMidTurn) return "not_ready";
+      || p.phase === "booting" || p.stopCause || p.threadFailed || p.phase === "running" && !p.adapter.acceptsMidTurn) return "not_ready";
     const wireLine = p.adapter.encodeMessage(body, { sessionId: p.sessionId, messageId, deliveryId: deliveryIdOf(p.beeId, p.generation, messageId), turnActive: p.phase === "running", turnId: p.turnId, freshTurn: options?.freshTurn });
     if (wireLine == null) return "not_ready";
     return { wireLine, digest: createHash("sha256").update(wireLine).digest("hex"), host: p.processIdentity,
@@ -985,7 +1022,7 @@ export class RuntimeHost implements RuntimeDriver {
     if (this.reconnecting.has(`${beeId}:${generation}`)) return refused("not_ready");
     if (p.degraded || p.adapter == null) return refused("not_ready");
     if (p.phase === "booting") return refused("not_ready");
-    if (p.stopCause != null) return refused("not_ready");
+    if (p.stopCause != null || p.threadFailed != null) return refused("not_ready");
     if (p.phase === "running" && !p.adapter.acceptsMidTurn) {
       return refused("not_ready");
     }
@@ -1499,6 +1536,7 @@ export class RuntimeHost implements RuntimeDriver {
             confirmedDeliveries: recovered.confirmedDeliveries,
             reconnectReplies: recovered.reconnectReplies,
             stopCause: null,
+            ...(recovered.threadFailed ? { threadFailed: recovered.threadFailed } : {}),
             killTimer: null,
             stdoutRest: Buffer.alloc(0),
             exited: false,
@@ -1778,7 +1816,7 @@ export class RuntimeHost implements RuntimeDriver {
 
   private onSignal(p: Runtime, signal: ReturnType<HarnessAdapter["parseLine"]>[number], sourceId: string, rawLine: string): void | boolean {
     if (
-      (signal.kind === "turn_started" || signal.kind === "turn_ended")
+      (signal.kind === "turn_started" || signal.kind === "turn_ended" || signal.kind === "thread_error")
       && signal.threadId
       && p.sessionId
       && signal.threadId !== p.sessionId
@@ -1827,10 +1865,50 @@ export class RuntimeHost implements RuntimeDriver {
         return;
       }
       case "turn_started": {
+        p.threadError = undefined;
         if (signal.turnId) p.turnId = signal.turnId;
         if (p.phase !== "idle") return;
         p.phase = "running";
         this.events.push({ beeId: p.beeId, generation: p.generation, kind: "turn_started" });
+        return;
+      }
+      case "thread_error": {
+        if (!signal.fatal) {
+          p.threadError = { detail: signal.detail, stopReason: signal.stopReason ?? "failed" };
+          return;
+        }
+        const rawDetail = p.threadError?.detail ?? p.threadFailed?.detail ?? signal.detail;
+        const detail = rawDetail.startsWith("codex thread systemError") || rawDetail === signal.detail
+          ? rawDetail
+          : `codex thread systemError: ${rawDetail}`.slice(0, 500);
+        const stopReason = signal.stopReason ?? "systemError";
+        p.threadFailed = { detail, stopReason };
+        p.threadError = undefined;
+        const stop = { reason: "provider_error" as const, stopReason, detail };
+        if (p.phase === "running") {
+          const outcome = p.quiet?.end() ?? {};
+          const lastMessage = outcome.said === undefined ? null : lastMessageExcerpt(outcome.said);
+          p.turnId = null;
+          p.turn = freshTurn();
+          p.phase = "idle";
+          this.events.push({
+            beeId: p.beeId,
+            generation: p.generation,
+            kind: "turn_ended",
+            ...(outcome.quiet !== undefined ? { endedQuiet: outcome.quiet } : {}),
+            ...(lastMessage === null ? {} : { lastMessage }),
+            stop,
+            threadFailed: true,
+          });
+          return;
+        }
+        this.events.push({
+          beeId: p.beeId,
+          generation: p.generation,
+          kind: "turn_ended",
+          stop,
+          threadFailed: true,
+        });
         return;
       }
       case "turn_progress": {
@@ -1838,7 +1916,16 @@ export class RuntimeHost implements RuntimeDriver {
         return;
       }
       case "turn_ended": {
-        const held = signal.stop && HELD_TURN_STOP_REASONS.has(signal.stop.reason) ? this.turnEvidence(p) : null;
+        const newlyFailed = signal.threadFailed === true || (signal.stop?.reason === "provider_error" && p.threadError !== undefined);
+        if (newlyFailed && !p.threadFailed) {
+          p.threadFailed = {
+            detail: (signal.stop?.detail ?? p.threadError?.detail ?? "codex turn failed").slice(0, 500),
+            stopReason: signal.stop?.stopReason ?? p.threadError?.stopReason ?? "failed",
+          };
+        }
+        const effectiveStop = signal.stop ?? (newlyFailed && p.threadFailed ? { reason: "provider_error" as const, stopReason: p.threadFailed.stopReason, detail: p.threadFailed.detail } : undefined);
+        p.threadError = undefined;
+        const held = effectiveStop && HELD_TURN_STOP_REASONS.has(effectiveStop.reason) ? this.turnEvidence(p) : null;
         const outcome = p.quiet?.end() ?? {};
         const lastMessage = outcome.said === undefined ? null : lastMessageExcerpt(outcome.said);
         p.turnId = null;
@@ -1851,7 +1938,8 @@ export class RuntimeHost implements RuntimeDriver {
           kind: "turn_ended",
           ...(outcome.quiet !== undefined ? { endedQuiet: outcome.quiet } : {}),
           ...(lastMessage === null ? {} : { lastMessage }),
-          ...(signal.stop ? { stop: signal.stop } : {}),
+          ...(effectiveStop ? { stop: effectiveStop } : {}),
+          ...(newlyFailed || p.threadFailed ? { threadFailed: true } : {}),
           ...(held ? { held } : {}),
         });
         return;
