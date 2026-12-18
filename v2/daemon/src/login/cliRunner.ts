@@ -118,7 +118,7 @@ export class CliRunner implements LoginRunner {
       return host.fail({ ...err("cli_missing", `The ${account.harness} CLI could not run on this node (tried ${search.tried.join(", ")}). ${recipe.login.unrunnableHint ?? "Install it, then retry."}`), cli }, true);
     }
     if (cursorAgent && runnable) host.log(`account.login.cursor_command flow=${host.flowId} path=${runnable}`);
-    const resolution = { env, ...(host.executableFallbackDirs ? { fallbackDirs: host.executableFallbackDirs } : {}) };
+    const resolution = { env, dataDir: host.cfg.dataDir, ...(host.executableFallbackDirs ? { fallbackDirs: host.executableFallbackDirs } : {}) };
     const command = runnable ?? resolveExecutable(launchCommand, resolution)?.path;
     if (!command) {
       const vendorDefault = launchCommand === recipe.login.command;

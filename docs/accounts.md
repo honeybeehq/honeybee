@@ -83,6 +83,12 @@ validated and captured.
 - `--no-wait` starts the flow and returns. Use `login-status` to follow it and
   `login-cancel` to stop it.
 
+On macOS, Apiary registers a verified download in the local daemon data
+directory as `apiary-claude.json` or `apiary-codex.json`. The record points
+to the kernel profile’s harnesses directory. Login, version checks and
+sessions prefer PATH and vendor installs. An executable that failed its
+version check is skipped only until the file changes.
+
 ### Capture
 
 `capture` is the recovery path when the sign-in already completed outside a flow.

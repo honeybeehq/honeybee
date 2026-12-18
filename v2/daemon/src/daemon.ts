@@ -2331,7 +2331,7 @@ export class HiveDaemon {
     // keeps the bare name — the OS ENOENT stays the honest diagnostic and
     // the driver's exit detail names the executable.
     const cursorAgent = adapterName === "cursor" && env.AGENT_CLI_CREDENTIAL_STORE === "memory" ? this.accounts?.cursorAgentCommandFor(spec.command) ?? null : null;
-    const { command, resolution } = resolveSpawnCommand(cursorAgent ?? spec.command, { env });
+    const { command, resolution } = resolveSpawnCommand(cursorAgent ?? spec.command, { env, dataDir: this.cfg.dataDir });
     if (resolution.source !== "configured_path") {
       this.log(`spawn.resolve bee=${beeId} executable=${resolution.executable} source=${resolution.source}${resolution.path ? ` path=${resolution.path}` : ""}`);
     }
@@ -8397,7 +8397,7 @@ export class HiveDaemon {
     const harnesses: HarnessFact[] = [];
     for (const [harness, spec] of Object.entries(this.cfg.agents)) {
       const env = { ...(process.env as Record<string, string>), ...(spec.env ?? {}) };
-      const resolved = resolveExecutable(spec.command, { env });
+      const resolved = resolveExecutable(spec.command, { env, dataDir: this.cfg.dataDir });
       const kinds = [harness, spec.adapter ?? harness];
       const unisolated = kinds.map((kind) => this.accounts?.isolationRefusal(kind) ?? null).find((reason) => reason !== null) ?? null;
       const nativeKind = kinds.find((kind) => this.accounts?.nativeRecipe(kind));
