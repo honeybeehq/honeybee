@@ -141,8 +141,13 @@ home and credentials stay the same, the daemon logs
 
 ### Claude
 
-- `claude-browser` returns approval to a one-use localhost callback on this
-  computer. Honeybee checks the state and exchanges the grant with PKCE.
+- `claude-browser` runs Claude Code’s own login on this computer and forwards
+  its browser launch URL. Claude Code owns the localhost callback and PKCE.
+  For centrally managed accounts the authority still takes the grant in place.
+  An explicitly requested local browser login for an adopted Claude or Codex
+  account runs the original CLI in its native environment. It must exit
+  successfully and the subscription must be present in that same location.
+  Honeybee never captures that login into a managed account.
   The default `claude-oauth` accepts a pasted response from any computer.
 - On macOS the credential lives in the Keychain item for the account home. The
   vault keeps it as `.credentials.json`. Honeybee names the item's account the

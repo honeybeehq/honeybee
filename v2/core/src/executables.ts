@@ -77,6 +77,8 @@ function bareCandidates(command: string, opts: ResolveExecutableOptions): Resolv
   const env = opts.env ?? process.env;
   const fallbackDirs = opts.fallbackDirs ?? [...EXECUTABLE_FALLBACK_DIRS, ...(VENDOR_INSTALL_DIRS[command] ?? [])];
   return [
+    ...(process.platform === "darwin" && (command === "claude" || command === "codex") && !opts.fallbackDirs
+      ? [{ path: resolve(homedir(), ".apiary", "kernel", "harnesses", command), source: "fallback" as const }] : []),
     ...(env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => ({ path: resolve(dir, command), source: "PATH" as const })),
     ...fallbackDirs.map((dir) => ({ path: resolve(dir, command), source: "fallback" as const })),
   ];
