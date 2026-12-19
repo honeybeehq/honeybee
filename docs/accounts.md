@@ -562,7 +562,8 @@ entire reply is one such envelope, it ends the turn with
 `UNAUTHENTICATED` or sign-in wording also flags `auth_needed`. A reply of at
 most 4,000 characters that starts with ⚠ or `agent executor error:` and has
 sign-in wording (for example `refresh token`) is also a `provider_error` and
-flags `auth_needed`. Prose that merely mentions an error is a normal turn.
+flags `auth_needed`. Prose that merely mentions an error is a normal turn. A bee
+with a `provider_error` stop counts as waiting for you while it is not working.
 
 #### agy RPC shapes
 
@@ -591,6 +592,9 @@ starts. The raw stop also rides `runtime.updated` deltas as
 `turnTrigger.stop` (`bee.lastTurnTrigger.stop`). `accountPin` is the pin that
 applies to the bee's tags and parents. After an explicit move it can differ
 from `bee.account`.
+
+`turnStop` is not only for agy: a failed Codex turn sets it with
+`provider_error` (see [Failed Codex turns](./README.md#failed-codex-turns)).
 
 Accounts: `account.get` adds `rateLimit: {at, resetsAt: number | null, beeId,
 generation} | null`, `pins: AccountPin[]` and `agyAuthMethod` (`oauth-personal`,

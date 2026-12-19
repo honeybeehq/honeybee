@@ -2,7 +2,7 @@
 
 # honeybee
 
-`honeybee` is a small tmux-backed cockpit for interactive AI bees. Its CLI is `hive`.
+`honeybee` is a small cockpit for interactive AI bees. Its CLI is `hive`.
 
 See the [Apiary–Honeybee compatibility matrix](./compatibility.md) for
 generated release reports, recommended pins, current support, and the meaning of
@@ -54,6 +54,12 @@ hive x fixer "Fix the failing test in ids.ts" --agent codex
 A send is attributed to its caller. A CLI send from inside a bee uses `HIVE_BEE_ID` (or `HIVE_SESSION_ID`), and the daemon attributes any process a bee's runtime started to that bee, whatever `--sender` says. Without a session identity, a CLI send is attributed to the operator; scripted notices pass `--sender-kind automation` to get the automation envelope. Only authenticated Apiary human chat counts as human input for human-first scheduling: an operator label or `--sender-kind human` alone does not, and `hive buz send --sender-human` is refused.
 
 `hive mailbox <bee>` shows queued and delivered mail. `hive buz send` and `hive buz inbox` remain as v1 compatibility aliases onto the same mailbox.
+
+## Failed Codex turns
+
+When Codex reports a bee's thread as `systemError`, or a turn fails and Codex says it will not retry, Honeybee records the failure in the bee view's `turnStop` (`reason: "provider_error"`, `stopReason: "systemError"` or `"failed"`, the error text in `detail`) and stops the runtime (`stopped_by_system`). The next message starts a new runtime generation that resumes the same thread.
+
+A failed turn that Codex does not mark as final records the same `turnStop` but leaves the runtime up. A turn failure recognised as a sign-in or usage-limit error raises the `auth_needed` or `resource_blocked` flag instead; `systemError` stops the runtime whatever caused it. A bee with a `provider_error` stop counts as waiting for you while it is not working.
 
 ## skep
 
