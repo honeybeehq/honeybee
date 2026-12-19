@@ -135,3 +135,62 @@ harness mix rather than the pool. Per harness, the medians barely moved:
 agy 1314 → 1478, codex 292 → 370, claude 57 → 61 ms. A scheduled agy bee made
 69% of the pool claims, and agy boots in about 1.3 s however the Cell was
 provisioned. The stub's `agentBoot` is the same in both builds.
+
+## Warm-pool claims slower than a cold Cell on metal-2 (2026-12-19)
+
+After the fix above, metal-2 pool claims for digitech-next (about 14,100
+files) still took 4826, 5313 and 5472 ms. A cold clone provision of the same
+tree takes about 1.5 s.
+
+Apiary pins every Cell to its Product's integrated tip
+(`refs/apiary/home-main`). On metal-2 that tip was 698 commits and 4,646 files
+ahead of the origin's `origin/main`, which nothing fetches there. The pool
+kept its members at the Cell base, `origin/main`, so every claim was a delta
+across that whole gap. The member was cloned before Apiary added the newest
+commit to the origin, so the claim had to fetch. `--negotiation-tip` offers
+only the member's HEAD, which is the stale base, so the origin re-sent every
+object since then: 4.8 s and 28 MB for a single new commit, then a 4,646-file
+checkout. The scratch benchmark above did not catch this because its spawns
+were unpinned and so always wanted the base.
+
+The fix: the pool now parks members at the sha the origin's latest fresh
+spawn provisioned, when that sha has commits the Cell base lacks
+(`poolTargetSha`). A claim then fetches and checks out only what landed since
+the previous spawn. An older pin (an ancestor of the base) and an unpinned
+spawn still follow the base. Revives and restores re-provision old shas, so
+they do not move the target. A restarted daemon seeds the target from each
+origin's newest Cell row, so an activation does not move members back to the
+stale base.
+
+Scratch daemons from `v2/daemon/tests/helpers.ts`, stub harness,
+`warmPoolFree: 1`, metal-2 ext4. The origin is a local clone of digitech-next
+with `origin/main` at 8ec5beec and `refs/apiary/home-main` at 4459839e (14,152
+files at the spawned commits). Each round adds a 3-file commit, waits 20 s,
+spawns, waits for first output and stops. In the pinned run each new commit
+lands on `refs/apiary/home-main` and the spawn passes its sha, as Apiary does.
+In the unpinned run commits land on the origin's `main` and the spawn passes
+no sha. There are 16 rounds after one cold warm-up spawn. Values are
+median/p90 ms. `ready − spawnCall` leaves out the test daemon's growing spawn
+call, as above.
+
+| Spawns | Build | Pool hits | poolClaim | provision | ready − spawnCall |
+| --- | --- | --- | --- | --- | --- |
+| pinned | before | 15/16 | 5461/5612 | 5594/5791 | 5743/5946 |
+| pinned | after | 16/16 | 432/457 | 559/592 | 708/756 |
+| unpinned | before | 16/16 | 404/559 | 532/702 | 689/872 |
+| unpinned | after | 16/16 | 405/553 | 534/698 | 696/853 |
+
+The same bench on the Studio (APFS). The origin there has no
+`refs/apiary/home-main`, so the pin is `origin/main` (14,215 files) and the
+stale base is `origin/main~300`. Its scratch members were `clone` mode.
+
+| Spawns | Build | Pool hits | poolClaim | provision | ready − spawnCall |
+| --- | --- | --- | --- | --- | --- |
+| pinned | before | 16/16 | 983/1024 | 1028/1067 | 1131/1150 |
+| pinned | after | 16/16 | 286/295 | 326/335 | 403/443 |
+| unpinned | before | 16/16 | 273/282 | 312/324 | 418/439 |
+| unpinned | after | 16/16 | 274/286 | 316/328 | 393/429 |
+
+The before run's one miss was a cold provision (1265 ms) while the member was
+still being rebuilt. A cold clone provision of this tree takes 1.3 to 1.5 s,
+so before the fix the pool was about four times slower than having no pool.

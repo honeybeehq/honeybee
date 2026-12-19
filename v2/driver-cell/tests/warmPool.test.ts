@@ -16,6 +16,7 @@ import {
   claimFromPool,
   listPoolMembers,
   poolMemberCount,
+  poolTargetSha,
   reapPool,
   repoKeyFor,
 } from "../src/warmPool.ts";
@@ -276,6 +277,30 @@ test("claim returns null (cold fallback) when the pool is empty", () => {
     const wrapperDir = cellPaths(cellsRoot, req.wrapper, req.repoName, req.cellId).wrapperDir;
     // Only box/ exists (the seed); no space checkout was created.
     assert.deepEqual(readdirSync(wrapperDir), ["box"]);
+  } finally {
+    cleanup();
+  }
+});
+
+/** A commit on a side branch the origin's HEAD stays off, like Apiary's integrated tip. */
+function commitBeside(repo: string, branch: string, file: string): string {
+  g(repo, ["checkout", "-q", "-B", branch]);
+  const sha = commitOn(repo, file, `${branch}\n`, `on ${branch}`);
+  g(repo, ["checkout", "-q", "main"]);
+  return sha;
+}
+
+test("poolTargetSha follows a spawn pin with commits the Cell base lacks, and the base otherwise", () => {
+  const { origin, cleanup } = setup();
+  try {
+    assert.equal(poolTargetSha(origin.repo), origin.sha, "no pin: the Cell base");
+    assert.equal(poolTargetSha(origin.repo, origin.sha), origin.sha, "an unpinned spawn equals the base");
+    const ahead = commitBeside(origin.repo, "integrated", "src/ahead.ts");
+    assert.equal(poolTargetSha(origin.repo, ahead), ahead, "a pin ahead of the base wins");
+    const base2 = commitOn(origin.repo, "src/base2.ts", "export const b = 2;\n", "base moves on");
+    assert.equal(poolTargetSha(origin.repo, ahead), ahead, "a diverged pin still has commits the base lacks");
+    assert.equal(poolTargetSha(origin.repo, origin.sha), base2, "an older pin follows the base");
+    assert.equal(poolTargetSha(origin.repo, "f".repeat(40)), base2, "a sha the origin lacks follows the base");
   } finally {
     cleanup();
   }

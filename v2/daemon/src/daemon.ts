@@ -4776,16 +4776,16 @@ export class HiveDaemon {
    * `<repo>-space-<hash(id)>` — deterministically from the bee, so a replayed
    * spawn maps to the same paths. Nothing is written here.
    */
-  private recentCellOrigins(store: CoreStore): { originRepo: string; repoName: string; usedAt: number }[] {
+  private recentCellOrigins(store: CoreStore): { originRepo: string; repoName: string; usedAt: number; spawnSha: string }[] {
     const since = Date.now() - DEFAULT_UPSTREAM_REFRESH.recentMs;
-    const latest = new Map<string, { originRepo: string; repoName: string; usedAt: number }>();
+    const latest = new Map<string, { originRepo: string; repoName: string; usedAt: number; spawnSha: string }>();
     for (const row of store.listCells()) {
       if (row.state === "removed" || row.createdAt < since) continue;
       const parsed = parseSpaceName(row.spaceName);
       if (parsed == null) continue;
       const known = latest.get(row.originRepo);
       if (known == null || known.usedAt < row.createdAt) {
-        latest.set(row.originRepo, { originRepo: row.originRepo, repoName: parsed.repoName, usedAt: row.createdAt });
+        latest.set(row.originRepo, { originRepo: row.originRepo, repoName: parsed.repoName, usedAt: row.createdAt, spawnSha: row.sha });
       }
     }
     return [...latest.values()];

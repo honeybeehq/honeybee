@@ -45,8 +45,9 @@ import {
   type CellLedger,
   type LedgerOperation,
 } from "./ledger.ts";
-import { adoptOriginRemote, git, gitCommonDirRealpath, hasCommit, tryGit } from "./git.ts";
+import { adoptOriginRemote, git, gitCommonDirRealpath, hasCommit, isAncestor, tryGit } from "./git.ts";
 import { provisionCell, type ProvisionedCell, type ProvisionOptions, type ProvisionRequest } from "./provision.ts";
+import { resolveCellBase } from "./upstream.ts";
 
 /** Reserved wrapper prefix; pool members live under `<cells-root>/_warmpool/<repoKey>/`. */
 export const WARM_POOL_DIR = "_warmpool";
@@ -263,6 +264,30 @@ function sleepSync(ms: number): void {
 function settleIndex(spaceDir: string, racyWindowMs: number): void {
   sleepSync(racyWindowMs);
   tryGit(spaceDir, ["update-index", "-q", "--refresh"]);
+}
+
+/**
+ * The sha the pool keeps its members at: the origin's Cell base, or the sha
+ * the origin's latest fresh spawn provisioned when that sha has commits the
+ * base lacks.
+ *
+ * A spawn may pin its own sha. Apiary pins each Product's integrated tip,
+ * which can run hundreds of commits ahead of a stale `origin/main`. A member
+ * parked at the base then makes every claim fetch and check out that whole
+ * gap: its fetch can only offer the member's HEAD as a `have`, so the origin
+ * re-sends every object since the base (4.8 s for 698 commits and 4,646 files
+ * on metal-2). Parking members at the last pinned sha leaves the claim only
+ * the commits that landed since the previous spawn.
+ *
+ * An older pin (an ancestor of the base) and an unpinned spawn (equal to the
+ * base when it was planned) follow the base, so upstream refreshes still move
+ * the pool forward.
+ */
+export function poolTargetSha(originRepo: string, spawnSha?: string): string | null {
+  const base = resolveCellBase(originRepo)?.sha ?? null;
+  if (spawnSha == null || spawnSha === base || !hasCommit(originRepo, spawnSha)) return base;
+  if (base != null && isAncestor(originRepo, spawnSha, base)) return base;
+  return spawnSha;
 }
 
 export interface TopUpRequest {

@@ -5,17 +5,19 @@
  * loop (contract: Cell provisioning stays off the hot lane).
  *
  * One message = optionally refresh the origin's upstream mirror and move the
- * origin's default tracking ref to it, advance stale members to the origin's
- * Cell base, then build up to `target` members at that base, one at a time,
+ * origin's default tracking ref to it, advance stale members to the pool's
+ * target sha (the Cell base, or the latest spawn's pin when that is ahead; see
+ * poolTargetSha), then build up to `target` members there, one at a time,
  * stopping early on `maxSize` or any error (reported back, non-fatal to the
  * daemon).
  */
 import { parentPort, workerData } from "node:worker_threads";
-import { buildPoolMember, poolMemberCount, reapPool, repoKeyFor, type TopUpRequest } from "./warmPool.ts";
+import { buildPoolMember, poolMemberCount, poolTargetSha, reapPool, repoKeyFor, type TopUpRequest } from "./warmPool.ts";
 import type { ProvisionOptions } from "./provision.ts";
-import { resolveCellBase, syncOriginFromMirror, type OriginSync } from "./upstream.ts";
+import { syncOriginFromMirror, type OriginSync } from "./upstream.ts";
 
-export type RefreshRequest = Omit<TopUpRequest, "sha"> & { sha?: string };
+/** `spawnSha`: the sha the origin's latest fresh spawn provisioned (see poolTargetSha). */
+export type RefreshRequest = Omit<TopUpRequest, "sha"> & { sha?: string; spawnSha?: string };
 
 export interface PoolWorkerData {
   cellsRoot: string;
@@ -44,11 +46,12 @@ try {
   if (data.upstream != null) {
     result.sync = syncOriginFromMirror(data.request.originRepo, data.upstream.root, data.upstream);
   }
-  const sha = data.request.sha ?? resolveCellBase(data.request.originRepo)?.sha;
+  const { spawnSha, ...topUp } = data.request;
+  const sha = topUp.sha ?? poolTargetSha(topUp.originRepo, spawnSha);
   if (sha != null) {
     result.sha = sha;
     if (data.target > 0) {
-      const request: TopUpRequest = { ...data.request, sha };
+      const request: TopUpRequest = { ...topUp, sha };
       const repoKey = repoKeyFor(request.originRepo, request.repoName);
       const refresh = reapPool(data.cellsRoot, repoKey, sha, { originRepo: request.originRepo });
       result.advanced = refresh.advanced;

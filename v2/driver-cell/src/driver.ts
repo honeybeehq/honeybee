@@ -163,11 +163,12 @@ export class CellService {
     if (execution) throw new ExecutionFenceError("rpc_execution_fence_unsupported", "Fenced Cell preparation is NOT_COVERED until descendant containment is reviewed and proven");
     const opId = `start-${beeId}-g${generation}`;
     if (this.cfg.backgroundProvisioning !== true) {
+      const cached = this.cells.has(beeId);
       const claimed = this.warmPoolEnabled() ? this.tryClaimFromPool(beeId) : null;
+      const cell = claimed ?? this.ensureCell(beeId, opId);
       if (claimed) this.cells.set(beeId, claimed);
-      else this.ensureCell(beeId, opId);
       this.cfg.onCellMaterialized?.(beeId);
-      this.refreshOriginOf(beeId);
+      this.refreshOriginOf(beeId, claimed != null || (!cached && !cell.replayed));
       return null;
     }
     if (this.pending.has(beeId)) {
@@ -192,7 +193,7 @@ export class CellService {
     const pending: PendingProvision = { beeId, generation, worker, settled: false, done };
     this.pending.set(beeId, pending);
     worker.once("message", (message: ProvisionWorkerResult) => {
-      this.refreshOriginOf(beeId);
+      this.refreshOriginOf(beeId, message.ok && message.timing?.replayed === false);
       if (message.wipRestore) this.logWipRestore(beeId, message.wipRestore);
       if (message.workRestore) this.noteWorkRestore(beeId, message.workRestore);
       if (message.ok) {
@@ -492,16 +493,21 @@ export class CellService {
     }
   }
 
-  trackOrigins(origins: readonly { originRepo: string; repoName: string; usedAt: number }[]): void {
-    for (const origin of origins) this.trackOrigin({ originRepo: origin.originRepo, repoName: origin.repoName }, origin.usedAt);
+  /** `spawnSha`: the sha of the origin's newest Cell, so a restarted daemon keeps the pool where spawns want it. */
+  trackOrigins(origins: readonly { originRepo: string; repoName: string; usedAt: number; spawnSha?: string }[]): void {
+    for (const origin of origins) {
+      this.trackOrigin({ originRepo: origin.originRepo, repoName: origin.repoName, ...(origin.spawnSha ? { spawnSha: origin.spawnSha } : {}) }, origin.usedAt);
+    }
     this.refreshRecentOrigins();
   }
 
   private trackOrigin(request: RefreshRequest, usedAt: number): TrackedOrigin {
     const known = this.origins.get(request.originRepo);
     if (known != null) {
+      const spawnSha = request.spawnSha != null && usedAt >= known.lastUsedAt ? request.spawnSha : known.request.spawnSha;
       known.lastUsedAt = Math.max(known.lastUsedAt, usedAt);
-      if (request.warmArtifacts != null) known.request = request;
+      const { spawnSha: _replaced, ...base } = request.warmArtifacts != null ? request : known.request;
+      known.request = spawnSha == null ? base : { ...base, spawnSha };
       return known;
     }
     const tracked: TrackedOrigin = { request, lastUsedAt: usedAt, lastFetchAt: 0 };
@@ -529,7 +535,12 @@ export class CellService {
     }
   }
 
-  private refreshOriginOf(beeId: string): void {
+  /**
+   * `provisioned`: this start materialized a fresh Cell (a claim or a cold
+   * provision). Only then does its sha steer the pool: a revive replays an
+   * older sha, and a restore re-provisions an evicted Cell at its own head.
+   */
+  private refreshOriginOf(beeId: string, provisioned: boolean): void {
     if (this.upstreamPolicy == null && !this.warmPoolEnabled()) return;
     let spec: CellSpec;
     try {
@@ -538,10 +549,12 @@ export class CellService {
       return;
     }
     const p = spec.provision;
+    const fresh = provisioned && p.restoreWip == null && p.restoreWork == null;
     const origin = this.trackOrigin({
       originRepo: p.originRepo,
       repoName: p.repoName,
       ...(p.warmArtifacts && p.warmArtifacts.length > 0 ? { warmArtifacts: [...p.warmArtifacts] } : {}),
+      ...(fresh ? { spawnSha: p.sha } : {}),
     }, Date.now());
     this.scheduleRefresh(origin, { grow: true });
   }
