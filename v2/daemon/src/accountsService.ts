@@ -814,7 +814,7 @@ function parseCodexLimitsResult(result: unknown): CodexLiveRateLimits {
  * real Codex runtimes. Every failure remains typed and the total operation is
  * bounded by `timeoutMs`.
  */
-export function defaultCodexRateLimits(timeoutMs: number, command = "codex"): NonNullable<LimitsFetchers["codexRateLimits"]> {
+export function defaultCodexRateLimits(timeoutMs: number, command = "codex", dataDir?: string): NonNullable<LimitsFetchers["codexRateLimits"]> {
   return async (homePath) => {
     const lockTimeoutMs = Math.min(CODEX_LIMITS_BOOT_LOCK_MAX_MS, Math.max(1, Math.floor(timeoutMs / 5)));
     const settleMarginMs = Math.min(250, Math.max(1, Math.floor(timeoutMs / 20)));
@@ -823,7 +823,7 @@ export function defaultCodexRateLimits(timeoutMs: number, command = "codex"): No
       new Promise<CodexRateLimitsFetchResult>((resolvePromise) => {
         let child: ReturnType<typeof spawnChild>;
         try {
-          child = spawnChild(command, ["app-server"], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CODEX_HOME: homePath } });
+          child = spawnChild(resolveExecutable(command, { dataDir })?.path ?? command, ["app-server"], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CODEX_HOME: homePath } });
         } catch (error) {
           resolvePromise(codexFailure(error));
           return;
@@ -897,14 +897,14 @@ export function defaultCodexRateLimits(timeoutMs: number, command = "codex"): No
 }
 
 /** Consume one earned reset and refresh limits in the same bounded app-server session. */
-export function defaultCodexResetLimits(timeoutMs: number, command = "codex"): NonNullable<LimitsFetchers["codexResetLimits"]> {
+export function defaultCodexResetLimits(timeoutMs: number, command = "codex", dataDir?: string): NonNullable<LimitsFetchers["codexResetLimits"]> {
   return async (homePath, idempotencyKey, creditId) => {
     const lockTimeoutMs = Math.min(CODEX_LIMITS_BOOT_LOCK_MAX_MS, Math.max(1, Math.floor(timeoutMs / 5)));
     const rpcTimeoutMs = Math.max(1, timeoutMs - lockTimeoutMs - Math.min(250, Math.max(1, Math.floor(timeoutMs / 20))));
     return withFileLock(join(homePath, CODEX_BOOT_LOCK_FILENAME), () => new Promise<CodexResetLimitsFetchResult>((resolvePromise) => {
       let child: ReturnType<typeof spawnChild>;
       try {
-        child = spawnChild(command, ["app-server"], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CODEX_HOME: homePath } });
+        child = spawnChild(resolveExecutable(command, { dataDir })?.path ?? command, ["app-server"], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CODEX_HOME: homePath } });
       } catch (error) {
         resolvePromise({ ok: false, code: "provider_refused", error: errorDetail(error) });
         return;
@@ -1097,8 +1097,8 @@ export class AccountsService {
     this.fetchers = {
       claudeUsage: opts.fetchers?.claudeUsage ?? defaultClaudeUsage(this.cfg.accounts.limitsFetchTimeoutMs),
       claudeRefresh: opts.fetchers?.claudeRefresh ?? defaultClaudeRefreshTransport(this.cfg.accounts.limitsFetchTimeoutMs),
-      codexRateLimits: opts.fetchers?.codexRateLimits ?? defaultCodexRateLimits(this.cfg.accounts.limitsFetchTimeoutMs, this.cfg.agents.codex?.command ?? "codex"),
-      codexResetLimits: opts.fetchers?.codexResetLimits ?? defaultCodexResetLimits(this.cfg.accounts.limitsFetchTimeoutMs, this.cfg.agents.codex?.command ?? "codex"),
+      codexRateLimits: opts.fetchers?.codexRateLimits ?? defaultCodexRateLimits(this.cfg.accounts.limitsFetchTimeoutMs, this.cfg.agents.codex?.command ?? "codex", this.cfg.dataDir),
+      codexResetLimits: opts.fetchers?.codexResetLimits ?? defaultCodexResetLimits(this.cfg.accounts.limitsFetchTimeoutMs, this.cfg.agents.codex?.command ?? "codex", this.cfg.dataDir),
       claudeIdentity: opts.fetchers?.claudeIdentity ?? ((accessToken) => fetchClaudeIdentity(accessToken, this.cfg.accounts.limitsFetchTimeoutMs)),
       claudeTokenCheck: opts.fetchers?.claudeTokenCheck ?? ((accessToken) => checkClaudeAccessToken(accessToken, this.cfg.accounts.limitsFetchTimeoutMs)),
     };
@@ -2324,10 +2324,12 @@ export class AccountsService {
       const existing = this.nativeAccount(harness);
       if (existing && this.nativeHomeRefusal(existing)) return null;
       const homes = existing ? [existing.homePath] : [...new Set([home, this.defaultSubscriptionHome(harness)!])];
+      const command = this.cfg.agents[harness]?.command ?? harness;
+      const executable = resolveExecutable(command, { dataDir: this.cfg.dataDir })?.path ?? command;
       let other: NativeSource | null = null;
       for (const candidate of homes) {
         if ([this.cfg.accounts.homesDir, resolve(this.home, ".hive/homes")].some(root => resolve(root) === candidate || pathStrictlyInside(root, candidate))) continue;
-        const source = await nativeSubscription(harness, candidate, this.platform === "darwin", this.now(), this.home, this.cfg.agents[harness]?.command ?? harness);
+        const source = await nativeSubscription(harness, candidate, this.platform === "darwin", this.now(), this.home, executable);
         if (harness === "codex") {
           if (source?.files.includes("keychain")) this.codexKeyrings.add(candidate);
           else this.codexKeyrings.delete(candidate);

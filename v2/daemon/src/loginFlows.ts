@@ -182,12 +182,19 @@ export class LoginFlowService {
    * refusal — so clients render one honest answer instead of an RPC error.
    */
   async start(account: AccountRow, opts: { methodId?: string | null; remote?: boolean; replaceAccount?: boolean } = {}): Promise<{ flow: LoginFlowRow; rejoined: boolean }> {
-    this.assertLoginPossible(account, opts.methodId ?? null);
+    this.assertLoginPossible(account, opts.methodId ?? null, opts.remote);
     const active = this.store.activeLoginFlow(account.id);
     if (active) {
       if (!this.runners.has(active.id)) {
         // No runner (the daemon restarted under it): settle it as interrupted and start fresh.
         this.patch(active.id, { phase: "interrupted", detail: null, inputFields: [], error: err("daemon_restarted", "Honeybee restarted while this sign-in was running."), retryable: true }, "no runner");
+      } else if (opts.methodId && active.methodId !== opts.methodId && !opts.remote && !active.remote &&
+          (account.harness === "claude" || account.harness === "codex") && this.offered(account.harness, opts.methodId) &&
+          (active.methodId === account.harness + "-browser" || opts.methodId === account.harness + "-browser")) {
+        this.cancel(active.id);
+        await this.stopRunner(active.id);
+        const latest = this.store.activeLoginFlow(account.id);
+        if (latest) return { flow: latest, rejoined: true };
       } else {
         if (opts.replaceAccount === true) this.replacingAccount.add(active.id);
         return { flow: active, rejoined: true };
@@ -196,7 +203,7 @@ export class LoginFlowService {
     const remote = opts.remote === true;
     const platform = this.accounts.platform;
     const methods = loginMethodsFor(account.harness, platform).filter((method) =>
-      opts.methodId === "claude-browser" ? method.id === opts.methodId : method.id !== "claude-browser",
+      account.native || opts.methodId === "claude-browser" ? method.id === opts.methodId : method.id !== "claude-browser",
     );
     const flow = this.store.createLoginFlow({
       id: randomUUID(),
@@ -301,7 +308,7 @@ export class LoginFlowService {
     if (flow.phase === "succeeded") throw new LoginFlowRefusal("login_flow_refused", `login flow ${flowId} already succeeded`);
     const account = this.store.getAccount(flow.account);
     if (!account) throw new LoginFlowRefusal("login_flow_not_found", `login flow ${flowId} belongs to a removed account`);
-    this.assertLoginPossible(account, flow.methodId);
+    this.assertLoginPossible(account, flow.methodId, flow.remote);
     if (opts.replaceAccount === true) this.replacingAccount.add(flowId);
     if (!isTerminal(flow.phase) && this.runners.has(flowId)) {
       // A live flow "retried" = restart its method (fresh URL / worker).
@@ -459,8 +466,9 @@ export class LoginFlowService {
    * the new grant); only a credential operation that is changing ownership
    * right now (enrolling, disabling) refuses.
    */
-  private assertLoginPossible(account: AccountRow, methodId: string | null): void {
+  private assertLoginPossible(account: AccountRow, methodId: string | null, remote = false): void {
     this.accounts.assertLocalAccount(account);
+    if (account.native && !remote && (account.harness === "claude" || account.harness === "codex") && methodId === account.harness + "-browser" && !this.accounts.nativeHomeRefusal(account)) return;
     const native = this.accounts.nativeRefusal(account);
     if (native) throw new LoginFlowRefusal("login_method_unsupported", native);
     const foreign = this.accounts.foreignHomeRefusal(account, "writes a sign-in into");
@@ -501,7 +509,7 @@ export class LoginFlowService {
     if (!this.offered(flow.harness, methodId)) {
       return this.fail(flowId, err("unsupported_method", this.accounts.isolationRefusal(flow.harness) ?? `${flow.harness} does not offer '${methodId}' on this computer.`), false);
     }
-    if (this.accounts.authorityFor(account)?.enabled(account) && !(method.run.mode === "direct" && (method.run.runner === "claude_oauth" || method.run.runner === "muse_oauth"))) {
+    if (this.accounts.authorityFor(account)?.enabled(account) && method.id !== "claude-browser" && !(method.run.mode === "direct" && (method.run.runner === "claude_oauth" || method.run.runner === "muse_oauth"))) {
       // Any other method lands a refresh token in the home, a second holder beside the authority.
       return this.fail(flowId, err("unsupported_method", `${account.id} is centrally managed; only '${defaultLoginMethodId(flow.harness, { platform: this.accounts.platform })}' can log it in place.`), false);
     }
@@ -520,6 +528,7 @@ export class LoginFlowService {
 
   /** One runner per `LoginMethodRun` shape; null for a direct runner this daemon does not know. */
   private createRunner(host: LoginRunnerHost): LoginRunner | null {
+    if (host.method.id === "claude-browser" && this.accounts.authorityFor(host.account)?.enabled(host.account)) return new ClaudeOauthRunner(host);
     const run = host.method.run;
     if (run.mode === "cli") return new CliRunner(host, run.cli);
     switch (run.runner) {

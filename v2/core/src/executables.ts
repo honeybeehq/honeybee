@@ -15,9 +15,9 @@
  * installs a CLI is seen on the very next attempt, and probe results can
  * never go stale against spawn results.
  */
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, resolve, sep } from "node:path";
+import { basename, delimiter, isAbsolute, resolve, sep } from "node:path";
 
 /** GUI/launchd-launch fallback dirs, in fixed precedence order (Apiary parity). */
 export function executableFallbackDirs(home: string = homedir()): readonly string[] {
@@ -65,6 +65,7 @@ export interface ResolvedExecutable {
 }
 
 export interface ResolveExecutableOptions {
+  dataDir?: string;
   /** Environment whose PATH governs resolution (default: process.env). */
   env?: Record<string, string | undefined>;
   /** Injectable predicate for tests. */
@@ -76,10 +77,24 @@ export interface ResolveExecutableOptions {
 function bareCandidates(command: string, opts: ResolveExecutableOptions): ResolvedExecutable[] {
   const env = opts.env ?? process.env;
   const fallbackDirs = opts.fallbackDirs ?? [...EXECUTABLE_FALLBACK_DIRS, ...(VENDOR_INSTALL_DIRS[command] ?? [])];
-  return [
+  const candidates: ResolvedExecutable[] = [
     ...(env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => ({ path: resolve(dir, command), source: "PATH" as const })),
     ...fallbackDirs.map((dir) => ({ path: resolve(dir, command), source: "fallback" as const })),
   ];
+  if (!opts.dataDir || process.platform !== "darwin" || (command !== "claude" && command !== "codex")) return candidates;
+  try {
+    const record = JSON.parse(readFileSync(resolve(opts.dataDir, `apiary-${command}.json`), "utf8"));
+    if (typeof record.directory !== "string" || !isAbsolute(record.directory) || basename(record.directory) !== "harnesses") return candidates;
+    const path = resolve(record.directory, command);
+    if (!isExecutableFile(path)) return candidates;
+    candidates.push({ path, source: "fallback" });
+    const skipped = record.unrunnable;
+    if (skipped && candidates.some((candidate) => candidate.path === skipped.path)) {
+      const info = statSync(skipped.path, { throwIfNoEntry: false });
+      if (info && info.mtimeMs === skipped.mtimeMs && info.ino === skipped.ino) return candidates.filter((candidate) => candidate.path !== skipped.path);
+    }
+  } catch {}
+  return candidates;
 }
 
 export function executableCandidatePaths(command: string, opts: ResolveExecutableOptions = {}): string[] {

@@ -9,10 +9,10 @@
  * Events are bound to THIS runner: a superseded worker (cancel → retry,
  * method switch) whose exit lands late is dropped by the host.
  */
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { CURSOR_AGENT_VERSION, cursorBundledAgentPaths, firstRunnableCommand } from "./runnableCommand.ts";
 import { CURSOR_CLI_MIN_VERSION, cursorCliFacts } from "../cursorCli.ts";
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, sep } from "node:path";
 import { executableCandidatePaths, recipeFor, resolveExecutable, safeAuthorizationUrl, type IdentityRecipe, type LoginCliSpec, type LoginFieldDescriptor, type LoginFlowRow } from "../../../core/src/index.ts";
 import { primaryCredentialFile, primaryCredentialMtime } from "../activation.ts";
@@ -47,6 +47,7 @@ export class CliRunner implements LoginRunner {
   private readonly host: LoginRunnerHost;
   private readonly spec: LoginCliSpec;
   private worker: LoginWorker | null = null;
+  private browserDir: string | null = null;
   private baselineMtime: number | null = null;
   private baselineDigest: string | null = null;
   /** Set when a failure cue matched; reported when the process exits. */
@@ -91,10 +92,14 @@ export class CliRunner implements LoginRunner {
       ...(this.spec.env ?? {}),
       TERM: "xterm-256color",
     };
-    mkdirSync(account.homePath, { recursive: true, mode: 0o700 });
-    this.baselineMtime = this.landingMtime(account.homePath, recipe);
-    const externalRaw = this.spec.landing === "external_digest" ? await host.accounts.externalLoginCredential(account) : null;
-    this.baselineDigest = externalRaw ? credentialDigest(externalRaw) : null;
+    if (account.native) {
+      host.accounts.useNativeHome(account, env);
+    } else {
+      mkdirSync(account.homePath, { recursive: true, mode: 0o700 });
+      this.baselineMtime = this.landingMtime(account.homePath, recipe);
+      const externalRaw = this.spec.landing === "external_digest" ? await host.accounts.externalLoginCredential(account) : null;
+      this.baselineDigest = externalRaw ? credentialDigest(externalRaw) : null;
+    }
     // A cancel / switch that landed during the awaits wins: never spawn a
     // worker nobody owns.
     if (!host.isCurrent(this) || !host.stillActive()) return host.flow() as LoginFlowRow;
@@ -113,7 +118,7 @@ export class CliRunner implements LoginRunner {
       return host.fail({ ...err("cli_missing", `The ${account.harness} CLI could not run on this node (tried ${search.tried.join(", ")}). ${recipe.login.unrunnableHint ?? "Install it, then retry."}`), cli }, true);
     }
     if (cursorAgent && runnable) host.log(`account.login.cursor_command flow=${host.flowId} path=${runnable}`);
-    const resolution = { env, ...(host.executableFallbackDirs ? { fallbackDirs: host.executableFallbackDirs } : {}) };
+    const resolution = { env, dataDir: host.cfg.dataDir, ...(host.executableFallbackDirs ? { fallbackDirs: host.executableFallbackDirs } : {}) };
     const command = runnable ?? resolveExecutable(launchCommand, resolution)?.path;
     if (!command) {
       const vendorDefault = launchCommand === recipe.login.command;
@@ -122,15 +127,20 @@ export class CliRunner implements LoginRunner {
       const cli = { reason: "missing" as const, path: null, version: null, minVersion: null, tried: executableCandidatePaths(launchCommand, resolution), fix };
       return host.fail({ ...err("cli_missing", `The ${account.harness} CLI '${launchCommand}' was not found on this node. ${hint}`), cli }, false);
     }
+    if (host.method.id === "claude-browser") {
+      this.browserDir = mkdtempSync(join(tmpdir(), "hive-login-"));
+      env.BROWSER = join(this.browserDir, "browser");
+      writeFileSync(env.BROWSER, '#!/bin/sh\nset -eu\numask 077\ncd "${0%/*}"\nprintf "%s" "$1" > pending\n/bin/mv pending ready\n', { mode: 0o700, flag: "wx" });
+    }
     const worker = new LoginWorker({
       spawner,
-      launch: { command, args: [...(launch.args ?? [])], cwd: account.homePath, env },
+      launch: { command, args: [...(launch.args ?? [])], cwd: account.native ? homedir() : account.homePath, env },
       cues: this.spec.cues,
       now: host.now,
       killGraceMs: host.workerKillGraceMs,
       ...(host.workerSettleMs !== undefined ? { settleMs: host.workerSettleMs } : {}),
       onEvent: (event) => {
-        if (host.isCurrent(this)) this.onWorkerEvent(event);
+        if (host.isCurrent(this) && !(event.kind === "url" && host.method.id === "claude-browser")) this.onWorkerEvent(event);
       },
     });
     this.worker = worker;
@@ -149,13 +159,45 @@ export class CliRunner implements LoginRunner {
   }
 
   tick(now: number): void {
-    if (now - this.lastLandingCheckAt < LANDING_CHECK_INTERVAL_MS) return;
+    if (this.browserDir && existsSync(join(this.browserDir, "ready"))) {
+      try {
+        const url = readFileSync(join(this.browserDir, "ready"), "utf8");
+        const redirect = new URL(url).searchParams.get("redirect_uri");
+        if (!redirect || !/^http:\/\/(localhost|127[.]0[.]0[.]1):[0-9]{1,5}\/callback$/.test(redirect)) throw new Error();
+        this.onWorkerEvent({ kind: "url", url });
+      } catch {
+        this.host.fail(err("provider_error", "Claude could not return approval to this computer."), true);
+      } finally {
+        this.clearBrowser();
+      }
+    }
+    if (this.host.account.native || this.host.method.id === "claude-browser" || now - this.lastLandingCheckAt < LANDING_CHECK_INTERVAL_MS) return;
     this.lastLandingCheckAt = now;
     void this.checkLanding();
   }
 
+  private clearBrowser(): void {
+    if (this.browserDir) {
+      try { rmSync(this.browserDir, { recursive: true, force: true }); } catch {}
+    }
+    this.browserDir = null;
+  }
+
   async stop(): Promise<void> {
+    this.clearBrowser();
     await this.worker?.kill();
+  }
+
+  private async finishNative(success: boolean): Promise<void> {
+    const host = this.host;
+    const source = success ? await host.accounts.nativeLoginSource(host.account.harness).catch(() => null) : null;
+    if (!host.isCurrent(this) || !host.stillActive()) return;
+    if (source?.home !== host.account.homePath || !source.subscription) {
+      host.fail(err("cli_failed", "The provider could not confirm this subscription."), true);
+      return;
+    }
+    host.store.recordAccountLogin(host.account.id, host.now());
+    host.succeed();
   }
 
   workerStatus(): LoginWorkerStatus | null {
@@ -213,12 +255,22 @@ export class CliRunner implements LoginRunner {
         this.failureIndex = event.index;
         return;
       case "spawn_error": {
+        this.clearBrowser();
         host.release(this);
         const missing = /ENOENT|not found|could not start/i.test(event.message);
         host.fail(missing ? err("cli_missing", `The ${flow.harness} CLI could not be started on this node; install it or use another sign-in method.`) : err("worker_died", "The sign-in process could not be started."), !missing);
         return;
       }
       case "exit": {
+        this.clearBrowser();
+        if (host.account.native) {
+          void this.finishNative(event.code === 0 && this.failureIndex === null);
+          return;
+        }
+        if (host.method.id === "claude-browser" && event.code !== 0) {
+          host.fail(err("cli_failed", "Claude could not finish signing in."), true);
+          return;
+        }
         // A process exit is never success by itself: one final landing check
         // decides. A clean exit that wrote nothing new to Cursor's
         // machine-wide store means cursor-agent was already signed in: the
