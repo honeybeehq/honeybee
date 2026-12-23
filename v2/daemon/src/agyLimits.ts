@@ -242,7 +242,9 @@ export function defaultAgyUsageProbe(command: string, timeoutMs: number): AgyUsa
     const startedAt = Date.now();
     let versionLine = versions.get(identity);
     if (versionLine === undefined) {
-      const answered = await runAgyProcess(resolved, ["--version"], childEnv, Math.min(VERSION_TIMEOUT_MS, timeoutMs));
+      const versionBudget = Math.min(VERSION_TIMEOUT_MS, timeoutMs);
+      const answered = await runAgyProcess(resolved, ["--version"], childEnv, versionBudget);
+      if (answered.timedOut) return unreadable("timeout", `agy --version timed out after ${versionBudget}ms`);
       versionLine = answered.code === 0 ? answered.stdout.split("\n").map((line) => line.trim()).find(Boolean)?.slice(0, 120) ?? null : null;
       // A timed-out or failed version check is not cached: it may be transient.
       if (answered.code === 0) versions.set(identity, versionLine);
@@ -254,7 +256,8 @@ export function defaultAgyUsageProbe(command: string, timeoutMs: number): AgyUsa
         : "agy did not report a version that has the /usage quota command");
     }
     // The version check spends from the same budget the caller bounds the whole probe with.
-    const budgetMs = Math.max(1_000, timeoutMs - (Date.now() - startedAt));
+    const budgetMs = timeoutMs - Math.max(0, Date.now() - startedAt);
+    if (budgetMs <= 0) return unreadable("timeout", `agy /usage probe timed out after ${timeoutMs}ms`);
     const result = await runAgyProcess(resolved, AGY_USAGE_ARGS, childEnv, budgetMs);
     if (result.spawnError) return unreadable("provider_error", `agy /usage probe could not start (${result.spawnError.code ?? "error"})`);
     if (result.timedOut) return unreadable("timeout", `agy /usage probe timed out after ${timeoutMs}ms`);
