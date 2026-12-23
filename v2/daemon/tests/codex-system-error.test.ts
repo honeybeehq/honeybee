@@ -55,10 +55,13 @@ test("codex systemError stops the broken generation with turnStop detail and rec
 
   const next = await client.request<SendRpcResult>("send", { beeId: bee.beeId, body: "fresh turn after systemError" });
   const recovered = await waitFor(async () => {
-    const view = await client.request<ViewResult>("view", { beeId: bee.beeId });
     const box = await client.request<MailboxResult>("mailbox", { beeId: bee.beeId });
     const delivered = box.messages.find((m) => m.id === next.messageId)?.deliveredAt != null;
-    return delivered && view.view.generation === 2 && view.view.runtimeState === "idle" ? view : null;
+    if (!delivered) return null;
+    const view = await client.request<ViewResult>("view", { beeId: bee.beeId });
+    const turn = view.bee?.lastTurnTrigger;
+    if (turn?.generation !== 2 || turn.messageId !== next.messageId || turn.endedAt === null) return null;
+    return view.view.generation === 2 && view.view.runtimeState === "idle" ? view : null;
   }, "next mail starts and completes a fresh turn on recovered generation", 20_000);
 
   assert.equal(recovered.view.working, false);
