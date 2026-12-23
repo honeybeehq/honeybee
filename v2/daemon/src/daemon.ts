@@ -768,6 +768,7 @@ const STORE_RETENTION_BOOT_DELAY_MS = 10 * 60_000;
 const STORE_RETENTION_SLICE_GAP_MS = 250;
 const WEEKLY_CEILING_KEY = "daemon:weeklyCeiling";
 const ACCOUNTS_PERIODIC_KEY = "daemon:accounts.periodic";
+const ACCOUNTS_NATIVE_AUTH_KEY = "daemon:accounts.nativeAuth";
 const ACCOUNTS_CENTRAL_KEY = "daemon:accounts.central";
 const KEYCHAIN_REPAIR_KEY = "daemon:accounts.keychain";
 const CREDENTIAL_HANDOFF_KEY = "daemon:accounts.handoff";
@@ -1893,11 +1894,13 @@ export class HiveDaemon {
   private scheduleRuntimeStartVerification(account: AccountRow, now: number): void {
     const accounts = this.accounts;
     if (!accounts || this.stopping) return;
+    if (accounts.isNative(account) && accounts.nativeSignedInKnown(account.id) === false) return;
     const revision = accounts.credentialRevision(account);
     const prior = this.runtimeStartProbeAt.get(account.id);
     if (prior && prior.revision === revision && now < prior.at) return;
     const attempts = prior?.revision === revision ? prior.attempts + 1 : 1;
-    this.runtimeStartProbeAt.set(account.id, { at: now + Math.min(30_000 * 2 ** Math.min(attempts - 1, 5), 15 * 60_000), attempts, revision });
+    const delay = Math.min(30_000 * 2 ** Math.min(attempts - 1, 5), 15 * 60_000);
+    this.runtimeStartProbeAt.set(account.id, { at: now + delay, attempts, revision });
     this.log(`runtime.start.verify account=${account.id} attempt=${attempts} nextAttemptAt=${this.runtimeStartProbeAt.get(account.id)!.at}`);
     accounts.scheduleVerification([account.id]);
   }
@@ -2074,6 +2077,11 @@ export class HiveDaemon {
           accounts.periodicRefreshTick();
           const at = accounts.nextPeriodicRefreshAt();
           if (at !== null) core.schedule(ACCOUNTS_PERIODIC_KEY, at);
+        }
+        if (first || accountsChanged || core.takeDue(ACCOUNTS_NATIVE_AUTH_KEY)) {
+          accounts.nativeAuthPollTick();
+          const at = accounts.nextNativeAuthPollAt();
+          if (at !== null) core.schedule(ACCOUNTS_NATIVE_AUTH_KEY, at);
         }
         if (first || accountsChanged || core.takeDue(CREDENTIAL_HANDOFF_KEY)) {
           void accounts.credentialHandoff.reconcile().then(ran => {
@@ -8945,7 +8953,18 @@ export class HiveDaemon {
       if (existing) {
         const moved = accounts.nativeHomeRefusal(existing);
         if (moved) throw new RpcError("account_unavailable", moved);
-        return { account: accounts.mirrorRow(existing), created: false, credentialHealth: accounts.credentialHealthOf(existing), source: { home: existing.homePath, files: source?.files ?? [] } };
+        if (source && existing.status === "auth_needed") {
+          accounts.markNativeSignedIn(existing.id, true);
+          if (accounts.canClearNativeWithoutReadableProbe(existing)) {
+            accounts.noteNativeClearedWithoutReadableProbe(existing.id);
+            this.mustStore().setAccountStatus(existing.id, "ok", "native sign-in restored on import");
+            this.log(`account.auth_ok account=${existing.id} by=account_import`);
+            this.credentialValidatedQuietly(existing.id, "credentials_restored");
+            this.requestTick();
+          }
+        }
+        const current = this.mustStore().getAccount(existing.id) ?? existing;
+        return { account: accounts.mirrorRow(current), created: false, credentialHealth: accounts.credentialHealthOf(current), source: { home: current.homePath, files: source?.files ?? [] } };
       }
       const files = source?.files ?? [];
       if (!source || files.length === 0) throw new RpcError("no_credentials_to_import", `account.import: no ${harness} login found at ${home}; sign in there first (${recipe.login.command} ${recipe.login.args.join(" ")})`, { checked: accounts.nativeLoginPaths(harness) });
@@ -9205,30 +9224,38 @@ export class HiveDaemon {
    * leased credential on a satellite). The daemon checks the copy runtimes
    * read, then treats it like any other validated credential.
    */
-  private rpcAccountCredentialsRestored(params: Record<string, unknown>): AccountCredentialsRestoredResult {
+  private restoreCredentialsSync(account: AccountRow): AccountCredentialsRestoredResult {
+    const accounts = this.mustAccounts();
+    const store = this.mustStore();
+    const unisolated = accounts.isolationRefusal(account.harness);
+    if (unisolated && !accounts.isNative(account)) throw new RpcError("account_unavailable", unisolated);
+    const moved = accounts.nativeHomeRefusal(account);
+    if (moved) throw new RpcError("account_unavailable", moved);
+    const credential = accounts.homeCredentialState(account);
+    if (credential !== "usable") {
+      throw new RpcError("account_unavailable", `account ${account.id} has ${credential === "absent" ? "no" : "an expired"} credential in its home`);
+    }
+    if (accounts.isNative(account)) accounts.noteNativeAuthConfirmed(account.id, true);
+    if (account.status === "auth_needed" && store.setAccountStatus(account.id, "ok", "credentials restored").applied) {
+      this.log(`account.auth_ok account=${account.id} by=credentials_restored`);
+    }
+    const receipt = this.credentialValidated(account.id, "credentials_restored")!;
+    this.requestTick();
+    return {
+      account: this.mirrorAccount(store.getAccount(account.id)!),
+      revision: receipt.revision,
+      clearedBeeIds: receipt.clearedBeeIds,
+      resumingBeeIds: receipt.resumingBeeIds,
+      blockedBeeIds: receipt.blockedBeeIds,
+    } satisfies AccountCredentialsRestoredResult;
+  }
+
+  private rpcAccountCredentialsRestored(params: Record<string, unknown>): Promise<AccountCredentialsRestoredResult> {
     const account = this.requireAccount(params);
-    return this.withIdempotency("account.credentialsRestored", params, () => {
+    return this.withAsyncIdempotency("account.credentialsRestored", params, async () => {
       const accounts = this.mustAccounts();
-      const store = this.mustStore();
-      const unisolated = accounts.isolationRefusal(account.harness);
-      if (unisolated && !accounts.isNative(account)) throw new RpcError("account_unavailable", unisolated);
-      const moved = accounts.nativeHomeRefusal(account);
-      if (moved) throw new RpcError("account_unavailable", moved);
-      const credential = accounts.homeCredentialState(account);
-      if (credential !== "usable") {
-        throw new RpcError("account_unavailable", `account ${account.id} has ${credential === "absent" ? "no" : "an expired"} credential in its home`);
-      }
-      if (account.status === "auth_needed" && store.setAccountStatus(account.id, "ok", "credentials restored").applied) {
-        this.log(`account.auth_ok account=${account.id} by=credentials_restored`);
-      }
-      const receipt = this.credentialValidated(account.id, "credentials_restored")!;
-      return {
-        account: this.mirrorAccount(store.getAccount(account.id)!),
-        revision: receipt.revision,
-        clearedBeeIds: receipt.clearedBeeIds,
-        resumingBeeIds: receipt.resumingBeeIds,
-        blockedBeeIds: receipt.blockedBeeIds,
-      } satisfies AccountCredentialsRestoredResult;
+      if (accounts.isNative(account)) await accounts.checkNativeLogin(account);
+      return this.restoreCredentialsSync(this.mustStore().getAccount(account.id) ?? account);
     });
   }
 
@@ -9357,7 +9384,7 @@ export class HiveDaemon {
       if (changed && account.harness === "agy" && account.source === "leased") {
         this.rotateAgyRuntimesForLease(account.id);
       }
-      restored = this.rpcAccountCredentialsRestored({ id: account.id });
+      restored = this.restoreCredentialsSync(account);
     }, conn.ingress === "local_unix");
     if (materialChanged || restored) this.requestTick();
     return { ...installed, account: restored?.account ?? this.mirrorAccount(this.mustStore().getAccount(installed.account.id)!), ...(restored ? { restored } : {}) };
@@ -10002,6 +10029,9 @@ export class HiveDaemon {
         } else if (account.status !== "paused" && store.setAccountStatus(account.id, "auth_needed", `bee ${bee.id}: ${ev.detail.slice(0, 200)}`).applied) {
           this.log(`account.auth_needed account=${account.id} bee=${bee.id} gen=${ev.generation}`);
         }
+        if (accounts.isNative(account) && !authorityInDoubt && !preserve) {
+          accounts.noteNativeAuthNeeded(account.id, { runtimeAuthFailed: true });
+        }
         // Coordinated per-account recovery: re-check newer credentials,
         // refresh through the daemon's own refresher (no longer deferred to a
         // session that has itself failed auth), and request login only when
@@ -10011,9 +10041,13 @@ export class HiveDaemon {
       } else {
         store.quotaTurnSucceeded(bee.id, ev.generation);
         this.authResume?.turnSucceeded(bee.id);
+        if (accounts.isNative(account) && !authorityInDoubt) {
+          accounts.noteNativeAuthConfirmed(account.id, account.status === "auth_needed");
+        }
         if (account.status === "auth_needed" && !authorityInDoubt) {
           store.setAccountStatus(account.id, "ok", `bee ${bee.id}: ${ev.detail.slice(0, 200)}`);
           this.log(`account.auth_ok account=${account.id} bee=${bee.id} gen=${ev.generation}`);
+          this.credentialValidatedQuietly(account.id, "limits_probe");
         }
       }
       return;

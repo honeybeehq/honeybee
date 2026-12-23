@@ -107,6 +107,7 @@ export interface AccountsConfig {
   limitsStaleMs?: number;
   /** Periodic in-daemon limits refresh while running. Default 15 min; 0 disables. */
   limitsRefreshMs?: number;
+  nativeAuthPollMs?: number;
   /** Per-fetch bound for a provider limits read. Default 15s. */
   limitsFetchTimeoutMs?: number;
   /** First retry delay after a central Claude refresh that did not succeed; doubles per attempt up to 15 min. Default 30s. */
@@ -605,6 +606,7 @@ export const DEFAULTS = {
   watchMaxBatch: 256,
   limitsStaleMs: 60 * 60 * 1000,
   limitsRefreshMs: 15 * 60 * 1000,
+  nativeAuthPollMs: 15_000,
   limitsFetchTimeoutMs: 15_000,
   centralRefreshRetryBaseMs: 30_000,
   centralRefreshAheadMs: 3 * 60 * 60 * 1000,
@@ -1311,6 +1313,7 @@ function accountsOf(raw: Record<string, unknown>): ResolvedNodeConfig["accounts"
     homesDir: str(a, "homesDir", join(homedir(), ".hive", "homes")),
     limitsStaleMs: num(a, "limitsStaleMs", DEFAULTS.limitsStaleMs),
     limitsRefreshMs: num(a, "limitsRefreshMs", DEFAULTS.limitsRefreshMs),
+    nativeAuthPollMs: num(a, "nativeAuthPollMs", DEFAULTS.nativeAuthPollMs),
     limitsFetchTimeoutMs: num(a, "limitsFetchTimeoutMs", DEFAULTS.limitsFetchTimeoutMs),
     centralRefreshRetryBaseMs: num(a, "centralRefreshRetryBaseMs", DEFAULTS.centralRefreshRetryBaseMs),
     centralRefreshAheadMs: num(a, "centralRefreshAheadMs", DEFAULTS.centralRefreshAheadMs),

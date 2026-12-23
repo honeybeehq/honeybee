@@ -302,6 +302,7 @@ export function makeDaemonDir(overrides: DaemonConfigOverrides = {}, options: { 
       homesDir: join(dir, "homes"),
       tmuxSocket: `hb-v2-test-${process.pid}-${Math.random().toString(36).slice(2, 8)}`,
       limitsRefreshMs: 0,
+      nativeAuthPollMs: 0,
       loginTimeoutMs: 20_000,
       ...(file.accounts ?? {}),
     },

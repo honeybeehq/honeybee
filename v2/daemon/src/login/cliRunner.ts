@@ -190,12 +190,13 @@ export class CliRunner implements LoginRunner {
 
   private async finishNative(success: boolean): Promise<void> {
     const host = this.host;
-    const source = success ? await host.accounts.nativeLoginSource(host.account.harness).catch(() => null) : null;
+    const source = success ? await host.accounts.checkNativeLogin(host.account).catch(() => null) : null;
     if (!host.isCurrent(this) || !host.stillActive()) return;
     if (source?.home !== host.account.homePath || !source.subscription) {
       host.fail(err("cli_failed", "The provider could not confirm this subscription."), true);
       return;
     }
+    host.accounts.noteNativeAuthConfirmed(host.account.id, true);
     host.store.recordAccountLogin(host.account.id, host.now());
     host.succeed();
   }

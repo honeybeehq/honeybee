@@ -1025,7 +1025,25 @@ export class AccountsService {
   private readonly cursorAuthReader: CursorAuthReader;
   private readonly fetchers: Required<LimitsFetchers>;
   private readonly providerHttp: ProviderLimitsHttp;
+  private static readonly NATIVE_POLL_FAST_ATTEMPTS = 12;
+  private static readonly NATIVE_POLL_MAX_BACKOFF_MS = 15 * 60_000;
+  private static readonly NATIVE_FLAP_WINDOW_MS = 10 * 60_000;
+  private static readonly NATIVE_FLAP_BASE_COOLDOWN_MS = 5 * 60_000;
+  private static readonly NATIVE_FLAP_MAX_COOLDOWN_MS = 30 * 60_000;
   private lastPeriodicRefreshAt = 0;
+  private nativeAuthPolling: Promise<void> | null = null;
+  private readonly nativeSignedIn = new Map<string, boolean>();
+  private readonly nativeAuth = new Map<string, {
+    sawSignedOut: boolean;
+    requireFreshEvidence: boolean;
+    pollAttempts: number;
+    nextPollAt: number;
+    refreshEnqueuedWhileSignedIn: boolean;
+    unreadableClearedAt: number | null;
+    flapCount: number;
+    flapBlockedUntil: number;
+    epoch: number;
+  }>();
   private refreshing: Promise<void> | null = null;
   private readonly queuedRefreshIds = new Set<string>();
   private readonly activeRefreshIds = new Set<string>();
@@ -2250,7 +2268,7 @@ export class AccountsService {
   credentialed(account: Pick<AccountRow, "harness" | "id" | "homePath"> & Partial<Pick<AccountRow, "native">>): boolean {
     const recipe = recipeFor(account.harness);
     if (!recipe) return true;
-    return (!account.native && dirHasCredentials(this.vaultDirOf(account), recipe)) || dirHasCredentials(account.homePath, recipe) || this.nativeLoginOutsideFile({ harness: account.harness, homePath: account.homePath, native: account.native === true });
+    return (!account.native && dirHasCredentials(this.vaultDirOf(account), recipe)) || dirHasCredentials(account.homePath, recipe) || this.nativeLoginOutsideFile({ id: account.id, harness: account.harness, homePath: account.homePath, native: account.native === true });
   }
 
   /** Why this node cannot hold `harness` accounts at all (the recipe's `unisolatedOn` reason for this platform), else null. */
@@ -2325,11 +2343,10 @@ export class AccountsService {
       if (existing && this.nativeHomeRefusal(existing)) return null;
       const homes = existing ? [existing.homePath] : [...new Set([home, this.defaultSubscriptionHome(harness)!])];
       const command = this.cfg.agents[harness]?.command ?? harness;
-      const executable = resolveExecutable(command, { dataDir: this.cfg.dataDir })?.path ?? command;
       let other: NativeSource | null = null;
       for (const candidate of homes) {
         if ([this.cfg.accounts.homesDir, resolve(this.home, ".hive/homes")].some(root => resolve(root) === candidate || pathStrictlyInside(root, candidate))) continue;
-        const source = await nativeSubscription(harness, candidate, this.platform === "darwin", this.now(), this.home, executable);
+        const source = await nativeSubscription(harness, candidate, this.platform === "darwin", this.now(), this.home, command, existing !== null, this.cfg.dataDir);
         if (harness === "codex") {
           if (source?.files.includes("keychain")) this.codexKeyrings.add(candidate);
           else this.codexKeyrings.delete(candidate);
@@ -2362,10 +2379,103 @@ export class AccountsService {
     return resolveVendorHome(harness, this.env, this.home)?.files.filter(file => file.role === "credential").map(file => file.path) ?? [];
   }
 
-  private nativeLoginOutsideFile(account: Pick<AccountRow, "harness" | "native" | "homePath">): boolean {
+  private nativeLoginOutsideFile(account: Pick<AccountRow, "harness" | "native" | "homePath"> & Partial<Pick<AccountRow, "id">>): boolean {
     if (!account.native) return false;
+    const known = account.id !== undefined ? this.nativeSignedIn.get(account.id) : undefined;
+    if (known !== undefined) return known;
     if (account.harness === "claude") return this.platform === "darwin";
     return account.harness === "codex" && this.platform === "darwin" && this.codexKeyrings.has(account.homePath);
+  }
+
+  private nativeAuthState(accountId: string) {
+    let state = this.nativeAuth.get(accountId);
+    if (!state) {
+      state = {
+        sawSignedOut: false,
+        requireFreshEvidence: false,
+        pollAttempts: 0,
+        nextPollAt: 0,
+        refreshEnqueuedWhileSignedIn: false,
+        unreadableClearedAt: null,
+        flapCount: 0,
+        flapBlockedUntil: 0,
+        epoch: 0,
+      };
+      this.nativeAuth.set(accountId, state);
+    }
+    return state;
+  }
+
+  markNativeSignedIn(accountId: string, signedIn: boolean): void {
+    const prev = this.nativeSignedIn.get(accountId);
+    this.nativeSignedIn.set(accountId, signedIn);
+    const state = this.nativeAuthState(accountId);
+    if (!signedIn) {
+      state.sawSignedOut = true;
+      state.refreshEnqueuedWhileSignedIn = false;
+    } else if (prev === false) {
+      state.epoch += 1;
+    }
+  }
+
+  nativeSignedInKnown(accountId: string): boolean | undefined {
+    return this.nativeSignedIn.get(accountId);
+  }
+
+  noteNativeAuthNeeded(accountId: string, opts: { runtimeAuthFailed?: boolean } = {}): void {
+    const state = this.nativeAuthState(accountId);
+    const now = this.now();
+    if (state.unreadableClearedAt !== null && now - state.unreadableClearedAt <= AccountsService.NATIVE_FLAP_WINDOW_MS) {
+      state.flapCount += 1;
+      state.flapBlockedUntil = now + Math.min(AccountsService.NATIVE_FLAP_BASE_COOLDOWN_MS * 2 ** Math.min(state.flapCount - 1, 4), AccountsService.NATIVE_FLAP_MAX_COOLDOWN_MS);
+      state.unreadableClearedAt = null;
+    }
+    const knownSignedIn = this.nativeSignedIn.get(accountId);
+    state.sawSignedOut = knownSignedIn === false;
+    state.requireFreshEvidence = opts.runtimeAuthFailed === true || knownSignedIn === true || state.flapCount > 0;
+    state.pollAttempts = 0;
+    state.nextPollAt = 0;
+    state.refreshEnqueuedWhileSignedIn = false;
+  }
+
+  noteNativeAuthConfirmed(accountId: string, bumpEpoch = false): void {
+    const state = this.nativeAuthState(accountId);
+    state.sawSignedOut = false;
+    state.requireFreshEvidence = false;
+    state.pollAttempts = 0;
+    state.nextPollAt = 0;
+    state.refreshEnqueuedWhileSignedIn = false;
+    state.unreadableClearedAt = null;
+    state.flapCount = 0;
+    state.flapBlockedUntil = 0;
+    if (bumpEpoch) state.epoch += 1;
+  }
+
+  canClearNativeWithoutReadableProbe(account: AccountRow): boolean {
+    if (!this.isNative(account)) return false;
+    const state = this.nativeAuthState(account.id);
+    if (state.sawSignedOut) return true;
+    if (state.flapCount > 0 && this.now() < state.flapBlockedUntil) return false;
+    if (state.requireFreshEvidence) return false;
+    return true;
+  }
+
+  noteNativeClearedWithoutReadableProbe(accountId: string): void {
+    const state = this.nativeAuthState(accountId);
+    state.unreadableClearedAt = this.now();
+    state.sawSignedOut = false;
+    state.requireFreshEvidence = false;
+    state.pollAttempts = 0;
+    state.nextPollAt = 0;
+    state.refreshEnqueuedWhileSignedIn = false;
+    state.epoch += 1;
+  }
+
+  async checkNativeLogin(account: AccountRow): Promise<NativeSource | null> {
+    if (!this.isNative(account) || this.nativeHomeRefusal(account)) return null;
+    const source = await this.nativeLoginSource(account.harness);
+    this.markNativeSignedIn(account.id, source !== null);
+    return source;
   }
 
   private readonly codexKeyrings = new Set<string>();
@@ -2526,15 +2636,20 @@ export class AccountsService {
     const recipe = recipeFor(account.harness);
     const primary = recipe?.credentialFiles[0];
     if (!recipe || !primary) return AUTH_CREDENTIAL_UNREADABLE;
-    for (const dir of "native" in account && account.native ? [account.homePath] : [account.homePath, this.vaultDirOf(account)]) {
+    const native = "native" in account && account.native === true;
+    const epoch = native ? (this.nativeAuth.get(account.id)?.epoch ?? 0) : 0;
+    for (const dir of native ? [account.homePath] : [account.homePath, this.vaultDirOf(account)]) {
       const raw = readIfFile(join(dir, primary));
       if (raw === null) continue;
-      if (account.harness !== "agy") return createHash("sha256").update(raw).digest("hex").slice(0, 16);
+      if (account.harness !== "agy") {
+        const hash = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+        return epoch > 0 ? `${hash}:${epoch}` : hash;
+      }
       const hash = createHash("sha256");
       for (const rel of recipe.credentialFiles) hash.update(`${rel}\0${readIfFile(join(dir, rel)) ?? ""}\0`);
       return hash.digest("hex").slice(0, 16);
     }
-    return AUTH_CREDENTIAL_UNREADABLE;
+    return native ? `native:${epoch}` : AUTH_CREDENTIAL_UNREADABLE;
   }
 
   /**
@@ -2545,6 +2660,7 @@ export class AccountsService {
   homeCredentialState(account: AccountRow): "usable" | "absent" | "expired" {
     if (account.source === "leased" && knownAccountLease(account)?.revokedAt != null) return "absent";
     if (account.source === "leased" && (knownAccountLease(account)?.expiresAt != null && knownAccountLease(account)!.expiresAt! * 1000 <= this.now())) return "expired";
+    if (this.isNative(account) && this.nativeSignedIn.get(account.id) === true) return "usable";
     const primary = recipeFor(account.harness)?.credentialFiles[0];
     if (!primary) return "usable";
     const raw = readIfFile(join(account.homePath, primary));
@@ -3514,14 +3630,11 @@ export class AccountsService {
         continue;
       }
       const healthBefore = this.credentialHealthOf(account);
+      const nativeSource = this.isNative(account) ? await this.checkNativeLogin(account) : null;
       const fetched = await this.fetchOne(account);
-      if (!this.store.getAccount(id)) continue; // removed mid-fetch
+      if (!this.store.getAccount(id)) continue;
       const previous = this.store.getAccountLimits(id);
-      // The authority's typed phase, not the probe's error text, says whether the credential is in doubt.
       const centralInDoubt = this.centralCredentialInDoubt(account);
-      // A harness with no probe source (`unsupported`) can still hold a
-      // readable row a runtime observed (Muse usage/changed): the probe has
-      // nothing newer to say about it, so the observation stays, dated.
       const keepLastGood = previous?.readable === true
         && !fetched.readable
         && !centralInDoubt
@@ -3530,37 +3643,36 @@ export class AccountsService {
       const credentialProbePassed = CREDENTIAL_FILE_PROBE_HARNESSES.has(account.harness)
         && !fetched.readable
         && fetched.unreadableReason === "unsupported";
-      // A transient sampling failure is not evidence that the provider's last
-      // readable snapshot became false, and neither is a refresh stood down to
-      // a live runtime that owns the rotating chain. Keep its fetchedAt and
-      // windows so the mirror and selector honestly expose stale,
-      // last-known-good data. Real auth failures still replace the row and
-      // drive auth_needed below.
+      const current = this.store.getAccount(id) ?? account;
+      const nativeProbePassed = this.isNative(current)
+        && nativeSource !== null
+        && !fetched.readable
+        && fetched.unreadableReason !== "auth_failed"
+        && this.canClearNativeWithoutReadableProbe(current);
       if (!keepLastGood && previous?.readable === true && fetched.readable) {
         this.velocities.set(id, this.measureVelocities(previous, fetched));
       }
       const row = keepLastGood ? previous! : this.store.putAccountLimits(id, fetched);
-      // The probe is the authentication check account health keys on: a REAL
-      // auth failure sets auth_needed; a readable answer or agy's successful
-      // token-file probe is contrary evidence. The agy limits row stays
-      // unsupported and its credential health stays unverified.
-      // The probe awaited the provider: judge the account as it is NOW (an
-      // operator or lease may have paused it meanwhile; the store keeps a pause
-      // through auth-health updates either way).
-      const current = this.store.getAccount(id) ?? account;
       if (centralInDoubt && current.status === "auth_needed") {
-        // The authority already recorded why; a probe must not replace that reason with its own wording.
       } else if (!fetched.readable && fetched.error && fetched.unreadableReason === "auth_failed") {
         const reason = centralInDoubt ? fetched.error : `limits probe: ${fetched.error.slice(0, account.harness === "cursor" ? 400 : 200)}`;
-        if (this.store.setAccountStatus(id, current.status === "paused" ? "paused" : "auth_needed", reason).applied) {
+        const updated = this.store.setAccountStatus(id, current.status === "paused" ? "paused" : "auth_needed", reason);
+        if (updated.applied) {
           this.log(`account.auth_needed account=${id} by=limits_probe`);
         }
-      } else if ((fetched.readable || credentialProbePassed) && current.status === "auth_needed") {
-        const probe = credentialProbePassed ? "credential_probe" : "limits_probe";
+        if (this.isNative(current)) this.noteNativeAuthNeeded(id);
+      } else if ((fetched.readable || credentialProbePassed || nativeProbePassed) && current.status === "auth_needed") {
+        if (this.isNative(current)) {
+          if (fetched.readable) this.noteNativeAuthConfirmed(id, true);
+          else if (nativeProbePassed) this.noteNativeClearedWithoutReadableProbe(id);
+        }
+        const probe = credentialProbePassed ? "credential_probe" : nativeProbePassed ? "native_probe" : "limits_probe";
         this.store.setAccountStatus(id, "ok", `${probe} authenticated`);
         this.log(`account.auth_ok account=${id} by=${probe}`);
+      } else if (fetched.readable && this.isNative(current)) {
+        this.noteNativeAuthConfirmed(id, false);
       }
-      if (fetched.readable || credentialProbePassed) this.onCredentialValidated(id, "limits_probe");
+      if (fetched.readable || credentialProbePassed || nativeProbePassed) this.onCredentialValidated(id, "limits_probe");
       // v18: the probe is validation evidence the MIRROR must see. A status
       // flip above already re-published the row; otherwise (an `ok`
       // unverified import that just proved itself) re-publish it explicitly
@@ -4355,6 +4467,7 @@ export class AccountsService {
   async verifyCredentials(account: AccountRow): Promise<VerifyOutcome> {
     knownAccountLease(account);
     const probe = this.credentialProbeOf(account.harness);
+    const nativeSource = this.isNative(account) ? await this.checkNativeLogin(account) : null;
     if (!this.credentialed(account)) {
       const updated = this.store.setAccountStatus(
         account.id,
@@ -4369,15 +4482,25 @@ export class AccountsService {
         limits: null,
       };
     }
+    if (this.isNative(account) && nativeSource === null && account.status === "auth_needed") {
+      return { account, outcome: "auth_needed", probe, limits: this.store.getAccountLimits(account.id) };
+    }
     if (probe === "none") {
-      return { account, outcome: this.credentialHealthOf(account) === "verified" ? "verified" : "unverified", probe: "none", limits: this.store.getAccountLimits(account.id) };
+      if (this.isNative(account) && nativeSource !== null && account.status === "auth_needed" && this.canClearNativeWithoutReadableProbe(account)) {
+        this.noteNativeClearedWithoutReadableProbe(account.id);
+        this.store.setAccountStatus(account.id, "ok", "native_probe authenticated");
+        this.log(`account.auth_ok account=${account.id} by=native_probe`);
+        this.onCredentialValidated(account.id, "limits_probe");
+      }
+      const current = this.store.getAccount(account.id) ?? account;
+      return { account: current, outcome: current.status === "auth_needed" ? "auth_needed" : this.credentialHealthOf(current) === "verified" || (this.isNative(current) && nativeSource !== null) ? "verified" : "unverified", probe: "none", limits: this.store.getAccountLimits(current.id) };
     }
     const [limits] = await this.refreshLimits([account.id]);
     const refreshed = this.store.getAccount(account.id) ?? account;
     const after = refreshed.harness === "agy" && refreshed.status !== "auth_needed" ? await this.agyRequestedSignInCheck(refreshed) : refreshed;
     const outcome: VerifyOutcome["outcome"] = after.status === "auth_needed"
       ? "auth_needed"
-      : this.credentialHealthOf(after) === "verified"
+      : this.credentialHealthOf(after) === "verified" || (this.isNative(after) && this.nativeSignedIn.get(after.id) === true)
         ? "verified"
         : "unverified";
     this.log(`account.verify account=${account.id} outcome=${outcome} readable=${limits?.readable ?? "-"}${limits && !limits.readable ? ` reason=${limits.unreadableReason}` : ""}`);
@@ -5259,6 +5382,64 @@ export class AccountsService {
   nextPeriodicRefreshAt(): number | null {
     const every = this.cfg.accounts.limitsRefreshMs;
     return every <= 0 ? null : this.lastPeriodicRefreshAt + every;
+  }
+
+  nativeAuthPollTick(): void {
+    const every = this.cfg.accounts.nativeAuthPollMs;
+    if (every <= 0 || this.nativeAuthPolling) return;
+    const now = this.now();
+    const due = this.store.listAccounts().filter((account) => {
+      if (!this.isNative(account) || account.status !== "auth_needed" || this.nativeHomeRefusal(account)) return false;
+      const state = this.nativeAuthState(account.id);
+      return now >= state.nextPollAt;
+    });
+    if (due.length === 0) return;
+    this.nativeAuthPolling = (async () => {
+      const signedIn: string[] = [];
+      for (const account of due) {
+        const current = this.store.getAccount(account.id);
+        if (!current || !this.isNative(current) || current.status !== "auth_needed" || this.nativeHomeRefusal(current)) continue;
+        const prevSignedIn = this.nativeSignedIn.get(current.id);
+        const source = await this.checkNativeLogin(current);
+        const state = this.nativeAuthState(current.id);
+        state.pollAttempts += 1;
+        if (source !== null) {
+          const flipped = prevSignedIn === false;
+          const firstSeen = prevSignedIn === undefined && !state.refreshEnqueuedWhileSignedIn;
+          if (flipped || firstSeen) {
+            state.refreshEnqueuedWhileSignedIn = true;
+            state.pollAttempts = 1;
+            state.nextPollAt = this.now() + every;
+            signedIn.push(current.id);
+          } else {
+            const delay = Math.min(every * 2 ** Math.min(state.pollAttempts, 10), AccountsService.NATIVE_POLL_MAX_BACKOFF_MS);
+            state.nextPollAt = this.now() + delay;
+          }
+        } else {
+          const exp = Math.max(0, state.pollAttempts - AccountsService.NATIVE_POLL_FAST_ATTEMPTS);
+          const delay = Math.min(every * 2 ** Math.min(exp, 10), AccountsService.NATIVE_POLL_MAX_BACKOFF_MS);
+          state.nextPollAt = this.now() + delay;
+        }
+      }
+      if (signedIn.length > 0) this.enqueueLimitsRefresh(signedIn);
+    })().catch((err) => {
+      this.log(`account.native_auth_poll_error err=${JSON.stringify(String(err))}`);
+    }).finally(() => {
+      this.nativeAuthPolling = null;
+    });
+  }
+
+  nextNativeAuthPollAt(): number | null {
+    const every = this.cfg.accounts.nativeAuthPollMs;
+    if (every <= 0) return null;
+    let next: number | null = null;
+    const now = this.now();
+    for (const account of this.store.listAccounts()) {
+      if (!this.isNative(account) || account.status !== "auth_needed" || this.nativeHomeRefusal(account)) continue;
+      const at = this.nativeAuthState(account.id).nextPollAt || now;
+      if (next === null || at < next) next = at;
+    }
+    return next;
   }
 
   nextKeychainRepairAt(): number | null {

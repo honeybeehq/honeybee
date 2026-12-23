@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { open, realpath } from "node:fs/promises";
-import { constants } from "node:fs";
-import { join, resolve } from "node:path";
+import { constants, readFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { parse } from "smol-toml";
 import { parseClaudeCredentials, resolveExecutable } from "../../core/src/index.ts";
-import { claudeKeychainService, keychainAvailable, securityExecutable } from "./nativeKeychain.ts";
+import { claudeKeychainService, keychainAvailable, securityExecutable, underTest } from "./nativeKeychain.ts";
 
 export interface NativeSource {
   home: string;
@@ -44,33 +44,62 @@ async function item(service: string, account?: string): Promise<boolean> {
   }
 }
 
-async function subscriptionStatus(harness: "claude" | "codex", home: string, userHome: string, command: string): Promise<boolean> {
-  const executable = resolveExecutable(command)?.path;
-  if (!executable) return false;
+type CliAuthState = "subscription" | "signed_in" | "signed_out" | "unavailable";
+
+function cliAuthExecutable(command: string, dataDir?: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const executable = resolveExecutable(command, { dataDir })?.path;
+  if (!executable) return null;
+  const resolved = resolve(executable);
+  if (!underTest(env)) return resolved;
+  if (!isAbsolute(command)) return null;
+  try {
+    if (!readFileSync(resolved).subarray(0, 2).equals(Buffer.from("#!"))) return null;
+  } catch {
+    return null;
+  }
+  return resolved;
+}
+
+async function cliAuthStatus(harness: "claude" | "codex", home: string, userHome: string, command: string, dataDir?: string): Promise<CliAuthState> {
+  const executable = cliAuthExecutable(command, dataDir);
+  if (!executable) return "unavailable";
   const env: NodeJS.ProcessEnv = { HOME: userHome, PATH: process.env.PATH, USER: process.env.USER, LANG: "C" };
   if (harness === "codex") env.CODEX_HOME = home;
   else if (home !== resolve(userHome, ".claude")) env.CLAUDE_CONFIG_DIR = home;
   return new Promise((done) => {
-    execFile(resolve(executable), harness === "claude" ? ["auth", "status"] : ["login", "status"], { env, cwd: userHome, timeout: 3000, maxBuffer: 16384 }, (error, out, err) => {
-      if (error) return done(false);
-      if (harness === "codex") return done(/^Logged in using ChatGPT\s*$/m.test(err) || /^Logged in using ChatGPT\s*$/m.test(out));
-      try {
-        const status = JSON.parse(out);
-        done(status?.loggedIn === true && status.authMethod === "claude.ai");
-      } catch {
-        done(false);
+    execFile(executable, harness === "claude" ? ["auth", "status"] : ["login", "status"], { env, cwd: userHome, timeout: 3000, maxBuffer: 16384 }, (error, out, err) => {
+      if (harness === "claude") {
+        try {
+          const status = JSON.parse(out);
+          if (status && typeof status === "object" && typeof status.loggedIn === "boolean") {
+            if (status.loggedIn) return done(status.authMethod === "claude.ai" ? "subscription" : "signed_in");
+            return done("signed_out");
+          }
+        } catch {}
+        return done("unavailable");
       }
+      if (error) return done("signed_out");
+      if (/^Logged in using ChatGPT\s*$/m.test(err) || /^Logged in using ChatGPT\s*$/m.test(out)) return done("subscription");
+      if (/^Logged in\b/m.test(err) || /^Logged in\b/m.test(out)) return done("signed_in");
+      return done("unavailable");
     });
   });
 }
 
-export async function nativeSubscription(harness: "claude" | "codex", home: string, darwin: boolean, now: number, userHome: string, command: string): Promise<NativeSource | null> {
+export async function nativeSubscription(harness: "claude" | "codex", home: string, darwin: boolean, now: number, userHome: string, command: string, probeCli = false, dataDir?: string): Promise<NativeSource | null> {
   const source = (file: string, subscription = true): NativeSource => ({ home, files: [file], subscription });
   if (harness === "claude") {
-    if (darwin && await item(claudeKeychainService(home))) {
-      return await subscriptionStatus(harness, home, userHome, command) ? source("keychain") : null;
+    const hasKeychain = darwin && await item(claudeKeychainService(home));
+    const hasFile = await smallFile(join(home, ".credentials.json"));
+    const shouldProbeCli = hasKeychain || probeCli || hasFile !== null;
+    const status = shouldProbeCli ? await cliAuthStatus(harness, home, userHome, command, dataDir) : "unavailable";
+    if (status === "subscription" || status === "signed_in") {
+      const file = hasKeychain ? "keychain" : hasFile !== null ? ".credentials.json" : "cli";
+      return source(file, status === "subscription");
     }
-    const login = parseClaudeCredentials(await smallFile(join(home, ".credentials.json")));
+    if (status === "signed_out") return null;
+    if (hasKeychain) return null;
+    const login = parseClaudeCredentials(hasFile);
     if (login?.accessToken.trim() && (login.expiresAt > now || (login.refreshToken?.trim() && (login.refreshTokenExpiresAt === undefined || login.refreshTokenExpiresAt > now)))) return source(".credentials.json");
     return null;
   }
@@ -86,7 +115,10 @@ export async function nativeSubscription(harness: "claude" | "codex", home: stri
   if (darwin && (store === "keyring" || store === "auto")) {
     const path = await realpath(home).catch(() => home);
     const key = "cli|" + createHash("sha256").update(path).digest("hex").slice(0, 16);
-    if (await item("Codex Auth", key)) return source("keychain", await subscriptionStatus(harness, home, userHome, command));
+    if (await item("Codex Auth", key)) {
+      const status = await cliAuthStatus(harness, home, userHome, command, dataDir);
+      return source("keychain", status === "subscription");
+    }
   }
   if (store === "keyring") return null;
   try {

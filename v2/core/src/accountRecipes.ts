@@ -1040,7 +1040,7 @@ export function nativeAccountRecipe(harness: string, platform: string): NativeAc
   return {
     label: "This computer",
     description: `This computer: uses your own ${harness} sign-in (\`${recipe.login.command} ${recipe.login.args.join(" ")}\`) on this computer. Honeybee never copies or changes it.`,
-    signIn: `Run \`${recipe.login.command} ${recipe.login.args.join(" ")}\` on this computer, then mark the account restored.`,
+    signIn: `Run \`${recipe.login.command} ${recipe.login.args.join(" ")}\` on this computer; Honeybee detects the sign-in automatically.`,
     redirectEnv: ["HOME", ...(HARNESS_HOME_ENV[harness] ? [HARNESS_HOME_ENV[harness]] : []), ...Object.keys(recipe.extraEnv ?? {})],
   };
 }
