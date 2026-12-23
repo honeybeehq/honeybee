@@ -3,9 +3,10 @@
  * temp dir (fixtures/agy-usage-stub.mjs behind a shebang); the real agy is
  * never run.
  */
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { once } from "node:events";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,7 +55,7 @@ const EXPECTED_WINDOWS = [
   { key: "3p-5h", label: "third-party 5h", usedPercent: 0, resetsAt: null, windowMinutes: 300 },
 ];
 
-interface StubCall { argv: string[]; cwd: string; env: Record<string, string | null> }
+interface StubCall { argv: string[]; startedAt: number; cwd: string; env: Record<string, string | null> }
 
 /** A fake agy: a shebang script in a temp dir that runs the fixture with this node. */
 function fakeAgy(dir: string): { command: string; log: string; mode: string; set: (mode: string, extra?: Record<string, unknown>) => void; calls: () => StubCall[] } {
@@ -73,6 +74,29 @@ function fakeAgy(dir: string): { command: string; log: string; mode: string; set
     set,
     calls: () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as StubCall) : [],
   };
+}
+
+function freezeProbeClock(t: TestContext): void {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+}
+
+async function expireAtHang<T>(t: TestContext, agy: ReturnType<typeof fakeAgy>, budgetMs: number, run: () => Promise<T>): Promise<T> {
+  freezeProbeClock(t);
+  const watcher = watch(dirname(agy.log));
+  try {
+    const pending = run();
+    while (!existsSync(`${agy.log}.hanging`)) {
+      const ready = await Promise.race([once(watcher, "change"), pending.then(() => null)]);
+      assert.ok(ready, "the probe exited before the fixture reached its hang");
+    }
+    const signal = AbortSignal.timeout(4_000);
+    t.mock.timers.tick(budgetMs);
+    return await Promise.race([pending, once(signal, "abort").then(() => { throw signal.reason; })]);
+  } finally {
+    watcher.close();
+    t.mock.timers.runAll();
+    t.mock.timers.reset();
+  }
 }
 
 function token(expiresAt: number, refresh = "agy-refresh-SENTINEL"): string {
@@ -135,7 +159,7 @@ test("agy.usage.parse: Gemini buckets are the routing windows, every bucket is a
   assert.equal(agyVersionSupportsUsage(null), false);
 });
 
-test("agy.usage.probe: the fake agy runs with the account env, the forced agy env and closed stdin; failures are typed and leak nothing", async () => {
+test("agy.usage.probe: the fake agy runs with the account env, the forced agy env and closed stdin; failures are typed and leak nothing", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "hb-agy-usage-"));
   try {
     const agy = fakeAgy(join(dir, "bin"));
@@ -177,10 +201,26 @@ test("agy.usage.probe: the fake agy runs with the account env, the forced agy en
     ]);
 
     agy.set("hang");
-    const started = Date.now();
-    const hung = await defaultAgyUsageProbe(agy.command, 800)(env);
+    const hung = await expireAtHang(t, agy, 800, () => defaultAgyUsageProbe(agy.command, 800)(env));
     assert.deepEqual([hung.unreadableReason, hung.error], ["timeout", "agy /usage probe timed out after 800ms"]);
-    assert.ok(Date.now() - started < 5_000, "a hung agy is killed at the timeout");
+    assert.equal(agy.calls().at(-1)?.argv[0], "-p");
+    assert.ok(Date.now() - agy.calls().at(-1)!.startedAt < 5_000, "a hung agy is killed at the timeout");
+
+    const slow = fakeAgy(join(dir, "slow-bin"));
+    const retry = defaultAgyUsageProbe(slow.command, 800);
+    slow.set("version_hang");
+    const timedOut = await expireAtHang(t, slow, 800, () => retry(env));
+    assert.deepEqual([timedOut.unreadableReason, timedOut.error], ["timeout", "agy --version timed out after 800ms"]);
+    assert.deepEqual(slow.calls().map((call) => call.argv), [["--version"]]);
+    slow.set("ok");
+    freezeProbeClock(t);
+    const late = retry(env);
+    t.mock.timers.setTime(Date.now() + 800);
+    assert.equal((await late).unreadableReason, "timeout");
+    assert.deepEqual(slow.calls().map((call) => call.argv[0]), ["--version", "--version"]);
+    assert.equal((await retry(env)).readable, true);
+    assert.deepEqual(slow.calls().map((call) => call.argv[0]), ["--version", "--version", "-p"]);
+    t.mock.timers.reset();
 
     // An older agy is never asked for /usage (it would spend a model turn).
     const old = fakeAgy(join(dir, "old-bin"));
@@ -211,17 +251,18 @@ function grandchildren(agy: ReturnType<typeof fakeAgy>): number[] {
   return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(Number) : [];
 }
 
-test("agy.usage.probe: a helper agy leaves holding stdout open never keeps the run open; the whole process group dies", async () => {
+test("agy.usage.probe: a helper agy leaves holding stdout open never keeps the run open; the whole process group dies", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "hb-agy-linger-"));
   const spawned: number[] = [];
   try {
     const agy = fakeAgy(join(dir, "bin"));
     const env = { HOME: join(dir, "home") };
-    await defaultAgyUsageProbe(agy.command, 3_000)(env); // caches --version
+    const probe = defaultAgyUsageProbe(agy.command, 3_000);
+    assert.equal((await probe(env)).readable, true);
 
     agy.set("linger_exit");
-    let started = Date.now();
-    const exited = await defaultAgyUsageProbe(agy.command, 3_000)(env);
+    const exited = await probe(env);
+    const started = agy.calls().at(-1)!.startedAt;
     assert.equal(exited.readable, true, "agy answered and exited; its helper is not waited for");
     assert.ok(Date.now() - started < 2_500, `settled ${Date.now() - started}ms after start`);
     spawned.push(...grandchildren(agy));
@@ -229,10 +270,9 @@ test("agy.usage.probe: a helper agy leaves holding stdout open never keeps the r
     await gone(spawned);
 
     agy.set("linger_hang");
-    started = Date.now();
-    const hung = await defaultAgyUsageProbe(agy.command, 800)(env);
+    const hung = await expireAtHang(t, agy, 800, () => defaultAgyUsageProbe(agy.command, 800)(env));
     assert.equal(hung.unreadableReason, "timeout");
-    assert.ok(Date.now() - started < 4_000, `settled ${Date.now() - started}ms after start`);
+    assert.ok(Date.now() - agy.calls().at(-1)!.startedAt < 4_000);
     spawned.push(...grandchildren(agy).filter((pid) => !spawned.includes(pid)));
     assert.equal(spawned.length, 2);
     await gone(spawned);
@@ -273,7 +313,8 @@ function addAgy(r: Rig, label: string, auth: Record<string, unknown>, opts: { ho
   return account;
 }
 
-test("limits.agy: account.limits reads agy's /usage in the account home; throttled per account; non-quota accounts never run agy; signed out is auth_needed", async () => {
+test("limits.agy: account.limits reads agy's /usage in the account home; throttled per account; non-quota accounts never run agy; signed out is auth_needed", async (t) => {
+  freezeProbeClock(t);
   const r = rig();
   try {
     const personal = addAgy(r, "personal", { method: "oauth-personal" }, { status: "auth_needed" });
@@ -311,7 +352,8 @@ test("limits.agy: account.limits reads agy's /usage in the account home; throttl
     // New sign-in bytes run agy at once.
     r.setNow(r.now() + 1_000);
     writeHome(personal.homePath, { [AGY_TOKEN]: token(r.now() + 7_200_000) });
-    await r.svc.refreshLimits([personal.id]);
+    const [refreshed] = await r.svc.refreshLimits([personal.id]);
+    assert.equal(refreshed?.fetchedAt, r.now());
     assert.equal(runs(), 3);
 
     // Business / Enterprise: agy answers with no quota buckets.
@@ -366,14 +408,14 @@ test("limits.agy: account.limits reads agy's /usage in the account home; throttl
   }
 });
 
-test("limits.agy: a timed-out run whose helper holds agy's output open frees the account: no stuck refresh, the lease mints, the next read runs", async () => {
+test("limits.agy: a timed-out run whose helper holds agy's output open frees the account: no stuck refresh, the lease mints, the next read runs", async (t) => {
   const r = rig(2_000);
   const spawned: number[] = [];
   try {
     const account = addAgy(r, "personal", { method: "oauth-personal" });
     r.agy.set("linger_hang");
-    const started = Date.now();
-    const [row] = await r.svc.refreshLimits([account.id]);
+    const [row] = await expireAtHang(t, r.agy, 1_000, () => r.svc.refreshLimits([account.id]));
+    const started = r.agy.calls().at(-1)!.startedAt;
     assert.equal(row?.unreadableReason, "timeout");
     assert.ok(Date.now() - started < 5_000, `settled ${Date.now() - started}ms after start`);
     assert.match(row?.error ?? "", /agy \/usage probe timed out|limits fetch timed out/);
@@ -382,12 +424,14 @@ test("limits.agy: a timed-out run whose helper holds agy's output open frees the
     while (r.svc.refreshBusy(account) && Date.now() < settleBy) await new Promise((res) => setTimeout(res, 50));
     assert.equal(r.svc.refreshBusy(account), false, "the run left no in-flight read behind");
     spawned.push(...grandchildren(r.agy));
+    assert.equal(spawned.length, 1);
     await gone(spawned);
     const lease = await r.svc.mintLease(account);
     assert.ok(lease.files.length > 0, "a lease mint is not refused as mid-rotation");
 
     r.agy.set("ok");
     r.setNow(r.now() + AGY_USAGE_MIN_INTERVAL_MS);
+    freezeProbeClock(t);
     const [next] = await r.svc.refreshLimits([account.id]);
     assert.equal(next?.readable, true);
     assert.equal(next?.weeklyPct, 3.6);
@@ -397,7 +441,8 @@ test("limits.agy: a timed-out run whose helper holds agy's output open frees the
   }
 });
 
-test("limits.agy: a run that changed the token files records a new generation even when its answer is unreadable", async () => {
+test("limits.agy: a run that changed the token files records a new generation even when its answer is unreadable", async (t) => {
+  freezeProbeClock(t);
   const r = rig();
   try {
     const account = addAgy(r, "personal", { method: "oauth-personal" });
@@ -405,9 +450,11 @@ test("limits.agy: a run that changed the token files records a new generation ev
     r.agy.set("fail", { rewriteToken: token(r.now() + 9_000_000) });
     const [row] = await r.svc.refreshLimits([account.id]);
     assert.equal(row?.readable, false);
+    assert.equal(row?.error, "agy /usage probe exited with 3");
     const after = r.store.getAccount(account.id)!;
-    assert.equal(r.svc.agyGeneration(after)?.generation, (before ?? 0) + 1);
-    assert.ok(r.log.some((line) => line.startsWith(`account.agy.generation account=${account.id}`)));
+    const expected = (before ?? 0) + 1;
+    assert.ok(r.log.includes(`account.agy.generation account=${account.id} generation=${expected}`));
+    assert.equal(r.svc.agyGeneration(after)?.generation, expected);
   } finally {
     r.cleanup();
   }

@@ -19,6 +19,7 @@ try {
 const home = process.env.HOME ?? "";
 appendFileSync(process.env.AGY_STUB_LOG, `${JSON.stringify({
   argv,
+  startedAt: Date.now(),
   cwd: process.cwd(),
   env: {
     HOME: pick("HOME"),
@@ -35,7 +36,13 @@ appendFileSync(process.env.AGY_STUB_LOG, `${JSON.stringify({
 // agy may refresh the account's Google token during any run.
 if (control.rewriteToken && argv[0] !== "--version") writeFileSync(join(home, ".gemini/antigravity-cli/antigravity-oauth-token"), control.rewriteToken);
 
+function hang() {
+  writeFileSync(`${process.env.AGY_STUB_LOG}.hanging`, String(process.pid));
+  return new Promise(() => setInterval(() => {}, 1_000));
+}
+
 if (argv[0] === "--version") {
+  if (control.mode === "version_hang") await hang();
   process.stdout.write(`${control.version ?? "agy 1.5.22"}\n`);
   process.exit(0);
 }
@@ -58,7 +65,7 @@ switch (control.mode) {
     break;
   case "linger_hang":
     lingeringGrandchild();
-    setInterval(() => {}, 1_000);
+    await hang();
     break;
   case "ok":
     process.stdout.write(`${JSON.stringify(control.usage)}\n`);
@@ -85,7 +92,7 @@ switch (control.mode) {
     process.stdout.write(`${JSON.stringify({ status: "SUCCESS", num_turns: 1, result: "Here is your usage SENTINEL" })}\n`);
     break;
   case "hang":
-    setInterval(() => {}, 1_000);
+    await hang();
     break;
   default:
     process.exit(70);
