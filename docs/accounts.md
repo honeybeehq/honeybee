@@ -923,6 +923,16 @@ is `auth_needed`, the daemon checks its credential again at once, then after
 30 seconds, doubling the wait up to every 15 minutes. A sign-in refreshed
 outside Honeybee therefore releases the start without waiting for the limits
 sweep.
+
+A native account (this computer's own sign-in) that is `auth_needed` is also
+polled for a new sign-in, every 15 seconds by default (`accounts.nativeAuthPollMs`;
+0 disables it). The daemon asks the harness CLI, so no `hive account restored`
+is needed after you run `claude auth login` or `codex login`. The polling
+slows down to every 15 minutes at most. While the sign-in is known to be
+absent, the held start is not re-verified. `account restored` and
+`account import` on a native account also re-check the sign-in first, and
+`account import` of an `auth_needed` native account clears it when the sign-in
+is back.
 `--only-account <id>` (repeatable) limits `auto` / `rr` to a list of accounts.
 
 ### A bee stopped with "Not logged in · Please run /login"
