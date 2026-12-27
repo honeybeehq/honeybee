@@ -1,3 +1,4 @@
+import { inspectProcess } from "../../harness/src/processIdentity.ts";
 import { observeRunnerExit } from "./runner-exit.ts";
 import { runGatedRunnerHost } from "./gated-runner-host.ts";
 import { DeliveryReceipts, DELIVERY_FRAME_MAX_BYTES, DELIVERY_STATUS_CAPABILITY, type TaggedDelivery } from "./delivery-receipts.ts";
@@ -66,7 +67,9 @@ export interface RunnerHostConfig {
 export interface RunnerStatus {
   capabilities?: string[];
   hostBirth?: string;
+  hostBootId?: string;
   agentBirth?: string;
+  agentBootId?: string;
   executionIntentId?: string;
   executionDigest?: string;
   executionState?: "waiting" | "released" | "started" | "cancelled";
@@ -206,9 +209,11 @@ export function runRunnerHost(configPath: string): void {
   mkdirSync(dirname(cfg.observationLogPath), { recursive: true });
   // Exact generation journal exists before the status becomes adoptable.
   writeFileSync(cfg.observationLogPath, "", { flag: "a" });
+  const hostIdentity = inspectProcess(process.pid);
   const status: RunnerStatus = {
     capabilities: [DELIVERY_STATUS_CAPABILITY],
     hostPid: process.pid,
+    ...(hostIdentity.kind === "present" ? { hostBirth: hostIdentity.birth, hostBootId: hostIdentity.bootId } : {}),
     beeId: cfg.beeId,
     generation: cfg.generation,
     at: Date.now(),
@@ -253,6 +258,11 @@ export function runRunnerHost(configPath: string): void {
 
   child.on("spawn", () => {
     status.agentPid = child.pid ?? -1;
+    const agentIdentity = typeof child.pid === "number" ? inspectProcess(child.pid) : null;
+    if (agentIdentity?.kind === "present") {
+      status.agentBirth = agentIdentity.birth;
+      status.agentBootId = agentIdentity.bootId;
+    }
     status.at = Date.now();
     writeStatus(cfg.statusPath, status);
   });

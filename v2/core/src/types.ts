@@ -40,6 +40,8 @@ export const FLAGS = [
 export type Flag = (typeof FLAGS)[number];
 
 export const THREAD_WRITER_LOCKED_DETAIL_PREFIX = "thread_writer_locked:";
+export const THREAD_WRITER_LOCKED_RETRYING_PREFIX = `${THREAD_WRITER_LOCKED_DETAIL_PREFIX} retrying:`;
+export const THREAD_WRITER_LOCKED_STOPPED_PREFIX = `${THREAD_WRITER_LOCKED_DETAIL_PREFIX} retries_stopped:`;
 export const THREAD_WRITER_LOCKED_RETRYING_DETAIL = `${THREAD_WRITER_LOCKED_DETAIL_PREFIX} retrying: thread is open in another Codex app or process — close it there`;
 export const THREAD_WRITER_LOCKED_STOPPED_DETAIL = `${THREAD_WRITER_LOCKED_DETAIL_PREFIX} retries_stopped: thread is open in another Codex app or process — close it there, then send a message or try again`;
 export const THREAD_WRITER_LOCKED_STOP_REASON = "thread_writer_locked";
@@ -47,6 +49,11 @@ export const THREAD_WRITER_LOCKED_RETRY_MIN_MS = 15_000;
 export const THREAD_WRITER_LOCKED_RETRY_MAX_MS = 5 * 60_000;
 export const THREAD_WRITER_LOCKED_AUTO_RETRY_WINDOW_MS = 30 * 60_000;
 export type ThreadWriterLockState = "retrying" | "retries_stopped";
+export type ThreadWriterLockHolderDetail =
+  | { kind: "foreign"; app: string | null; pid: number }
+  | { kind: "unverified"; app: string | null; pid: number; reason: string }
+  | { kind: "unknown" }
+  | { kind: "ended_own_runner" };
 
 export function isThreadWriterLockedDetail(detail: string | null | undefined): boolean {
   return typeof detail === "string" && detail.startsWith(THREAD_WRITER_LOCKED_DETAIL_PREFIX);
@@ -54,7 +61,56 @@ export function isThreadWriterLockedDetail(detail: string | null | undefined): b
 
 export function threadWriterLockState(flag: { flag: string; detail: string | null }): ThreadWriterLockState | null {
   if (flag.flag !== "resource_blocked" || !isThreadWriterLockedDetail(flag.detail)) return null;
-  return flag.detail === THREAD_WRITER_LOCKED_STOPPED_DETAIL ? "retries_stopped" : "retrying";
+  return flag.detail!.startsWith(THREAD_WRITER_LOCKED_STOPPED_PREFIX) ? "retries_stopped" : "retrying";
+}
+
+export function formatThreadWriterLockedDetail(
+  state: ThreadWriterLockState,
+  holder?: ThreadWriterLockHolderDetail,
+): string {
+  const prefix = state === "retries_stopped" ? THREAD_WRITER_LOCKED_STOPPED_PREFIX : THREAD_WRITER_LOCKED_RETRYING_PREFIX;
+  if (!holder) return state === "retries_stopped" ? THREAD_WRITER_LOCKED_STOPPED_DETAIL : THREAD_WRITER_LOCKED_RETRYING_DETAIL;
+  if (holder.kind === "ended_own_runner") {
+    return state === "retries_stopped"
+      ? `${prefix} ended an earlier Honeybee runner that held the thread lock — send a message or try again`
+      : `${prefix} ended an earlier Honeybee runner that held the thread lock — retrying`;
+  }
+  if (holder.kind === "foreign") {
+    const who = holder.app ? `${holder.app} (pid ${holder.pid})` : `pid ${holder.pid}`;
+    return state === "retries_stopped"
+      ? `${prefix} thread is held by ${who} — close it there, then send a message or try again`
+      : `${prefix} thread is held by ${who} — close it there`;
+  }
+  if (holder.kind === "unverified") {
+    const who = holder.app ? `${holder.app} (pid ${holder.pid})` : `pid ${holder.pid}`;
+    return state === "retries_stopped"
+      ? `${prefix} thread is held by ${who} (${holder.reason}; not ended automatically) — stop it manually, then send a message or try again`
+      : `${prefix} thread is held by ${who} (${holder.reason}; not ended automatically)`;
+  }
+  return state === "retries_stopped"
+    ? `${prefix} thread writer lock is held, but the holding process could not be determined — send a message or try again`
+    : `${prefix} thread writer lock is held, but the holding process could not be determined`;
+}
+
+export function threadWriterLockedStoppedDetail(currentDetail: string | null | undefined): string {
+  if (!currentDetail || currentDetail === THREAD_WRITER_LOCKED_RETRYING_DETAIL || currentDetail === THREAD_WRITER_LOCKED_STOPPED_DETAIL) {
+    return THREAD_WRITER_LOCKED_STOPPED_DETAIL;
+  }
+  if (currentDetail.startsWith(THREAD_WRITER_LOCKED_STOPPED_PREFIX)) return currentDetail;
+  if (currentDetail.startsWith(THREAD_WRITER_LOCKED_RETRYING_PREFIX)) {
+    const rest = currentDetail.slice(THREAD_WRITER_LOCKED_RETRYING_PREFIX.length).trim();
+    if (rest.endsWith("— retrying")) {
+      return `${THREAD_WRITER_LOCKED_STOPPED_PREFIX} ${rest.slice(0, -"— retrying".length).trimEnd()} — send a message or try again`;
+    }
+    if (rest.endsWith("— close it there")) {
+      return `${THREAD_WRITER_LOCKED_STOPPED_PREFIX} ${rest}, then send a message or try again`;
+    }
+    if (rest.endsWith("; not ended automatically)")) {
+      return `${THREAD_WRITER_LOCKED_STOPPED_PREFIX} ${rest} — stop it manually, then send a message or try again`;
+    }
+    return `${THREAD_WRITER_LOCKED_STOPPED_PREFIX} ${rest} — send a message or try again`;
+  }
+  return THREAD_WRITER_LOCKED_STOPPED_DETAIL;
 }
 
 /**

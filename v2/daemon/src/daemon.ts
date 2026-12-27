@@ -189,7 +189,8 @@ import { dirHasCredentials } from "./activation.ts";
 import { LoginFlowService, type LoginTransports } from "./loginFlows.ts";
 import type { PtySpawner } from "./loginWorker.ts";
 import type { KeychainReader, KeychainWriter } from "./keychain.ts";
-import type { CellCaptureExecutor, FlagEvidenceLike, UsageEvidenceLike } from "./loops.ts";
+import type { CellCaptureExecutor, FlagEvidenceLike, ThreadWriterLockResolution, UsageEvidenceLike } from "./loops.ts";
+import { inspectThreadWriterLockAsync, resolveCodexThreadLockPath, ThreadWriterLockResolverQueue } from "./threadWriterLock.ts";
 import { CellRetentionService, warmPoolHasRoom } from "./cellRetention.ts";
 import { TranscriptSegmenter } from "./transcriptSegmenter.ts";
 import { ChampionHomeSync } from "./championHomes.ts";
@@ -200,7 +201,8 @@ import { resumeStateKey, resumeStateScope, writeResumeKey } from "./resumeBundle
 import { createDirectoryTranscriptObjectStore, type TranscriptObjectStore } from "./transcriptObjectStore.ts";
 import { TRANSCRIPT_PROJECTION_VERSION } from "../../adapters/src/transcript.ts";
 import { CredentialAuthorityError, credentialErrorDetails } from "./claudeCredentialAuthority.ts";
-import { RuntimeHost, pidAlive, verifyProcessIdentity, type SpawnSpec } from "../../driver-hsr/src/index.ts";
+import { RuntimeHost, inspectRunnerStatusFile, pidAlive, verifyProcessIdentity, type SpawnSpec } from "../../driver-hsr/src/index.ts";
+import { readRunnerStatus } from "../../driver-hsr/src/runner-host.ts";
 import {
   darwinUserTempDir,
   CellDeleteRefused,
@@ -988,6 +990,8 @@ export class HiveDaemon {
   /** Event-loop delay histogram: stalls anywhere (tick, RPC handler, fs) starve the accept loop. */
   private loopDelay: IntervalHistogram | null = null;
   private readonly identityRecovery = new IdentityRecovery();
+  private readonly lockResolverQueue = new ThreadWriterLockResolverQueue();
+  private statusUnresolvedAtBoot: Array<{ beeId: string; generation: number }> = [];
   private identityWarningAt = 0;
   private identityRecoveryTimer: NodeJS.Timeout | null = null;
   private readonly childHealth = new ChildHealthMonitor(line => this.log(line));
@@ -1331,6 +1335,20 @@ export class HiveDaemon {
       wake: () => this.requestTick(),
       runtimeIdentity: {...store.runtimeIdentityHooks(), unavailable: (beeId: string, generation: number) => this.retainProcessIdentity(beeId, generation)},
       onRuntimeReady: (beeId: string, pid: number | null) => this.observeCellRuntimeNamespace(beeId, pid),
+      onRuntimeLaunched: (beeId, generation, proc) => {
+        if (this.stopping) return;
+        try {
+          store.recordRuntimeProc(beeId, generation, proc);
+        } catch (error) {
+          this.log(`runtime.proc_record_failed bee=${beeId} gen=${generation} err=${JSON.stringify(error instanceof Error ? error.message : String(error))}`);
+        }
+      },
+      priorGenerationsFor: (beeId, currentGeneration) =>
+        store.listRuntimes(beeId).map((row) => row.generation).filter((gen) => gen < currentGeneration).reverse(),
+      canEndPriorRunner: (beeId) => this.canEndPriorRunner(beeId),
+      onPriorRunnerEvent: (event) => {
+        this.log(`runner.prior_${event.kind} bee=${event.beeId} gen=${event.generation} currentGen=${event.currentGeneration} pid=${event.pid ?? "-"}${event.reason ? ` reason=${event.reason}` : ""}`);
+      },
       execution: store.executionRuntimeHooks(),
       executionStartFor: (beeId: string, generation: number) => store.existingExecutionStart(beeId,generation),
       executionHostFor: (start: ExecutionStart) => store.executionStartHost(start),
@@ -1520,6 +1538,7 @@ export class HiveDaemon {
           await apply(targets);
         });
       }),
+      resolveThreadWriterLockAsync: (beeId, generation) => this.resolveThreadWriterLockAsync(beeId, generation),
     });
     drivers.end();
     this.activeStartupPhase = null;
@@ -1631,6 +1650,7 @@ export class HiveDaemon {
       await this.rpc?.close();
       removeEndpointRecord(this.cfg.dataDir, this.instanceId);
       this.core?.detachReconnectOwner();
+      this.lockResolverQueue.cancelAll();
       if (options.preserveRuntimes === false) {
         // Test/ephemeral ownership only. Production never selects this path:
         // deploys must preserve runtimes for successor-daemon re-adoption.
@@ -1639,6 +1659,14 @@ export class HiveDaemon {
           this.telemetry?.close();
         }
       } else {
+        if (typeof this.driver?.recordedProcs === "function" && typeof this.store?.currentRuntime === "function") {
+          for (const proc of this.driver.recordedProcs()) {
+            const rt = this.store.currentRuntime(proc.beeId);
+            if (rt && rt.generation === proc.generation && rt.state !== "stopped" && (rt.pid == null || rt.pidStartedAt == null)) {
+              try { this.store.recordRuntimeProc(proc.beeId, proc.generation, proc); } catch {}
+            }
+          }
+        }
         this.store?.close();
         this.telemetry?.close();
         // Children are NOT killed: detached runtimes survive daemon restarts by
@@ -2534,7 +2562,20 @@ export class HiveDaemon {
         if (rt.pid == null || rt.pidStartedAt == null) return false;
         if (rt.state === "stopped") { this.core!.resolveProcessIdentity(row.beeId, row.generation); return true; }
       }
-      if (rt.pid == null || rt.pidStartedAt == null) return false;
+      if (rt.pid == null || rt.pidStartedAt == null) {
+        const bee = store.getBee(row.beeId);
+        if (!bee) { this.core!.resolveProcessIdentity(row.beeId, row.generation); return true; }
+        const recovered = this.recoverMissingProcFromStatus(store, this.driver, bee, rt);
+        if (recovered.kind === "unresolved") return false;
+        if (recovered.kind === "none") {
+          store.updateRuntimeState(row.beeId, row.generation, "stopped", { exitCause: "machine_restart" });
+          this.core!.resolveProcessIdentity(row.beeId, row.generation);
+          return true;
+        }
+        rt = store.currentRuntime(row.beeId)!;
+        if (rt.state === "stopped") { this.core!.resolveProcessIdentity(row.beeId, row.generation); return true; }
+        if (rt.pid == null || rt.pidStartedAt == null) return false;
+      }
       const value = inspectProcess(rt.pid), binding = store.runtimeProcessIdentity(row.beeId, row.generation);
       if (binding.kind === "bound" && (value.kind === "gone" || sameProcess(binding.identity, value) && value.state === "zombie")) {
         store.updateRuntimeState(row.beeId, row.generation, "stopped", {exitCause: "machine_restart"});
@@ -2553,7 +2594,114 @@ export class HiveDaemon {
     if (counts.overdue && Date.now() - this.identityWarningAt >= 60000) { this.identityWarningAt = Date.now(); this.log(`doctor.process_identity_unresolved count=${counts.overdue}`); }
   }
 
-  private async adoptionCandidates(store: CoreStore, pacer: LoopPacer): Promise<AdoptionCandidate[]> {
+  private canEndPriorRunner(beeId: string): { allowed: boolean; reason?: string } {
+    const store = this.store;
+    if (!store) return { allowed: false, reason: "store_unavailable" };
+    const handover = store.handover();
+    if (handover && handover.result === null) return { allowed: false, reason: "active_handover" };
+    const bee = store.getBee(beeId);
+    if (!bee) return { allowed: false, reason: "bee_not_found" };
+    if (bee.activeMoveId != null) return { allowed: false, reason: "active_move" };
+    if (bee.activeHandoffId != null) return { allowed: false, reason: "active_handoff" };
+    const threadOp = store.threadOperationForSuccessor(beeId);
+    if (threadOp && threadOp.phase !== "ready" && threadOp.phase !== "failed") return { allowed: false, reason: "active_thread_operation" };
+    return { allowed: true };
+  }
+
+  private resolveThreadWriterLockAsync(beeId: string, generation: number): Promise<ThreadWriterLockResolution> {
+    const store = this.store;
+    const driver = this.driver;
+    if (!store || !driver || this.stopping) return Promise.resolve({ kind: "unknown" });
+    const bee = store.getBee(beeId);
+    if (!bee) return Promise.resolve({ kind: "unknown" });
+    const accountHome = bee.account ? store.getAccount(bee.account)?.homePath ?? null : null;
+    const runnersDir = driver.runnersDirPath();
+    const lockPath = resolveCodexThreadLockPath({
+      bee,
+      generation,
+      runnersDir,
+      agentEnv: this.cfg.agents[bee.agent]?.env,
+      accountHome,
+    });
+    const currentHostPid = driver.procOf(beeId, generation)?.pid ?? store.currentRuntime(beeId)?.pid ?? null;
+    const currentStatus = readRunnerStatus(join(runnersDir, `${beeId}.${generation}.status.json`));
+    const currentAgentPid = currentStatus?.beeId === beeId && currentStatus.generation === generation && typeof currentStatus.agentPid === "number"
+      ? currentStatus.agentPid
+      : null;
+    const priorGenerations = store.listRuntimes(beeId).map((row) => row.generation).filter((gen) => gen < generation);
+    return this.lockResolverQueue.run<ThreadWriterLockResolution>(async (activeChildren) => {
+      const inspection = await inspectThreadWriterLockAsync({
+        beeId,
+        generation,
+        currentHostPid,
+        currentAgentPid,
+        runnersDir,
+        priorGenerations,
+        canEndPriorRunner: (id) => this.canEndPriorRunner(id),
+        lockPath,
+        activeChildren,
+      });
+      if (this.stopping) return { kind: "unknown" };
+      if (inspection.kind === "own_runner") {
+        driver.endVerifiedRunner(inspection.target);
+        this.log(`thread_writer_locked.ended_own_runner bee=${beeId} gen=${generation} endedGen=${inspection.target.generation} pid=${inspection.pid}`);
+        return { kind: "ended_own_runner", endedGeneration: inspection.target.generation, pid: inspection.pid };
+      }
+      if (inspection.kind === "unverified_own_runner") {
+        this.log(`thread_writer_locked.unverified_own_runner bee=${beeId} gen=${generation} candidateGen=${inspection.generation} pid=${inspection.pid} reason=${inspection.reason}`);
+        return { kind: "unverified_own_runner", app: inspection.app, pid: inspection.pid, generation: inspection.generation, reason: inspection.reason };
+      }
+      if (inspection.kind === "foreign_holder") {
+        this.log(`thread_writer_locked.foreign_holder bee=${beeId} gen=${generation} pid=${inspection.pid} app=${JSON.stringify(inspection.app)}`);
+        return { kind: "foreign_holder", app: inspection.app, pid: inspection.pid };
+      }
+      this.log(`thread_writer_locked.holder_unknown bee=${beeId} gen=${generation}`);
+      return { kind: "unknown" };
+    }, { kind: "unknown" }).then((resolution) => {
+      setImmediate(() => this.requestTick());
+      return resolution;
+    });
+  }
+
+  private recoverMissingProcFromStatus(
+    store: CoreStore,
+    driver: RuntimeHost | null | undefined,
+    bee: BeeRow,
+    rt: RuntimeRow,
+    inspect: (pid: number) => ProcessInspection = inspectProcess,
+  ): { kind: "candidate"; candidate: AdoptionCandidate } | { kind: "unresolved"; beeId: string; generation: number } | { kind: "none" } {
+    if (rt.state === "stopped" || !driver || typeof driver.runnersDirPath !== "function") return { kind: "none" };
+    const check = inspectRunnerStatusFile(driver.runnersDirPath(), bee.id, rt.generation, { inspect });
+    if (check.kind === "absent" || check.kind === "exited") return { kind: "none" };
+    if (check.kind === "unverified") {
+      this.log(`boot.adopt_unverified bee=${bee.id} gen=${rt.generation} pid=${check.pid ?? "-"} reason=${check.reason}`);
+      if (check.reason === "inspection_unavailable") {
+        return { kind: "unresolved", beeId: bee.id, generation: rt.generation };
+      }
+      return { kind: "none" };
+    }
+    if (!check.target.host || !check.hostObserved) {
+      this.log(`boot.adopt_unhealthy bee=${bee.id} gen=${rt.generation} pid=${check.target.agent?.pid ?? "-"} reason=host_gone_agent_live`);
+      return { kind: "none" };
+    }
+    store.recordRuntimeProc(bee.id, rt.generation, {
+      pid: check.target.host.pid,
+      pidStartedAt: check.hostObserved.startedAtMs,
+      processIdentity: check.target.host,
+    });
+    const updated = store.currentRuntime(bee.id);
+    if (!updated || updated.generation !== rt.generation || updated.pid == null || updated.pidStartedAt == null) return { kind: "none" };
+    this.log(`boot.adopt_status_recovered bee=${bee.id} gen=${rt.generation} pid=${updated.pid}`);
+    return { kind: "candidate", candidate: { bee, rt: { ...updated, pid: updated.pid, pidStartedAt: updated.pidStartedAt } } };
+  }
+
+  private async adoptionCandidates(
+    store: CoreStore,
+    pacer: LoopPacer,
+    driver: RuntimeHost | null = this.driver,
+    inspect: (pid: number) => ProcessInspection = inspectProcess,
+  ): Promise<AdoptionCandidate[]> {
+    this.statusUnresolvedAtBoot = [];
     for (const retired of store.retireTmuxSubstrate()) {
       this.log(`boot.tmux_retired bee=${retired.beeId}${retired.generation != null ? ` gen=${retired.generation} pid=${retired.pid ?? "-"} pane_left_running=true` : ""}`);
     }
@@ -2561,15 +2709,22 @@ export class HiveDaemon {
     for (const bee of store.eachBee()) {
       await pacer.pace();
       const rt = store.currentRuntime(bee.id);
-      if (!rt || rt.pid == null || rt.pidStartedAt == null) continue;
+      if (!rt) continue;
       if (rt.state === "stopped" && bee.activeMoveId == null) continue;
-      candidates.push({bee, rt: {...rt, pid: rt.pid, pidStartedAt: rt.pidStartedAt}});
+      if (rt.pid != null && rt.pidStartedAt != null) {
+        candidates.push({bee, rt: {...rt, pid: rt.pid, pidStartedAt: rt.pidStartedAt}});
+        continue;
+      }
+      const recovered = this.recoverMissingProcFromStatus(store, driver, bee, rt, inspect);
+      if (recovered.kind === "candidate") candidates.push(recovered.candidate);
+      else if (recovered.kind === "unresolved") this.statusUnresolvedAtBoot.push({ beeId: recovered.beeId, generation: recovered.generation });
     }
     return candidates;
   }
 
   private adoptSurvivors(store: CoreStore, driver: RuntimeHost, candidates: readonly AdoptionCandidate[]): Array<{beeId: string; generation: number}> {
-    const unresolved: Array<{beeId: string; generation: number}> = [];
+    const unresolved: Array<{beeId: string; generation: number}> = this.statusUnresolvedAtBoot.splice(0);
+    const unresolvedKeys = new Set(unresolved.map((row) => `${row.beeId}:${row.generation}`));
     for (const {bee, rt} of candidates) {
       const lastKnownState =
         rt.state === "booting" || rt.state === "running" || rt.state === "idle" ? rt.state : undefined;
@@ -2583,13 +2738,14 @@ export class HiveDaemon {
         observationCursor,
         bee.providerSessionId,
       );
-      // A degraded adoption keeps the exact pid but has no evidence lane: the
-      // bee can never leave its adopted phase on its own. Say so at boot.
       const binding = store.runtimeProcessIdentity(bee.id, rt.generation);
       const observed = inspectProcess(rt.pid);
       const exactLive = binding.kind === "bound" && sameProcess(binding.identity, observed) && observed.state === "live";
       const exactExited = binding.kind === "bound" && (observed.kind === "gone" || sameProcess(binding.identity, observed) && observed.state === "zombie");
-      if (!exactLive && !exactExited || !adopted && !exactExited) unresolved.push({beeId: bee.id, generation: rt.generation});
+      if ((!exactLive && !exactExited || !adopted && !exactExited) && !unresolvedKeys.has(`${bee.id}:${rt.generation}`)) {
+        unresolvedKeys.add(`${bee.id}:${rt.generation}`);
+        unresolved.push({beeId: bee.id, generation: rt.generation});
+      }
       const degraded = adopted && driver.isDegraded(bee.id, rt.generation);
       const identityReason = binding.kind === "legacy" ? "legacy_null_token"
         : binding.kind === "unavailable" ? binding.reason === "pending-new-start" ? "pending_new_start" : "identity_record_invalid"

@@ -22,6 +22,7 @@ import { connect, type Socket } from "node:net";
 import { dirname, extname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readRunnerStatus, removeRunnerSocket, RUNNER_SOCKET_FILE, type RunnerHostConfig } from "./runner-host.ts";
+import { inspectRunnerStatusFile, terminateVerifiedRunnerAsync, type RunnerTerminationHandle, type VerifiedRunnerTarget } from "./runner-ownership.ts";
 import {legacyRunnerCommandProof} from "./legacyRunnerProof.ts";
 import { NonRetryableStartError } from "../../harness/src/driver.ts";
 import type {
@@ -64,6 +65,10 @@ export interface PreparedStart {
 
 export interface RuntimeHostConfig {
   onRuntimeReady?(beeId: string, pid: number | null): void;
+  onRuntimeLaunched?(beeId: string, generation: number, proc: { pid: number; pidStartedAt: number; observationCursor: number; processIdentity?: ProcessIdentity }): void;
+  priorGenerationsFor?(beeId: string, currentGeneration: number): readonly number[];
+  canEndPriorRunner?(beeId: string, generation: number): { allowed: boolean; reason?: string };
+  onPriorRunnerEvent?(event: { kind: "ended" | "unverified" | "skipped"; beeId: string; generation: number; currentGeneration: number; pid: number | null; reason?: string }): void;
   runtimeIdentity?: RuntimeIdentityHooks;
   execution?: ExecutionRuntimeHooks;
   executionStartFor?(beeId: string, generation: number): ExecutionStart | null;
@@ -328,6 +333,7 @@ export class RuntimeHost implements RuntimeDriver {
   private readonly adoptTolMs: number;
   private readonly procs = new Map<string, Runtime>();
   private readonly pendingStarts = new Map<string, PendingStart>();
+  private readonly endingPriorRunners = new Map<string, { target: VerifiedRunnerTarget; handle: RunnerTerminationHandle; waiters: Array<() => void> }>();
   private events: DriverObservation[] = [];
   private evidence: FlagEvidence[] = [];
   private sessions: SessionEvidence[] = [];
@@ -604,6 +610,128 @@ export class RuntimeHost implements RuntimeDriver {
         `runtime host: bee ${beeId} already has a live process (generation ${existing.generation}, pid ${existing.pid})`,
       );
     }
+    const blocking = this.beginEndingPriorRunners(beeId, generation);
+    if (blocking.length > 0) {
+      let cancelled = false;
+      let remaining = blocking.length;
+      const pending: PendingStart = {
+        generation,
+        execution: start,
+        cancel: () => {
+          cancelled = true;
+        },
+      };
+      this.pendingStarts.set(beeId, pending);
+      const onCleared = (): void => {
+        if (cancelled || this.detached) return;
+        remaining -= 1;
+        if (remaining > 0) return;
+        if (this.pendingStarts.get(beeId) !== pending) return;
+        this.pendingStarts.delete(beeId);
+        try {
+          this.launchNow(beeId, generation, start);
+        } catch (error) {
+          this.events.push({
+            beeId,
+            generation,
+            kind: "exited",
+            exitCause: "crashed",
+            detail: error instanceof Error ? error.message : String(error),
+            ...(error instanceof NonRetryableStartError ? { retryable: false } : {}),
+          });
+        }
+        this.notify();
+      };
+      for (const key of blocking) {
+        const entry = this.endingPriorRunners.get(key);
+        if (entry) entry.waiters.push(onCleared);
+        else queueMicrotask(onCleared);
+      }
+      return;
+    }
+    this.launchNow(beeId, generation, start);
+  }
+
+  private beginEndingPriorRunners(beeId: string, currentGeneration: number): string[] {
+    if (currentGeneration <= 1) return [];
+    const raw = this.cfg.priorGenerationsFor
+      ? this.cfg.priorGenerationsFor(beeId, currentGeneration)
+      : Array.from({ length: currentGeneration - 1 }, (_, index) => currentGeneration - 1 - index);
+    const seen = new Set<number>();
+    const blocking: string[] = [];
+    for (const generation of raw) {
+      if (!Number.isSafeInteger(generation) || generation <= 0 || generation >= currentGeneration || seen.has(generation)) continue;
+      seen.add(generation);
+      const key = `${beeId}:${generation}`;
+      if (this.endingPriorRunners.has(key)) {
+        blocking.push(key);
+        continue;
+      }
+      const check = inspectRunnerStatusFile(this.runnersDir(), beeId, generation, { maxGenerationExclusive: currentGeneration });
+      if (check.kind === "absent" || check.kind === "exited") continue;
+      if (check.kind === "unverified") {
+        this.cfg.onPriorRunnerEvent?.({
+          kind: "unverified",
+          beeId,
+          generation,
+          currentGeneration,
+          pid: check.pid,
+          reason: check.reason,
+        });
+        this.appendSidecar(beeId, `prior runner unverified bee=${beeId} gen=${generation} currentGen=${currentGeneration} pid=${check.pid ?? "-"} reason=${check.reason}\n`);
+        continue;
+      }
+      const pid = check.target.host?.pid ?? check.target.agent?.pid ?? null;
+      const gate = this.cfg.canEndPriorRunner?.(beeId, generation) ?? { allowed: true };
+      if (!gate.allowed) {
+        this.cfg.onPriorRunnerEvent?.({
+          kind: "skipped",
+          beeId,
+          generation,
+          currentGeneration,
+          pid,
+          reason: gate.reason,
+        });
+        this.appendSidecar(beeId, `prior runner skipped bee=${beeId} gen=${generation} currentGen=${currentGeneration} pid=${pid ?? "-"} reason=${gate.reason ?? "protected"}\n`);
+        continue;
+      }
+      this.cfg.onPriorRunnerEvent?.({
+        kind: "ended",
+        beeId,
+        generation,
+        currentGeneration,
+        pid,
+      });
+      this.endVerifiedRunner(check.target);
+      blocking.push(key);
+    }
+    return blocking;
+  }
+
+  endVerifiedRunner(target: VerifiedRunnerTarget): boolean {
+    const key = `${target.beeId}:${target.generation}`;
+    if (this.endingPriorRunners.has(key)) return true;
+    const waiters: Array<() => void> = [];
+    const entry: { target: VerifiedRunnerTarget; handle: RunnerTerminationHandle; waiters: Array<() => void> } = {
+      target,
+      handle: { cancel: () => undefined },
+      waiters,
+    };
+    this.endingPriorRunners.set(key, entry);
+    entry.handle = terminateVerifiedRunnerAsync(
+      target,
+      () => {
+        if (this.endingPriorRunners.get(key) === entry) this.endingPriorRunners.delete(key);
+        for (const waiter of waiters.splice(0)) waiter();
+        this.notify();
+      },
+      { graceMs: this.graceMs, now: this.now },
+    );
+    return true;
+  }
+
+  private launchNow(beeId: string, generation: number, start: ExecutionStart | null): void {
+    if (this.detached) return;
     if (start) this.cfg.execution!.check(start,"spawn_spec");
     const spec = this.cfg.resolve(beeId, generation);
     if (spec.commandResolution?.source === "not_found") {
@@ -684,6 +812,15 @@ export class RuntimeHost implements RuntimeDriver {
     };
     if (spanOpen) proc.spawnMarks = { booted: false, output: false };
     this.procs.set(beeId, proc);
+    if (!start && proc.pid > 0) {
+      this.captureProcessIdentity(proc);
+      this.cfg.onRuntimeLaunched?.(beeId, generation, {
+        pid: proc.pid,
+        pidStartedAt: proc.pidStartedAt,
+        observationCursor: proc.initialObservationCursor,
+        ...(proc.processIdentity ? { processIdentity: proc.processIdentity } : {}),
+      });
+    }
     if (start) child.on("message", (value: unknown) => {
       if (!value || typeof value !== "object") return;
       const frame = value as Record<string, unknown>, host = frame.host as ExecutionProcess | undefined;
@@ -1226,6 +1363,7 @@ export class RuntimeHost implements RuntimeDriver {
         this.connectSocket(p);
       }
       if (p.adapter?.readyAtSpawn) {
+        p.readinessRecovery = undefined;
         this.cfg.onRuntimeReady?.(p.beeId, p.agentPid);
         this.spawnMark(p, "booted");
         this.events.push({
@@ -1518,7 +1656,10 @@ export class RuntimeHost implements RuntimeDriver {
             ...(execution && executionHost ? { executionStart: execution, executionHost } : {}),
             processIdentity,
             pendingStartIdentity,
-            ...(lastKnownState === "booting" && (pendingStart || this.cfg.runtimeIdentity?.pendingStartBoundAt?.(beeId, generation) != null) && (adapter.readyAtSpawn || adapter.recoveryProbe) ? {readinessRecovery: {requestId: `hive-readiness-${randomUUID()}`, started: false, refused: false}} : {}),
+            ...(lastKnownState === "booting" && (
+              (adapter.readyAtSpawn && (processIdentity !== undefined || pendingStart || this.cfg.runtimeIdentity?.pendingStartBoundAt?.(beeId, generation) != null))
+              || (adapter.recoveryProbe && (pendingStart || this.cfg.runtimeIdentity?.pendingStartBoundAt?.(beeId, generation) != null))
+            ) ? {readinessRecovery: {requestId: `hive-readiness-${randomUUID()}`, started: false, refused: false}} : {}),
             legacyBirthPending: !processIdentity && !pendingStart,
             beeId,
             generation,
@@ -1556,7 +1697,7 @@ export class RuntimeHost implements RuntimeDriver {
             pendingWrites: [],
             socketBroken: false,
           };
-          if (!pendingStart && execution && status.agentPid && status.agentBirth) { try { this.acceptExecutionStarted(proc,{pid:status.agentPid,birth:status.agentBirth}); } catch { return false; } }
+          if (!pendingStart && !proc.legacyBirthPending && execution && status.agentPid && status.agentBirth) { try { this.acceptExecutionStarted(proc,{pid:status.agentPid,birth:status.agentBirth}); } catch { return false; } }
           this.procs.set(beeId,proc);
           this.cfg.onRuntimeReady?.(beeId, proc.agentPid);
           this.connectSocket(proc);
@@ -1622,6 +1763,31 @@ export class RuntimeHost implements RuntimeDriver {
     if (p.processIdentity || !p.child || p.child.exitCode !== null || p.child.signalCode !== null) return;
     const value = inspectProcess(p.pid);
     if (value.kind === "present" && value.state === "live") p.processIdentity = {pid: p.pid, birth: value.birth, bootId: value.bootId};
+  }
+
+  runnersDirPath(): string {
+    return this.runnersDir();
+  }
+
+  runnerConfigPath(beeId: string, generation: number): string {
+    return this.runnerPaths(beeId, generation).config;
+  }
+
+  recordedProcs(): Array<{ beeId: string; generation: number; pid: number; pidStartedAt: number; observationCursor: number; processIdentity?: ProcessIdentity }> {
+    const out: Array<{ beeId: string; generation: number; pid: number; pidStartedAt: number; observationCursor: number; processIdentity?: ProcessIdentity }> = [];
+    for (const p of this.procs.values()) {
+      if (p.exited || p.pid <= 0 || p.executionStart) continue;
+      this.captureProcessIdentity(p);
+      out.push({
+        beeId: p.beeId,
+        generation: p.generation,
+        pid: p.pid,
+        pidStartedAt: p.pidStartedAt,
+        observationCursor: p.initialObservationCursor,
+        ...(p.processIdentity ? { processIdentity: p.processIdentity } : {}),
+      });
+    }
+    return out;
   }
 
   procOf(
@@ -1693,6 +1859,8 @@ export class RuntimeHost implements RuntimeDriver {
     this.detached = true;
     for (const pending of this.pendingStarts.values()) pending.cancel?.();
     this.pendingStarts.clear();
+    for (const entry of this.endingPriorRunners.values()) entry.handle.cancel();
+    this.endingPriorRunners.clear();
     this.closeObservationSources();
     for (const p of this.procs.values()) {
       if (p.killTimer) {
@@ -1716,6 +1884,8 @@ export class RuntimeHost implements RuntimeDriver {
   disposeAll(): void {
     for (const pending of this.pendingStarts.values()) pending.cancel?.();
     this.pendingStarts.clear();
+    for (const entry of this.endingPriorRunners.values()) entry.handle.cancel();
+    this.endingPriorRunners.clear();
     this.closeObservationSources();
     for (const p of this.procs.values()) {
       if (p.killTimer) clearTimeout(p.killTimer);

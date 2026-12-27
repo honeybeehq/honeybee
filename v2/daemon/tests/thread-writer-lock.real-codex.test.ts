@@ -4,7 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createServer, type ServerResponse } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { makeDaemonDir, startDaemon, waitFor } from "./helpers.ts";
 import { THREAD_WRITER_LOCKED_RETRYING_DETAIL } from "../../core/src/index.ts";
@@ -141,7 +141,7 @@ supports_websockets = false
 
   assert.ok(settled.atMs < 8_000, `the reason lands before the boot-hang deadline: ${settled.atMs}ms`);
   assert.deepEqual(settled.flags, ["resource_blocked"]);
-  assert.equal(settled.detail, THREAD_WRITER_LOCKED_RETRYING_DETAIL);
+  assert.equal(settled.detail, `thread_writer_locked: retrying: thread is held by ${basename(codex)} (pid ${holder.pid!}) — close it there`);
   assert.ok(!(settled.detail ?? "").includes(threadId), "the reason carries no thread id");
   assert.ok(timeline.every(point => !point.flags.includes("spawn_failed") && point.spawnFailures === 0), "no spawn-budget charge");
 

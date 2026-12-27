@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname } from "node:path";
-import { exactProcessBirth } from "../../harness/src/processIdentity.ts";
+import { exactProcessBirth, inspectProcess } from "../../harness/src/processIdentity.ts";
 import { runnerStateFiles } from "../../harness/src/statePath.ts";
 import { canonicalDigest, type JsonValue } from "../../core/src/canonical.ts";
 import { removeRunnerSocket, type RunnerHostConfig, type RunnerStatus } from "./runner-host.ts";
@@ -19,7 +19,8 @@ export function runGatedRunnerHost(cfg: RunnerHostConfig, sessionLogLine: (line:
   mkdirSync(dirname(cfg.sessionLogPath), { recursive: true });
   mkdirSync(dirname(cfg.observationLogPath), { recursive: true });
   writeFileSync(cfg.observationLogPath, "", { flag: "a" });
-  const status: RunnerStatus = { hostPid: process.pid, hostBirth: birth, beeId: cfg.beeId, generation: cfg.generation, executionIntentId: start.intentId, executionDigest: bindingDigest, executionState: "waiting", at: Date.now() };
+  const self = inspectProcess(process.pid);
+  const status: RunnerStatus = { hostPid: process.pid, hostBirth: birth, ...(self.kind === "present" ? { hostBootId: self.bootId } : {}), beeId: cfg.beeId, generation: cfg.generation, executionIntentId: start.intentId, executionDigest: bindingDigest, executionState: "waiting", at: Date.now() };
   const persist = (): void => { status.at = Date.now(); writeFileSync(cfg.statusPath, JSON.stringify(status)); };
   const finish = (patch: Partial<RunnerStatus>): void => {
     if (finished) return; finished = true;
@@ -54,9 +55,9 @@ export function runGatedRunnerHost(cfg: RunnerHostConfig, sessionLogLine: (line:
     consumed = true; status.executionState = "released"; persist();
     child = spawn(cfg.command, cfg.args, { cwd: cfg.cwd, env: cfg.env, stdio: ["pipe","pipe","pipe"] });
     child.once("spawn", () => {
-      const agentPid = child!.pid, agentBirth = agentPid ? exactProcessBirth(agentPid) : null;
+      const agentPid = child!.pid, agentBirth = agentPid ? exactProcessBirth(agentPid) : null, agentInfo = agentPid ? inspectProcess(agentPid) : null;
       if (!agentPid || !agentBirth) { status.spawnError = "Agent process identity unavailable"; persist(); return; }
-      Object.assign(status, { agentPid, agentBirth, executionState: "started" }); persist();
+      Object.assign(status, { agentPid, agentBirth, ...(agentInfo?.kind === "present" ? { agentBootId: agentInfo.bootId } : {}), executionState: "started" }); persist();
       report({ op: "execution_started", intentId: start.intentId, bindingDigest, host: { pid: process.pid, birth }, agent: { pid: agentPid, birth: agentBirth } });
       for (const line of cfg.bootLines) write(line);
     });

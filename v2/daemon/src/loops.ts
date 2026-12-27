@@ -63,6 +63,7 @@ import {
   handoffFencesSource,
   isThreadWriterLockedDetail,
   THREAD_WRITER_LOCKED_STOP_REASON,
+  type ThreadWriterLockHolderDetail,
   placementContextText,
   prefixPlacementDelivery,
   type ActionRow,
@@ -225,6 +226,12 @@ export interface I1ViolationEvent {
   detail: string;
 }
 
+export type ThreadWriterLockResolution =
+  | { kind: "ended_own_runner"; endedGeneration: number; pid: number }
+  | { kind: "foreign_holder"; app: string | null; pid: number }
+  | { kind: "unverified_own_runner"; app: string | null; pid: number; generation: number; reason: string }
+  | { kind: "unknown" };
+
 export interface DaemonCoreOptions {
   multilineFallback?: MultilineFallbackOptions;
   store: CoreStore;
@@ -304,6 +311,8 @@ export interface DaemonCoreOptions {
    */
   cellCaptureExecutor?: CellCaptureExecutor;
   reconnectTools?: (command: CommandRow) => Promise<ReconnectToolsReceipt>;
+  resolveThreadWriterLock?: (beeId: string, generation: number) => ThreadWriterLockResolution | null;
+  resolveThreadWriterLockAsync?: (beeId: string, generation: number) => Promise<ThreadWriterLockResolution>;
 }
 
 /** v24: what the action scheduler needs from the Cell landing owner. Read-only except `capture`. */
@@ -416,6 +425,10 @@ export class DaemonCore {
   private readonly summarizeHandoff: ((input: { handoff: BeeHandoffRow; bee: BeeRow; base: HandoffContext }) => Promise<HandoffContext>) | null;
   private readonly cellCapture: CellCaptureExecutor | null;
   private readonly reconnectTools: DaemonCoreOptions["reconnectTools"];
+  private readonly resolveThreadWriterLock: DaemonCoreOptions["resolveThreadWriterLock"];
+  private readonly resolveThreadWriterLockAsync: DaemonCoreOptions["resolveThreadWriterLockAsync"];
+  private readonly pendingLockLookups = new Set<string>();
+  private readonly readyLockResolutions: Array<{ beeId: string; generation: number; resolution: ThreadWriterLockResolution; ev: FlagEvidenceLike }> = [];
   private reconnectOwnerClosed = false;
   /** Handoffs whose async summarizer is in flight (process-local; a restart simply re-runs it). */
   private readonly summarizing = new Set<string>();
@@ -476,6 +489,8 @@ export class DaemonCore {
     this.summarizeHandoff = opts.summarizeHandoff ?? null;
     this.cellCapture = opts.cellCaptureExecutor ?? null;
     this.reconnectTools = opts.reconnectTools;
+    this.resolveThreadWriterLock = opts.resolveThreadWriterLock;
+    this.resolveThreadWriterLockAsync = opts.resolveThreadWriterLockAsync;
     this.store.onChange(change => this.noteChange(change));
   }
 
@@ -705,14 +720,29 @@ export class DaemonCore {
     const evidence = typeof this.ext.observeEvidence === "function" ? this.ext.observeEvidence() : [];
     const usage = typeof this.ext.observeUsage === "function" ? this.ext.observeUsage() : [];
     const cursors = typeof this.ext.observeRecoveryCursors === "function" ? this.ext.observeRecoveryCursors() : [];
-    if (observations.length === 0 && sessions.length === 0 && evidence.length === 0 && usage.length === 0 && cursors.length === 0) return;
+    const lockResolutions = this.readyLockResolutions.splice(0);
+    if (observations.length === 0 && sessions.length === 0 && evidence.length === 0 && usage.length === 0 && cursors.length === 0 && lockResolutions.length === 0) return;
     this.store.transact(() => {
       for (const obs of observations) this.applyObservation(obs);
       this.applySessionIds(sessions);
       this.applyEvidence(evidence);
+      for (const item of lockResolutions) {
+        if (!this.store.getBee(item.beeId)) continue;
+        const rt = this.store.currentRuntime(item.beeId);
+        if (!rt || rt.generation !== item.generation) continue;
+        this.applyThreadWriterLockEvidence(item.beeId, item.generation, item.resolution);
+      }
       this.applyUsage(usage);
       this.applyObservationCursors(cursors);
     });
+    for (const item of lockResolutions) {
+      if (!this.onFlagEvidence) continue;
+      try {
+        this.onFlagEvidence(item.ev);
+      } catch (err) {
+        this.log(`account.policy_error bee=${item.ev.beeId} flag=${item.ev.flag} err=${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
 
   /**
@@ -1033,10 +1063,49 @@ export class DaemonCore {
         this.log(`flag.skip bee=${ev.beeId} gen=${ev.generation} reason=rebound_generation`);
         continue;
       }
+      if (
+        ev.action === "set"
+        && ev.flag === "resource_blocked"
+        && isThreadWriterLockedDetail(ev.detail)
+        && this.resolveThreadWriterLockAsync
+      ) {
+        if (runtime.state !== "booting" || this.store.hasPendingStopCommand(ev.beeId, ev.generation)) {
+          this.log(`thread_writer_locked.no_retry bee=${ev.beeId} gen=${ev.generation}`);
+          continue;
+        }
+        const key = `${ev.beeId}:${ev.generation}`;
+        if (!this.pendingLockLookups.has(key)) {
+          this.pendingLockLookups.add(key);
+          void this.resolveThreadWriterLockAsync(ev.beeId, ev.generation)
+            .catch(() => ({ kind: "unknown" }) as ThreadWriterLockResolution)
+            .then((resolution) => {
+              this.pendingLockLookups.delete(key);
+              if (this.reconnectOwnerClosed) return;
+              this.readyLockResolutions.push({ beeId: ev.beeId, generation: ev.generation, resolution, ev });
+            });
+        }
+        continue;
+      }
+      let lockResolution: ThreadWriterLockResolution | null = null;
+      if (
+        ev.action === "set"
+        && ev.flag === "resource_blocked"
+        && isThreadWriterLockedDetail(ev.detail)
+        && runtime.state === "booting"
+        && !this.store.hasPendingStopCommand(ev.beeId, ev.generation)
+        && this.resolveThreadWriterLock
+      ) {
+        try {
+          lockResolution = this.resolveThreadWriterLock(ev.beeId, ev.generation);
+        } catch (err) {
+          this.log(`thread_writer_locked.resolve_error bee=${ev.beeId} gen=${ev.generation} err=${JSON.stringify(err instanceof Error ? err.message : String(err))}`);
+          lockResolution = { kind: "unknown" };
+        }
+      }
       this.store.transact(() => {
         if (ev.quota && ev.eventId) this.store.recordQuotaEvidence({ eventId: ev.eventId, ...(ev.sourceId ? { sourceId: ev.sourceId } : {}), beeId: ev.beeId, generation: ev.generation, quota: ev.quota, turn: ev.turn ?? { messageIds: [], progress: "unknown" } });
         if (ev.action === "set" && ev.flag === "resource_blocked" && isThreadWriterLockedDetail(ev.detail)) {
-          this.applyThreadWriterLockEvidence(ev.beeId, ev.generation);
+          this.applyThreadWriterLockEvidence(ev.beeId, ev.generation, lockResolution);
         } else if (ev.action === "set") {
           this.store.setFlag(ev.beeId, ev.flag, ev.detail, { resetsAt: ev.resetsAt ?? null });
           this.log(
@@ -1168,20 +1237,39 @@ export class DaemonCore {
     }
   }
 
-  private applyThreadWriterLockEvidence(beeId: string, generation: number): void {
+  private applyThreadWriterLockEvidence(
+    beeId: string,
+    generation: number,
+    resolution: ThreadWriterLockResolution | null = null,
+  ): void {
     const rt = this.store.currentRuntime(beeId);
     if (!rt || rt.generation !== generation || rt.state !== "booting" || this.store.hasPendingStopCommand(beeId, generation)) {
       this.log(`thread_writer_locked.no_retry bee=${beeId} gen=${generation}`);
       return;
     }
+    const holder: ThreadWriterLockHolderDetail | undefined = resolution === null
+      ? undefined
+      : resolution.kind === "ended_own_runner"
+        ? { kind: "ended_own_runner" }
+        : resolution.kind === "foreign_holder"
+          ? { kind: "foreign", app: resolution.app, pid: resolution.pid }
+          : resolution.kind === "unverified_own_runner"
+            ? { kind: "unverified", app: resolution.app, pid: resolution.pid, reason: resolution.reason }
+            : { kind: "unknown" };
+    const detail = this.store.threadWriterLockDetail(beeId, this.now(), holder);
     const other = this.store.activeFlags(beeId).find((flag) => flag.flag === "resource_blocked" && !isThreadWriterLockedDetail(flag.detail));
     if (other) {
       this.log(`flag.kept bee=${beeId} flag=resource_blocked gen=${generation} reason=thread_writer_locked`);
     } else {
-      this.store.setFlag(beeId, "resource_blocked", this.store.threadWriterLockDetail(beeId, this.now()));
+      this.store.setFlag(beeId, "resource_blocked", detail);
       this.log(`flag.set bee=${beeId} flag=resource_blocked gen=${generation} reason=thread_writer_locked`);
     }
-    this.store.enqueueCommand("stop", beeId, { cause: "stopped_by_system", reason: THREAD_WRITER_LOCKED_STOP_REASON });
+    this.store.enqueueCommand("stop", beeId, {
+      cause: "stopped_by_system",
+      reason: THREAD_WRITER_LOCKED_STOP_REASON,
+      ...(resolution?.kind === "ended_own_runner" ? { endedOwnRunner: true } : {}),
+      ...(resolution !== null ? { lockDetail: detail } : {}),
+    });
     this.log(`policy.thread_writer_locked_stop bee=${beeId} gen=${generation}`);
   }
 

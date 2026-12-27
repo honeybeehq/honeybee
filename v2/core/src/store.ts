@@ -8,7 +8,7 @@ import { HUMAN_FIRST_SQL, MAIL_BATCHING_SQL } from "./schema.ts";
 import { createHash } from "node:crypto";
 import { DELIVERY_CONFIRMATION_SQL, publicDeliveryConfirmation, readDeliveryConfirmations } from "./deliveryConfirmation.ts";
 import { DELIVERY_CONFIRMATION_MAX_WIRE_BYTES, DELIVERY_CONFIRMATION_AUDIT_RESERVE_BYTES, deliveryConfirmationIntentFits, MAX_DELIVERY_CONFIRMATION_BYTES, type NeverWrittenDeliveryHoldReason, DELIVERY_CONFIRMATION_REASONS, type DeliveryConfirmation, type DeliveryHoldCounts, type DeliveryConfirmationIntent, type KnownDeliveryConfirmationIntent, type PrepareDeliveryConfirmationIntent, type PrepareUnknownDeliveryConfirmationIntent, type DeliveryConfirmationReason, type ResolveDeliveryConfirmation, type DeliveryConfirmationResolution, type DeliveryConfirmationDecision } from "./deliveryConfirmationTypes.ts";
-import { DeliveryNotHeldError, THREAD_WRITER_LOCKED_AUTO_RETRY_WINDOW_MS, THREAD_WRITER_LOCKED_RETRYING_DETAIL, THREAD_WRITER_LOCKED_RETRY_MAX_MS, THREAD_WRITER_LOCKED_RETRY_MIN_MS, THREAD_WRITER_LOCKED_STOPPED_DETAIL, THREAD_WRITER_LOCKED_STOP_REASON, isThreadWriterLockedDetail, threadWriterLockState } from "./types.ts";
+import { DeliveryNotHeldError, THREAD_WRITER_LOCKED_AUTO_RETRY_WINDOW_MS, THREAD_WRITER_LOCKED_RETRYING_DETAIL, THREAD_WRITER_LOCKED_RETRY_MAX_MS, THREAD_WRITER_LOCKED_RETRY_MIN_MS, THREAD_WRITER_LOCKED_STOPPED_DETAIL, THREAD_WRITER_LOCKED_STOP_REASON, formatThreadWriterLockedDetail, isThreadWriterLockedDetail, threadWriterLockState, threadWriterLockedStoppedDetail, type ThreadWriterLockHolderDetail } from "./types.ts";
 import type { TranscriptSegmentReadyReason } from "./types.ts";
 import { CLAUDE_AI_CONNECTORS_REASONS, CLAUDE_AI_CONNECTORS_SCOPES, CLAUDE_CONNECTORS_PURPOSES, type ClaudeAiConnectorsReason, type ClaudeAiConnectorsScope, type ClaudeConnectorsGrant } from "./types.ts";
 import type { Lifecycle, QuotaRecoveryRow, QuotaRecoveryReasonDetail } from "./types.ts";
@@ -3969,6 +3969,7 @@ export class CoreStore {
     const bootFailure = bee.spawnFailures > 0 ? current.updatedAt + this.backoffBaseMs * 2 ** (bee.spawnFailures - 1) : undefined;
     const lock = this.threadWriterLockEpisode(bee.id, current);
     if (!lock?.stoppedByLock) return bootFailure;
+    if (lock.endedOwnRunner && lock.stops <= 2) return bootFailure;
     const lockRetry = current.updatedAt + Math.min(THREAD_WRITER_LOCKED_RETRY_MAX_MS, THREAD_WRITER_LOCKED_RETRY_MIN_MS * 2 ** (lock.stops - 1));
     return Math.max(lockRetry, bootFailure ?? 0);
   }
@@ -4066,7 +4067,7 @@ export class CoreStore {
     return { ...pending, nextAttemptAt };
   }
 
-  private threadWriterLockEpisode(beeId: string, current: RuntimeRow | null): { stops: number; startedAt: number; stoppedByLock: boolean; lastStop: boolean } | null {
+  private threadWriterLockEpisode(beeId: string, current: RuntimeRow | null): { stops: number; startedAt: number; stoppedByLock: boolean; lastStop: boolean; endedOwnRunner: boolean; lastDetail: string | null } | null {
     const row = this.stmt(
       `SELECT COUNT(*) AS stops, MIN(enqueued_at) AS started_at, MAX(target_generation) AS last_generation FROM commands
        WHERE bee_id = ? AND verb = 'stop' AND status != 'failed' AND json_extract(args, '$.reason') = ?
@@ -4074,9 +4075,17 @@ export class CoreStore {
     ).get(beeId, THREAD_WRITER_LOCKED_STOP_REASON, beeId) as Row | undefined;
     const stops = Number(row?.stops ?? 0);
     if (stops === 0) return null;
-    const stoppedByLock = current?.state === "stopped" && Number(row!.last_generation) === current.generation;
+    const lastGen = Number(row!.last_generation);
+    const stoppedByLock = current?.state === "stopped" && lastGen === current.generation;
     const lastStop = stoppedByLock && current.exitCause !== "stopped_by_user" && !this.hasUserStop(beeId, current.generation);
-    return { stops, startedAt: Number(row!.started_at), stoppedByLock, lastStop };
+    const lastRow = this.stmt(
+      `SELECT json_extract(args, '$.endedOwnRunner') AS ended_own_runner, json_extract(args, '$.lockDetail') AS lock_detail FROM commands
+       WHERE bee_id = ? AND verb = 'stop' AND status != 'failed' AND json_extract(args, '$.reason') = ? AND target_generation = ?
+       ORDER BY id DESC LIMIT 1`,
+    ).get(beeId, THREAD_WRITER_LOCKED_STOP_REASON, lastGen) as Row | undefined;
+    const endedOwnRunner = Number(lastRow?.ended_own_runner ?? 0) === 1;
+    const lastDetail = typeof lastRow?.lock_detail === "string" && isThreadWriterLockedDetail(lastRow.lock_detail) ? lastRow.lock_detail : null;
+    return { stops, startedAt: Number(row!.started_at), stoppedByLock, lastStop, endedOwnRunner, lastDetail };
   }
 
   private threadWriterLockWindowExpired(lock: { startedAt: number } | null, at: number): boolean {
@@ -4110,8 +4119,9 @@ export class CoreStore {
     this.tx(() => this.applyThreadWriterLockRetriesStopped(beeId));
   }
 
-  threadWriterLockDetail(beeId: string, at: number): string {
-    return this.threadWriterLockWindowExpired(this.threadWriterLockEpisode(beeId, this.currentRuntime(beeId)), at) ? THREAD_WRITER_LOCKED_STOPPED_DETAIL : THREAD_WRITER_LOCKED_RETRYING_DETAIL;
+  threadWriterLockDetail(beeId: string, at: number, holder?: ThreadWriterLockHolderDetail): string {
+    const state = this.threadWriterLockWindowExpired(this.threadWriterLockEpisode(beeId, this.currentRuntime(beeId)), at) ? "retries_stopped" : "retrying";
+    return formatThreadWriterLockedDetail(state, holder);
   }
 
   wasThreadWriterLockStop(beeId: string, generation: number): boolean {
@@ -4131,14 +4141,20 @@ export class CoreStore {
   private applyRaiseThreadWriterLockBehind(beeId: string, at: number): void {
     const bee = this.getBee(beeId);
     const current = this.currentRuntime(beeId);
-    if (!bee || !current || current.state !== "stopped" || !this.threadWriterLockEpisode(beeId, current)?.lastStop || this.threadWriterLockRetriesEnded(bee, current)) return;
-    const detail = this.threadWriterLockRetriesExhausted(beeId, current, at) ? THREAD_WRITER_LOCKED_STOPPED_DETAIL : THREAD_WRITER_LOCKED_RETRYING_DETAIL;
+    const episode = this.threadWriterLockEpisode(beeId, current);
+    if (!bee || !current || current.state !== "stopped" || !episode?.lastStop || this.threadWriterLockRetriesEnded(bee, current)) return;
+    const exhausted = this.threadWriterLockRetriesExhausted(beeId, current, at);
+    const detail = episode.lastDetail
+      ? exhausted ? threadWriterLockedStoppedDetail(episode.lastDetail) : episode.lastDetail
+      : exhausted ? THREAD_WRITER_LOCKED_STOPPED_DETAIL : THREAD_WRITER_LOCKED_RETRYING_DETAIL;
     this.applySetFlag(beeId, "resource_blocked", detail);
   }
 
   private applyThreadWriterLockRetriesStopped(beeId: string): void {
     const flag = this.threadWriterLockedFlag(beeId);
-    if (flag && flag.detail !== THREAD_WRITER_LOCKED_STOPPED_DETAIL) this.applySetFlag(beeId, "resource_blocked", THREAD_WRITER_LOCKED_STOPPED_DETAIL);
+    if (!flag) return;
+    const stoppedDetail = threadWriterLockedStoppedDetail(flag.detail);
+    if (flag.detail !== stoppedDetail) this.applySetFlag(beeId, "resource_blocked", stoppedDetail);
   }
 
   private applyClearThreadWriterLocked(beeId: string, reason: string): void {
