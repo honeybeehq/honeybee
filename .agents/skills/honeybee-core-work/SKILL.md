@@ -126,6 +126,7 @@ and daemon restarts with the same process and runtime generation. The successor 
 verifies the stored PID and birth identity, reconnects the host socket, and resumes the
 generation's observation journal from the core's committed cursor. Keep lifecycle authority
 in SQLite; runner status and journals supply evidence, not another state store.
+A row missing its pid or birth may be adopted only from its own generation's runner status, and only when the host's pid and birth match a live process. Never end an older generation's runner without that match, and never during a handover, move, handoff or open thread operation.
 
 Missing or corrupt recovery evidence requires conservative degraded adoption; never
 fabricate liveness or idle. Bee survival does not guarantee uninterrupted daemon RPC access.

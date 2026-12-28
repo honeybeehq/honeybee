@@ -16,6 +16,20 @@ A daemon that is still starting answers. It takes the store lock, binds its sock
 
 Runner hosts are detached and keep running throughout; the ready daemon re-adopts them by stored pid and birth identity, with the same generation.
 
+When a non-stopped runtime row has no stored pid or birth (`pid` or `pidStartedAt` is null), the daemon reads `<runners dir>/<bee>.<generation>.status.json` for the row's own generation instead of skipping the row. The status file counts only if its `beeId` and `generation` match, it and its `<bee>.<generation>.json` config are regular files inside the runners dir, the config names the same status path, and `exited` is not true.
+
+| Status file says | Result |
+|---|---|
+| host pid and birth match a live process | The host's pid and birth are stored on the row and the runtime is adopted with the same generation (`boot.adopt_status_recovered`). |
+| only the agent process is live, host gone | Not adopted (`boot.adopt_unhealthy`). |
+| absent, `exited`, or no matching live process | Not adopted. |
+| a check above failed, or the pid now belongs to another process (`pid_reused`) | Not adopted, nothing signalled (`boot.adopt_unverified`). |
+| process inspection unavailable | Left unresolved for the identity-recovery pass to retry. |
+
+The identity-recovery pass runs the same lookup for a non-stopped row with no pid or birth. There "not adopted" for absent, `exited` or a gone host stops the runtime with `machine_restart`.
+
+Starting generation N also ends the runner of each earlier generation of that bee whose status file shows a live host or agent with matching birth identity, unless a handover has no result yet, the bee has an active move or handoff, or its thread operation is neither `ready` nor `failed`. The runner gets SIGTERM, then SIGKILL after the grace period, and generation N launches once it is gone. A runner that fails the identity checks, or is protected by one of those conditions, is left running and logged (`runner.prior_unverified`, `runner.prior_skipped`).
+
 ## Staying responsive (HON-47)
 
 `store_migrate` and `boot_reconcile` run on the main thread, but they yield to the event loop at least every 20 ms of work (`setImmediate`). Between slices the daemon accepts connections, sends the hello and answers `health`. Before HON-47 both phases ran in one synchronous stretch. With 3,680 sessions on 4 busy Linux cores, `boot_reconcile` lasted 3.7–3.8 s, the socket answered nothing, and the CLI timed out after 3 s.
