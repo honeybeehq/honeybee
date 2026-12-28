@@ -26,9 +26,9 @@ When a non-stopped runtime row has no stored pid or birth (`pid` or `pidStartedA
 | a check above failed, or the pid now belongs to another process (`pid_reused`) | Not adopted, nothing signalled (`boot.adopt_unverified`). |
 | process inspection unavailable | Left unresolved for the identity-recovery pass to retry. |
 
-The identity-recovery pass runs the same lookup for a non-stopped row with no pid or birth. There "not adopted" for absent, `exited` or a gone host stops the runtime with `machine_restart`.
+At boot, a not-adopted row that is not unresolved is stopped with `machine_restart` by the store reconcile (`reconcileAtBoot`: its pid and birth are not among the live processes). The identity-recovery pass runs the same lookup for a non-stopped row with no pid or birth, and stops the runtime with `machine_restart` for every result except "process inspection unavailable".
 
-Starting generation N also ends the runner of each earlier generation of that bee whose status file shows a live host or agent with matching birth identity, unless a handover has no result yet, the bee has an active move or handoff, or its thread operation is neither `ready` nor `failed`. The runner gets SIGTERM, then SIGKILL after the grace period, and generation N launches once it is gone. A runner that fails the identity checks, or is protected by one of those conditions, is left running and logged (`runner.prior_unverified`, `runner.prior_skipped`).
+Starting generation N also ends the runner of each earlier generation of that bee whose status file shows a live host or agent with matching birth identity, unless a handover has no result yet, the bee has an active move or handoff, or its thread operation is neither `ready` nor `failed`. The runner gets SIGTERM, then SIGKILL after the grace period, and generation N launches once it is gone, or once the driver gives up waiting (the grace period plus 5 s). N then launches even if the old runner is still alive. A runner that fails the identity checks, or is protected by one of those conditions, is left running and logged (`runner.prior_unverified`, `runner.prior_skipped`).
 
 ## Staying responsive (HON-47)
 

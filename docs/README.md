@@ -63,14 +63,14 @@ A failed turn that Codex does not mark as final records the same `turnStop` but 
 
 ### Codex thread open elsewhere
 
-When Codex reports that the thread's writer lock is taken while the runtime is still `booting`, the bee gets a `resource_blocked` flag whose detail starts `thread_writer_locked:` and its runtime is stopped (`stopped_by_system`, reason `thread_writer_locked`). Honeybee restarts it after 15 s, doubling to at most 5 min, for 30 min. After that the detail says `retries_stopped` and only a new message or an explicit retry starts it again. The flag clears when a generation boots, when a start fails for another reason, or when you stop or archive the bee.
+When Codex reports that the thread's writer lock is taken while the runtime is still `booting`, the bee gets a `resource_blocked` flag whose detail starts `thread_writer_locked:` and its runtime is stopped (`stopped_by_system`, reason `thread_writer_locked`). Honeybee restarts it after 15 s, doubling to at most 5 min, for 30 min (the default of `retry.threadLockWindowMs`). After that the detail says `retries_stopped` and only a new message or an explicit retry starts it again. One exception to the backoff: when Honeybee ended its own earlier runner and the lock episode has had at most 2 stops, the lock backoff is skipped and the ordinary boot-failure backoff applies. The flag clears when a generation boots, when a start fails for another reason, or when you stop or archive the bee.
 
 The detail names the holder when Honeybee can find it. It looks at who has `<CODEX_HOME>/thread-writer-locks/<thread id>.lock` open, ignoring the bee's current runner and its descendants:
 
 | Detail says | Meaning |
 |---|---|
 | `held by <app> (pid N) — close it there` | A process that is not a Honeybee runner of this bee. Close the thread there. |
-| `held by <app> (pid N) (<reason>; not ended automatically)` | The holder looks like an earlier runner of this bee, but Honeybee did not end it: its birth identity is missing or does not match, or a handover, move, handoff or thread operation is in progress. Stop it by hand. |
+| `held by <app> (pid N) (<reason>; not ended automatically)` | The holder looks like an earlier runner of this bee, but Honeybee did not end it: the reason in parentheses is the failed status-file or identity check (for example `missing_birth`, `pid_reused`, `hive_dir_mismatch`), or a handover, move, handoff or thread operation in progress. Stop it by hand. |
 | `ended an earlier Honeybee runner that held the thread lock` | The holder was a verified live runner of an earlier generation of this bee, and Honeybee ended it (SIGTERM, then SIGKILL). |
 | `holding process could not be determined` | No holder was found, or the lock path could not be worked out. |
 
