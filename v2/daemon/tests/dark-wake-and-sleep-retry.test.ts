@@ -116,7 +116,7 @@ test("3 days of dark wakes holds automated starts, collapses only same-schedule 
   await client.request("stop", { beeId: stopTarget.beeId });
   await waitFor(async () => (await client.request<ViewResult>("view", { beeId: stopTarget.beeId })).runtime?.state === "stopped", "stopped-bee stopped", 10_000);
 
-  await client.request<SendRpcResult>("send", {
+  const wakeCheck = await client.request<SendRpcResult>("send", {
     beeId: stopTarget.beeId,
     body: "wake check",
     senderKind: "automation",
@@ -197,8 +197,9 @@ test("3 days of dark wakes holds automated starts, collapses only same-schedule 
   }, "all kept messages delivered after full wake", 15_000);
 
   await waitFor(async () => {
+    const box = await client.request<MailboxResult>("mailbox", { beeId: stopTarget.beeId });
     const v = await client.request<ViewResult>("view", { beeId: stopTarget.beeId });
-    return v.runtime?.state === "idle" && v.view.darkWakeHold === undefined;
+    return box.messages.find(m => m.id === wakeCheck.messageId)?.deliveredAt != null && v.runtime?.state === "idle" && v.view.darkWakeHold === undefined;
   }, "stopped bee wakes and runs after full wake", 15_000);
 
   assert.equal((await client.request<ViewResult>("view", { beeId: bee.beeId })).view.darkWakeHold, undefined);
@@ -788,5 +789,93 @@ test("step SQL and native call cost: zero SQL when idle or on linux, zero full h
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test("dark-wake schedule keys are pruned when ackMail delivers mailbox-only mail", () => {
+  const dir = mkdtempSync(join(BASE_TMP, "hb-sched-ack-"));
+  try {
+    const store = new CoreStore(join(dir, "hive.sqlite"));
+    store.createBee({ id: "inbox-bee", name: "inbox-bee", agent: "inbox", substrate: "hsr", cwd: dir });
+    const inbox1 = store.send("inbox-bee", "daily digest", { senderKind: "automation", scheduleKey: "inbox:sched:" }).message;
+    const inbox2 = store.send("inbox-bee", "daily digest", { senderKind: "automation", scheduleKey: "inbox:sched:" }).message;
+    assert.deepEqual(store.listDarkWakeAndSleepMetaKeys("inbox-bee"), ["dark_wake_sched:inbox-bee"]);
+    store.ackMail("inbox-bee", inbox2.id);
+    assert.ok(inbox1.id < inbox2.id);
+    assert.deepEqual(store.listDarkWakeAndSleepMetaKeys("inbox-bee"), []);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("dark-wake schedule key is pruned from replaced message and carried to resend_anyway replacement", () => {
+  const dir = mkdtempSync(join(BASE_TMP, "hb-sched-resend-"));
+  try {
+    const store = new CoreStore(join(dir, "hive.sqlite"));
+    store.createBee({ id: "resend-bee", name: "resend-bee", agent: "codex", substrate: "hsr", cwd: dir });
+    store.updateRuntimeState("resend-bee", 1, "running", { pid: 2001, pidStartedAt: Date.now() });
+    store.updateRuntimeState("resend-bee", 1, "idle");
+    const origDirect = store.send("resend-bee", "direct resend", { senderKind: "automation", scheduleKey: "direct:sched:" }).message;
+    store.prepareUnknownDeliveryConfirmationIntent({ beeId: "resend-bee", messageId: origDirect.id, generation: 1 });
+    const resolvedDirect = store.resolveDeliveryConfirmation({
+      idempotencyKey: "resend-key-0",
+      beeId: "resend-bee",
+      messageId: origDirect.id,
+      generation: 1,
+      action: "resend_anyway",
+    });
+    assert.ok(resolvedDirect.replacementMessageId !== null);
+    store.markDelivered(resolvedDirect.replacementMessageId, 1);
+    assert.deepEqual(store.listDarkWakeAndSleepMetaKeys("resend-bee"), []);
+
+    const orig = store.send("resend-bee", "scheduled ping", { senderKind: "automation", scheduleKey: "ping:sched:" }).message;
+    store.prepareUnknownDeliveryConfirmationIntent({ beeId: "resend-bee", messageId: orig.id, generation: 1 });
+    const resolved = store.resolveDeliveryConfirmation({
+      idempotencyKey: "resend-key-1",
+      beeId: "resend-bee",
+      messageId: orig.id,
+      generation: 1,
+      action: "resend_anyway",
+    });
+    assert.ok(resolved.replacementMessageId !== null);
+    const newer = store.send("resend-bee", "scheduled ping", { senderKind: "automation", scheduleKey: "ping:sched:" }).message;
+    const collapsed = store.collapseDarkWakeSchedule("resend-bee", "ping:sched:", newer.id, newer.body);
+    assert.deepEqual(collapsed, [resolved.replacementMessageId]);
+    store.markDelivered(newer.id, 1);
+    assert.deepEqual(store.listDarkWakeAndSleepMetaKeys("resend-bee"), []);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stale dark-wake schedule keys for missing or already-delivered messages are swept at boot", () => {
+  const dir = mkdtempSync(join(BASE_TMP, "hb-sched-boot-"));
+  try {
+    const dbPath = join(dir, "hive.sqlite");
+    const store = new CoreStore(dbPath);
+    store.createBee({ id: "boot-bee", name: "boot-bee", agent: "codex", substrate: "hsr", cwd: dir });
+    store.updateRuntimeState("boot-bee", 1, "running", { pid: 2002, pidStartedAt: Date.now() });
+    store.updateRuntimeState("boot-bee", 1, "idle");
+    const delivered = store.send("boot-bee", "already delivered", { senderKind: "automation" }).message;
+    store.markDelivered(delivered.id, 1);
+    const pending = store.send("boot-bee", "still pending", { senderKind: "automation" }).message;
+    const rawDb = (store as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+    rawDb.prepare("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run("dark_wake_sched:boot-bee", JSON.stringify({ [String(delivered.id)]: "d:sched:", "999999": "gone:sched:", [String(pending.id)]: "p:sched:" }));
+    rawDb.prepare("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run("dark_wake_sched:only-stale", JSON.stringify({ "888888": "gone:sched:" }));
+    store.close();
+
+    const reopened = new CoreStore(dbPath);
+    assert.deepEqual(reopened.listDarkWakeAndSleepMetaKeys("only-stale"), []);
+    assert.deepEqual(reopened.listDarkWakeAndSleepMetaKeys("boot-bee"), ["dark_wake_sched:boot-bee"]);
+    reopened.markDelivered(pending.id, 1);
+    assert.deepEqual(reopened.listDarkWakeAndSleepMetaKeys("boot-bee"), []);
+    assert.deepEqual(reopened.listDarkWakeAndSleepMetaKeys(), []);
+    reopened.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

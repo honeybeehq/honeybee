@@ -2036,6 +2036,7 @@ export class CoreStore {
     this.bootRequeueRunningCommands();
     if (rebuildQuestions) this.assertQuestionMigrationForeignKeys();
     this.ensureDarkWakeMetaCache();
+    this.pruneStaleDarkWakeScheduleKeysAtBoot();
   }
 
   backup(sourceBuild: string): StoreBackupResult {
@@ -3089,6 +3090,12 @@ export class CoreStore {
     this.stmt("UPDATE mail_history_enqueues SET sender = ?, sender_truncated = ?, body = ?, body_truncated = ?, urgency = ? WHERE message_id = ?")
       .run(Buffer.from(sender.value, "utf8"), sender.truncated ? 1 : 0, Buffer.from(body.value, "utf8"), body.truncated ? 1 : 0, message.urgency, message.id);
     this.stmt("DELETE FROM mailbox WHERE id = ?").run(message.id);
+    this.pruneDarkWakeScheduleKey(message.beeId, message.id);
+  }
+
+  private markMailboxRowDelivered(beeId: string, messageId: number, at: number, generation: number): void {
+    this.stmt("UPDATE mailbox SET delivered_at = ?, delivered_generation = ? WHERE id = ?").run(at, generation, messageId);
+    this.pruneDarkWakeScheduleKey(beeId, messageId);
   }
 
   /** One-time bounded-memory projection fill for stores created by older builds. */
@@ -5271,11 +5278,13 @@ export class CoreStore {
       this.assertDeliveryAuditSize({ decision: input, prior: intent }, DELIVERY_CONFIRMATION_AUDIT_RESERVE_BYTES);
       if (input.action === "resend_anyway") this.assertDeliveryAuditSize({ replacement: message }, DELIVERY_CONFIRMATION_AUDIT_RESERVE_BYTES);
       if (input.action === "drop") this.cancelMessageInternal(input.beeId, input.messageId, true);
+      const replacementScheduleKey = input.action === "resend_anyway" ? this.darkWakeScheduleKeyOf(input.beeId, message.id) : null;
       const replacement = input.action === "resend_anyway" ? this.send(input.beeId, message.phoneInput?.originalContent ?? message.body, {
         sender: message.sender, urgency: message.urgency, priority: message.priority, origin: this.mailOrigin(message.id),
         ...(message.senderKind === undefined ? {} : { senderKind: message.senderKind }),
         ...(message.humanChat ? { replayHumanChatMessageId: message.id } : {}),
         ...this.replayAutomation(message),
+        ...(replacementScheduleKey === null ? {} : { scheduleKey: replacementScheduleKey }),
         ...(message.phoneInput ? { phone: { origin: forwardPhoneOrigin(message.phoneInput, "forward"), key: `delivery-resend:${message.id}` } } : {}),
       }).message : null;
       if (replacement) {
@@ -6015,7 +6024,6 @@ export class CoreStore {
     const intent = this.getDeliveryConfirmationIntent(message.id);
     this.deleteMailboxRowKeepingHistoryText(message);
     this.multilineUnsupportedActive.delete(message.id);
-    this.pruneDarkWakeScheduleKey(message.beeId, message.id);
     this.auditMailCanceled(message, "requested", at, intent ? { owner, confirmation: publicDeliveryConfirmation(intent) } : undefined);
   }
 
@@ -6109,10 +6117,7 @@ export class CoreStore {
       this.stmt("DELETE FROM delivery_confirmation_intents WHERE message_id = ?").run(messageId);
       this.resetMultilineDeliveryProgress(messageId, message.beeId);
       const at = deliveryAt ?? this.now();
-      this.db
-        .prepare("UPDATE mailbox SET delivered_at = ?, delivered_generation = ? WHERE id = ?")
-        .run(at, generation, messageId);
-      this.pruneDarkWakeScheduleKey(message.beeId, messageId);
+      this.markMailboxRowDelivered(message.beeId, messageId, at, generation);
       const latestTrigger = this.getBee(message.beeId)?.lastTurnTrigger;
       const superseded = (this.humanFirstPolicy(message.beeId).enabled || this.mailBatchingPolicy(message.beeId).enabled) && intent && (latestTrigger?.generation === generation && ((latestTrigger.messageId !== messageId || latestTrigger.endedAt !== null) && latestTrigger.startedAt >= intent.since || latestTrigger.endedAt !== null && latestTrigger.endedAt >= intent.since) || this.listDeliveryConfirmationIntents(message.beeId).some(other => other.messageId !== messageId && other.generation === generation && other.wireLine !== null && (other.since > intent.since || other.since === intent.since && other.messageId > messageId)));
       const turnTrigger = source && currentMatches && !superseded ? this.applyDeliveryTurnTrigger(message.beeId, current!, messageId, source, at) : null;
@@ -6169,7 +6174,7 @@ export class CoreStore {
       const acked: number[] = [];
       for (const row of rows) {
         const messageId = Number(row.id);
-        this.stmt("UPDATE mailbox SET delivered_at = ?, delivered_generation = ? WHERE id = ?").run(at, generation, messageId);
+        this.markMailboxRowDelivered(beeId, messageId, at, generation);
         const questionId = this.answeredQuestionId(messageId);
         const senderKind = deliveredSenderKind({ sender: String(row.sender), ...(row.sender_kind != null ? { senderKind: row.sender_kind as SenderKind } : {}) });
         const humanDelivery = this.prepareHumanDelivery(beeId, messageId, generation, at);
@@ -7687,6 +7692,34 @@ export class CoreStore {
     }
     this.stmt("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, JSON.stringify(entries));
     cache.sched.add(beeId);
+  }
+
+  private darkWakeScheduleKeyOf(beeId: string, messageId: number): string | null {
+    return this.readDarkWakeScheduleKeys(beeId)[String(messageId)] ?? null;
+  }
+
+  private pruneStaleDarkWakeScheduleKeysAtBoot(): void {
+    const cache = this.ensureDarkWakeMetaCache();
+    if (cache.sched.size === 0) return;
+    for (const beeId of [...cache.sched]) {
+      const entries = this.readDarkWakeScheduleKeys(beeId);
+      const ids = Object.keys(entries).map(Number).filter(id => Number.isSafeInteger(id) && id > 0);
+      if (ids.length === 0) {
+        this.writeDarkWakeScheduleKeys(beeId, {});
+        continue;
+      }
+      const live = new Set(
+        (this.stmt("SELECT id FROM mailbox WHERE bee_id = ? AND delivered_at IS NULL AND id IN (SELECT value FROM json_each(?))").all(beeId, JSON.stringify(ids)) as Row[]).map(row => Number(row.id)),
+      );
+      let dirty = false;
+      for (const idStr of Object.keys(entries)) {
+        if (!live.has(Number(idStr))) {
+          delete entries[idStr];
+          dirty = true;
+        }
+      }
+      if (dirty) this.writeDarkWakeScheduleKeys(beeId, entries);
+    }
   }
 
   private recordDarkWakeScheduleKey(beeId: string, messageId: number, scheduleKey: string): void {
