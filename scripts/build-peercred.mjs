@@ -23,7 +23,7 @@ try {
   if (!existsSync(join(include, "node_api.h"))) throw new Error(`Node-API headers unavailable: ${include}`);
   mkdirSync(output, {recursive: true});
   const binary = join(output, "peercred.node");
-  execFileSync(process.env.CC ?? "cc", ["-DNAPI_VERSION=8", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", ...(platform === "darwin" ? ["-bundle", "-undefined", "dynamic_lookup"] : ["-shared", "-fPIC"]), `-I${include}`, source, "-o", binary], {stdio: "inherit"});
+  execFileSync(process.env.CC ?? "cc", ["-DNAPI_VERSION=8", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", ...(platform === "darwin" ? ["-bundle", "-undefined", "dynamic_lookup", "-framework", "IOKit", "-framework", "CoreFoundation"] : ["-shared", "-fPIC"]), `-I${include}`, source, "-o", binary], {stdio: "inherit"});
   const sha = bytes => createHash("sha256").update(bytes).digest("hex");
   writeFileSync(join(output, "manifest.json"), JSON.stringify({version: 1, target, sourceSha256: sha(readFileSync(source)), sha256: sha(readFileSync(binary)), napi: 8}) + "\n");
   console.log(`peer credential bridge ${target} (${lines} C lines)`);

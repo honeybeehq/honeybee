@@ -84,6 +84,7 @@ export interface DriverObservation {
   stop?: TurnStop;
   threadFailed?: boolean;
   held?: { messageIds: number[]; progress: "none" | "some" | "unknown" };
+  sleepTurn?: { messageIds: number[]; workObserved: boolean; observedFromStart: boolean };
 }
 
 export interface DeliverOutcome {

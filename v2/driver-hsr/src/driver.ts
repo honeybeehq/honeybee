@@ -123,11 +123,12 @@ export interface TurnEvidence {
 interface TurnTrack {
   messageIds: number[];
   progressed: boolean;
+  activityObserved?: boolean;
   observedFromStart: boolean;
 }
 
 function freshTurn(): TurnTrack {
-  return { messageIds: [], progressed: false, observedFromStart: true };
+  return { messageIds: [], progressed: false, activityObserved: false, observedFromStart: true };
 }
 
 export interface SessionEvidence {
@@ -338,6 +339,8 @@ export class RuntimeHost implements RuntimeDriver {
   private evidence: FlagEvidence[] = [];
   private sessions: SessionEvidence[] = [];
   private usage: UsageEvidence[] = [];
+  private turnActivities: Array<{ beeId: string; generation: number }> = [];
+  private turnActivityKeys = new Set<string>();
   private readonly consumed = new Map<number, number>();
   private readonly pointerAttempts = new Map<number, { beeId: string; generation: number; digest: string; refused?: boolean }>();
   private watcher: FSWatcher | null = null;
@@ -498,7 +501,7 @@ export class RuntimeHost implements RuntimeDriver {
 
   private notify(): void {
     if (this.detached) return;
-    if (this.events.length > 0 || this.evidence.length > 0 || this.sessions.length > 0 || this.usage.length > 0) this.cfg.wake?.();
+    if (this.events.length > 0 || this.evidence.length > 0 || this.sessions.length > 0 || this.usage.length > 0 || this.turnActivities.length > 0) this.cfg.wake?.();
   }
 
   private sweepDelay(): number | null {
@@ -1527,6 +1530,10 @@ export class RuntimeHost implements RuntimeDriver {
         continue;
       }
       if (p.spawnMarks?.booted && !p.spawnMarks.output && spawnOutputLine(p.adapter, signals, line)) this.spawnMark(p, "output");
+      if (p.phase === "running" && p.adapter.turnActivity?.(line, p.sessionId)) {
+        p.turn.activityObserved = true;
+        this.recordTurnActivity(p.beeId, p.generation);
+      }
       const lateBoot = p.phase !== "booting" && signals.some((sig) => sig.kind === "booted");
       for (const signal of signals) {
         if (lateBoot && signal.kind === "turn_ended") continue;
@@ -1825,6 +1832,28 @@ export class RuntimeHost implements RuntimeDriver {
     return out;
   }
 
+  observeTurnActivity(): Array<{ beeId: string; generation: number }> {
+    const out = this.turnActivities;
+    this.turnActivities = [];
+    this.turnActivityKeys.clear();
+    return out;
+  }
+
+  private recordTurnActivity(beeId: string, generation: number): void {
+    const key = `${beeId}:${generation}`;
+    if (this.turnActivityKeys.has(key)) return;
+    this.turnActivityKeys.add(key);
+    this.turnActivities.push({ beeId, generation });
+  }
+
+  private sleepTurnEvidence(p: Runtime): { messageIds: number[]; workObserved: boolean; observedFromStart: boolean } {
+    return {
+      messageIds: [...p.turn.messageIds],
+      workObserved: Boolean(p.turn.activityObserved || p.turn.progressed),
+      observedFromStart: p.turn.observedFromStart,
+    };
+  }
+
   observeRecoveryCursors(): ObservationCursorEvidence[] {
     const out: ObservationCursorEvidence[] = [];
     for (const p of this.procs.values()) {
@@ -2056,6 +2085,7 @@ export class RuntimeHost implements RuntimeDriver {
         p.threadError = undefined;
         const stop = { reason: "provider_error" as const, stopReason, detail };
         if (p.phase === "running") {
+          const sleepTurn = this.sleepTurnEvidence(p);
           const outcome = p.quiet?.end() ?? {};
           const lastMessage = outcome.said === undefined ? null : lastMessageExcerpt(outcome.said);
           p.turnId = null;
@@ -2069,6 +2099,7 @@ export class RuntimeHost implements RuntimeDriver {
             ...(lastMessage === null ? {} : { lastMessage }),
             stop,
             threadFailed: true,
+            sleepTurn,
           });
           return;
         }
@@ -2083,6 +2114,7 @@ export class RuntimeHost implements RuntimeDriver {
       }
       case "turn_progress": {
         p.turn.progressed = true;
+        this.recordTurnActivity(p.beeId, p.generation);
         return;
       }
       case "turn_ended": {
@@ -2096,6 +2128,7 @@ export class RuntimeHost implements RuntimeDriver {
         const effectiveStop = signal.stop ?? (newlyFailed && p.threadFailed ? { reason: "provider_error" as const, stopReason: p.threadFailed.stopReason, detail: p.threadFailed.detail } : undefined);
         p.threadError = undefined;
         const held = effectiveStop && HELD_TURN_STOP_REASONS.has(effectiveStop.reason) ? this.turnEvidence(p) : null;
+        const sleepTurn = effectiveStop ? this.sleepTurnEvidence(p) : null;
         const outcome = p.quiet?.end() ?? {};
         const lastMessage = outcome.said === undefined ? null : lastMessageExcerpt(outcome.said);
         p.turnId = null;
@@ -2111,6 +2144,7 @@ export class RuntimeHost implements RuntimeDriver {
           ...(effectiveStop ? { stop: effectiveStop } : {}),
           ...(newlyFailed || p.threadFailed ? { threadFailed: true } : {}),
           ...(held ? { held } : {}),
+          ...(sleepTurn ? { sleepTurn } : {}),
         });
         return;
       }
@@ -2198,6 +2232,7 @@ export class RuntimeHost implements RuntimeDriver {
     this.dirty.delete(p);
     this.procs.delete(p.beeId);
     const cause = p.stopCause ?? (code === 0 ? "clean" : "crashed");
+    const sleepTurn = p.phase === "running" && cause === "crashed" ? this.sleepTurnEvidence(p) : null;
     const missing = this.missingExecutable(p);
     const notFound = missing === null ? "" : ` — ${missing}`;
     this.events.push({
@@ -2207,6 +2242,7 @@ export class RuntimeHost implements RuntimeDriver {
       exitCause: cause,
       ...(p.spawnError ? { detail: `spawn error: ${p.spawnError}${notFound}` } : {}),
       ...(missing !== null && p.stopCause == null ? { retryable: false } : {}),
+      ...(sleepTurn ? { sleepTurn } : {}),
     });
     const pending = this.pendingStarts.get(p.beeId);
     if (pending && !pending.cancel) {

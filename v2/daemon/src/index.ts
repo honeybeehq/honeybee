@@ -25,6 +25,7 @@ export {
 } from "./config.ts";
 export { TelemetryStore, formatI1Violation, type I1ViolationRow } from "./telemetry.ts";
 export { HiveDaemon } from "./daemon.ts";
+export { HostPowerMonitor, type HostPowerReading } from "./hostPower.ts";
 export { runDaemon, parseDaemonRunArgs, resolveDaemonConfig, type DaemonRunArgs } from "./main.ts";
 export { RpcServer, toRpcError, type RpcConn, type RpcDispatch, type RpcServerOptions } from "./rpc.ts";
 export * from "./protocol.ts";

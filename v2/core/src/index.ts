@@ -35,6 +35,8 @@ export {
   type MailboxMembership,
   type CreateBeeInput,
   type SendResult,
+  type SleepRetryPending,
+  type SleepRetryState,
   type WakeResult,
   type DeleteResult,
   type ReconcileResult,

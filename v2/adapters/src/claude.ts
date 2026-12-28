@@ -29,6 +29,7 @@ import { claudeQuotaBoundary, quotaSourceId } from "./quota.ts";
 import {
   bootedToIdle,
   isAuthNeededMessage,
+  isConnectionLossMessage,
   isResourceBlockedMessage,
   isoFromEpochSeconds,
   parseJsonLine,
@@ -79,12 +80,15 @@ function resultSignals(msg: Record<string, unknown>): AdapterSignal[] {
     const message = String(msg.result ?? msg.api_error_status ?? "claude result error");
     if (msg.api_error_status === 401 || isAuthNeededMessage(message)) {
       signals.push({ kind: "flag", flag: "auth_needed", action: "set", detail: message.slice(0, 500) });
+      signals.push({ kind: "turn_ended" });
     } else if (isResourceBlockedMessage(message)) {
       signals.push({ kind: "flag", flag: "resource_blocked", action: "set", detail: message.slice(0, 500) });
+      signals.push({ kind: "turn_ended" });
+    } else if (isConnectionLossMessage(message)) {
+      signals.push({ kind: "turn_ended", stop: { reason: "provider_error", stopReason: "connection_lost", detail: message.slice(0, 500) } });
+    } else {
+      signals.push({ kind: "turn_ended" });
     }
-    // An errored turn still ENDS the turn (claude emits result either way),
-    // but is not contrary evidence — no clears.
-    signals.push({ kind: "turn_ended" });
     return signals;
   }
   signals.push(...successfulTurnClears());

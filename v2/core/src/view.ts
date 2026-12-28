@@ -5,7 +5,7 @@
  * read-only SQLite fallback calls it against directly-read rows so a stale
  * read still derives through the same logic.
  */
-import type { AccountPin, BeeRow, BeeTurnStop, BeeView, DeliveryConfirmation, Flag, QuotaRecoveryRow, RuntimeRow, ThreadWriterLockState } from "./types.ts";
+import type { AccountPin, BeeDarkWakeHold, BeeRow, BeeTurnStop, BeeView, DeliveryConfirmation, Flag, QuotaRecoveryRow, RuntimeRow, ThreadWriterLockState } from "./types.ts";
 
 function turnStopOf(bee: Partial<Pick<BeeRow, "account" | "lastTurnTrigger">>, heldTurn: QuotaRecoveryRow | null | undefined): BeeTurnStop | undefined {
   const trigger = bee.lastTurnTrigger;
@@ -33,7 +33,7 @@ export function deriveBeeView(
   bee: (Pick<BeeRow, "lifecycle" | "lastOutputAt" | "humanOutputMode" | "humanAcknowledgementTrackingSince" | "lastHumanAcknowledgementAt" | "unansweredHumanMessage"> & Partial<Pick<BeeRow, "account" | "lastTurnTrigger" | "agent" | "name">>) | null,
   runtime: RuntimeRow | null,
   flags: Flag[],
-  opts: { readCursor?: number; automaticQuotaRecovery?: boolean; deliveryConfirmations?: DeliveryConfirmation[]; runtimeStartHeld?: boolean; threadWriterLock?: ThreadWriterLockState | null; heldTurn?: QuotaRecoveryRow | null; accountPin?: AccountPin | null; agyAgent?: boolean } = {},
+  opts: { readCursor?: number; automaticQuotaRecovery?: boolean; deliveryConfirmations?: DeliveryConfirmation[]; runtimeStartHeld?: boolean; darkWakeHold?: BeeDarkWakeHold | null; threadWriterLock?: ThreadWriterLockState | null; heldTurn?: QuotaRecoveryRow | null; accountPin?: AccountPin | null; agyAgent?: boolean } = {},
 ): BeeView {
   if (!bee) {
     // Deleted (or never-existed) bee: unreachable — the one lifecycle that is.
@@ -61,10 +61,11 @@ export function deriveBeeView(
   const accountRequired = (opts.agyAgent ?? bee.agent === "agy") && !bee.account
     ? { code: "agy_account_required" as const, message: `this agy session has no agy account; bind one with hive bee swap-account ${bee.name ?? beeId} <agy account>` }
     : undefined;
-  const waitingForYou = accountRequired !== undefined && !working || !working && (flags.includes("auth_needed") || opts.runtimeStartHeld === true || opts.threadWriterLock === "retries_stopped" || turnStop?.reason === "provider_error") || opts.deliveryConfirmations?.some(row => row.state === "held") === true || stalledQuotaRecovery || !opts.automaticQuotaRecovery && (state === "idle" || (state === "stopped" && unreadOutput));
+  const waitingForYou = accountRequired !== undefined && !working || !working && (flags.includes("auth_needed") || opts.runtimeStartHeld === true || opts.threadWriterLock === "retries_stopped" || turnStop?.reason === "provider_error" || turnStop?.reason === "sleep_interrupted") || opts.deliveryConfirmations?.some(row => row.state === "held") === true || stalledQuotaRecovery || !opts.automaticQuotaRecovery && (state === "idle" || (state === "stopped" && unreadOutput));
   return {
     beeId,
     ...(opts.deliveryConfirmations?.length ? { deliveryConfirmations: opts.deliveryConfirmations } : {}),
+    ...(opts.darkWakeHold ? { darkWakeHold: opts.darkWakeHold } : {}),
     ...(opts.threadWriterLock ? { threadWriterLock: opts.threadWriterLock } : {}),
     ...(turnStop ? { turnStop } : {}),
     ...(accountRequired ? { accountRequired } : {}),

@@ -289,6 +289,7 @@ import {
 import { GATEWAY_NAME, MAX_TOKEN_ISSUER_LENGTH, gatewayRecordNames, gatewayUrlRefusal, httpGateway, liveGateways, writeGatewayFile, type LiveGateway } from "./gateways.ts";
 import { runVersionProbe } from "./versionProbe.ts";
 import { installSkillTreeForHarness, parseSkillTree, readSkillsManifest, skillTreeDir, storeSkillTree } from "./skills.ts";
+import { HostPowerMonitor, scheduleCollapseKeyOf, type HostPowerReading } from "./hostPower.ts";
 import { DaemonCore, type BootReport, type I1ViolationEvent } from "./loops.ts";
 import { QuotaRecovery } from "./quotaRecovery.ts";
 import { AuthResume, type CredentialValidatedReceipt } from "./authResume.ts";
@@ -850,6 +851,11 @@ export interface HiveDaemonDeps {
   startFloorStatfs?: StartVolumeStatfs;
   startFloorSampleMs?: number;
   startFloorBelowSampleMs?: number;
+  readHostPower?: () => HostPowerReading | null;
+  hostPowerPlatform?: NodeJS.Platform;
+  darkWakeRecheckMs?: number;
+  darkWakeStuckReleaseMs?: number;
+  clock?: () => number;
   /**
    * Outbox forwarder hook for mailbox-only bees: called after a `send` to an
    * `inbox` bee commits. A future webhook or email push plugs in here; it runs
@@ -980,6 +986,7 @@ export class HiveDaemon {
   private driver: RuntimeHost | null = null;
   private cells: CellService | null = null;
   private core: DaemonCore | null = null;
+  private hostPower: HostPowerMonitor | null = null;
   private telemetry: TelemetryStore | null = null;
   private spawnTimingsState: CellSpawnTimings | undefined;
   private spawnMachine: CellSpawnMachine | null = null;
@@ -1480,9 +1487,20 @@ export class HiveDaemon {
       ...(this.deps.transcriptMaxWorkers !== undefined ? { maxWorkers: this.deps.transcriptMaxWorkers } : {}),
     });
     this.log(`transcripts.segments store=${this.cfg.transcriptSegments.storeDir} max_lines=${this.cfg.transcriptSegments.maxLines} max_raw_bytes=${this.cfg.transcriptSegments.maxRawBytes} projection=${TRANSCRIPT_PROJECTION_VERSION}`);
+    const nowFn = this.deps.clock ?? Date.now;
+    this.hostPower = new HostPowerMonitor({
+      ...(this.deps.hostPowerPlatform !== undefined ? { platform: this.deps.hostPowerPlatform } : {}),
+      ...(this.deps.readHostPower !== undefined ? { read: this.deps.readHostPower } : {}),
+      ...(this.deps.darkWakeRecheckMs !== undefined ? { recheckMs: this.deps.darkWakeRecheckMs } : {}),
+      ...(this.deps.darkWakeStuckReleaseMs !== undefined ? { stuckReleaseMs: this.deps.darkWakeStuckReleaseMs } : {}),
+      now: nowFn,
+      log: (op) => this.log(op),
+    });
     this.core = new DaemonCore({
       store,
       driver,
+      hostPower: this.hostPower,
+      isCodexAgent: (agent) => agent === "codex" || this.cfg.agents[agent]?.adapter === "codex",
       multilineFallback: {
         files: this.deliveryFiles,
         root: canonicalPath(this.cfg.dataDir),
@@ -7640,7 +7658,16 @@ export class HiveDaemon {
     // senderKind. Preserve its attribution, including explicit automation.
     if (humanChat) senderKind = "human";
     if (this.phoneOriginOf(params)) { sender = `remote:${this.phoneOriginOf(params)!.issuerNodeId}/phone`; senderKind = undefined; }
-    const res = store.send(beeId, body, { sender, urgency, ...(params.automationKind !== undefined ? { automationKind: params.automationKind as AutomationKind, ...(typeof params.automationRef === "string" ? { automationRef: params.automationRef } : {}) } : {}), ...((params as Record<PropertyKey,unknown>)[AUTOMATION_REFERENCE] ? {automationReference:(params as Record<PropertyKey,unknown>)[AUTOMATION_REFERENCE] as import("../../core/src/types.ts").AutomationReference} : {}), ...(humanChat ? { humanChat } : {}), ...(senderKind ? { senderKind } : {}), ...this.phoneSendOptions(params) });
+    const idempotencyKey = this.idempotencyKeyOf(params);
+    const scheduleKey = senderKind === "automation" ? scheduleCollapseKeyOf(idempotencyKey ?? undefined) : null;
+    const res = store.send(beeId, body, { sender, urgency, ...(params.automationKind !== undefined ? { automationKind: params.automationKind as AutomationKind, ...(typeof params.automationRef === "string" ? { automationRef: params.automationRef } : {}) } : {}), ...((params as Record<PropertyKey,unknown>)[AUTOMATION_REFERENCE] ? {automationReference:(params as Record<PropertyKey,unknown>)[AUTOMATION_REFERENCE] as import("../../core/src/types.ts").AutomationReference} : {}), ...(humanChat ? { humanChat } : {}), ...(senderKind ? { senderKind } : {}), ...(scheduleKey ? { scheduleKey } : {}), ...this.phoneSendOptions(params) });
+    if (scheduleKey && this.core?.isDarkWakeHeldOrActive(beeId)) {
+      store.collapseDarkWakeSchedule(beeId, scheduleKey, res.message.id, res.message.body);
+    }
+    const isHumanSend = Boolean(humanChat) || Boolean(this.phoneOriginOf(params)) || (senderKind !== "automation" && params.automationKind === undefined && !isPeerSender(sender, (id) => store.getBee(id) != null) && (sender === "operator" || sender.startsWith("human:")));
+    if (isHumanSend && store.getSleepRetryState(beeId)?.pending) {
+      store.clearSleepRetryState(beeId);
+    }
     this.forwardIfMailboxOnly(beeId, res.message);
     store.afterCommit(() => this.requestTick());
     const held = this.authResume?.waitingForMaterial(beeId);

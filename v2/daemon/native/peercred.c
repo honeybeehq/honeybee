@@ -19,8 +19,13 @@
 #include <sys/ucred.h>
 #include <libproc.h>
 #include <sys/proc.h>
+#include <mach/mach_time.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/ps/IOPSKeys.h>
 #endif
-static napi_value nil(napi_env env) { napi_value v; napi_get_null(env,&v); return v; }
+static napi_value js_null(napi_env env) { napi_value v; napi_get_null(env,&v); return v; }
 static void number(napi_env e,napi_value o,const char *k,double n) { napi_value v; napi_create_double(e,n,&v); napi_set_named_property(e,o,k,v); }
 static int argument(napi_env e,napi_callback_info info) {
   napi_value a[1]; size_t n=1; int32_t fd=-1; double raw;
@@ -57,7 +62,7 @@ static int credentials(int fd,uid_t *uid,pid_t *pid) {
 }
 static napi_value inspect(napi_env e,napi_callback_info info) {
   int fd=argument(e,info); uid_t uid; pid_t pid;
-  if(fd<0||!credentials(fd,&uid,&pid)) return nil(e);
+  if(fd<0||!credentials(fd,&uid,&pid)) return js_null(e);
   napi_value o,s; char b[96]; birth(pid,b,sizeof(b));
   napi_create_object(e,&o); number(e,o,"uid",uid); number(e,o,"pid",pid);
   napi_create_string_utf8(e,b,NAPI_AUTO_LENGTH,&s); napi_set_named_property(e,o,"birth",s); return o;
@@ -81,8 +86,8 @@ static napi_value alive(napi_env e,napi_callback_info info) {
   napi_get_boolean(e,ready==0,&v); return v;
 }
 static napi_value process_birth(napi_env e,napi_callback_info info) {
-  int pid=argument(e,info); char b[96]; if(pid<=0) return nil(e);
-  birth((pid_t)pid,b,sizeof(b)); if(!b[0]) return nil(e);
+  int pid=argument(e,info); char b[96]; if(pid<=0) return js_null(e);
+  birth((pid_t)pid,b,sizeof(b)); if(!b[0]) return js_null(e);
   napi_value v; napi_create_string_utf8(e,b,NAPI_AUTO_LENGTH,&v); return v;
 }
 typedef struct { pid_t pid,ppid,pgid; uid_t uid; int zombie,wait_status; double started; char birth[96],boot[64]; } process_info;
@@ -138,8 +143,48 @@ static napi_value process_inspect(napi_env e,napi_callback_info info) {
   text(e,o,"birth",b.birth); text(e,o,"bootId",b.boot); text(e,o,"state",b.zombie?"zombie":"live");
   number(e,o,"pid",b.pid); number(e,o,"uid",b.uid); number(e,o,"ppid",b.ppid); number(e,o,"pgid",b.pgid); number(e,o,"startedAtMs",b.started); number(e,o,"waitStatus",b.wait_status); return o;
 }
+static napi_value host_power(napi_env e,napi_callback_info info) {
+  (void)info;
+#ifdef __APPLE__
+  napi_value o,b;
+  napi_create_object(e,&o);
+  napi_set_named_property(e,o,"capabilities",js_null(e));
+  napi_set_named_property(e,o,"onBattery",js_null(e));
+  napi_set_named_property(e,o,"asleepMs",js_null(e));
+  io_service_t root=IOServiceGetMatchingService(0,IOServiceMatching("IOPMrootDomain"));
+  if(root) {
+    CFTypeRef prop=IORegistryEntryCreateCFProperty(root,CFSTR("System Capabilities"),kCFAllocatorDefault,0);
+    int32_t caps=0;
+    if(prop&&CFGetTypeID(prop)==CFNumberGetTypeID()&&CFNumberGetValue((CFNumberRef)prop,kCFNumberSInt32Type,&caps)) {
+      number(e,o,"capabilities",(double)(uint32_t)caps);
+    }
+    if(prop) CFRelease(prop);
+    IOObjectRelease(root);
+  }
+  CFTypeRef ps=IOPSCopyPowerSourcesInfo();
+  if(ps) {
+    CFStringRef src=IOPSGetProvidingPowerSourceType(ps);
+    if(src) {
+      napi_get_boolean(e,CFEqual(src,CFSTR(kIOPSBatteryPowerValue)),&b);
+      napi_set_named_property(e,o,"onBattery",b);
+    }
+    CFRelease(ps);
+  }
+  mach_timebase_info_data_t tb;
+  uint64_t cont=mach_continuous_time();
+  uint64_t abs=mach_absolute_time();
+  if(mach_timebase_info(&tb)==KERN_SUCCESS&&tb.denom>0) {
+    uint64_t diff=cont>abs?cont-abs:0;
+    uint64_t ms=(uint64_t)(((__uint128_t)diff*(uint64_t)tb.numer/(uint64_t)tb.denom)/1000000ULL);
+    number(e,o,"asleepMs",(double)ms);
+  }
+  return o;
+#else
+  return js_null(e);
+#endif
+}
 static napi_value init(napi_env e,napi_value o) {
-  napi_property_descriptor d[]={{"inspect",0,inspect,0,0,0,napi_default,0},{"pin",0,pin,0,0,0,napi_default,0},{"alive",0,alive,0,0,0,napi_default,0},{"processBirth",0,process_birth,0,0,0,napi_default,0}};
-  napi_define_properties(e,o,4,d); napi_property_descriptor p={"inspectProcess",0,process_inspect,0,0,0,napi_default,0}; napi_define_properties(e,o,1,&p); return o;
+  napi_property_descriptor d[]={{"inspect",0,inspect,0,0,0,napi_default,0},{"pin",0,pin,0,0,0,napi_default,0},{"alive",0,alive,0,0,0,napi_default,0},{"processBirth",0,process_birth,0,0,0,napi_default,0},{"inspectProcess",0,process_inspect,0,0,0,napi_default,0},{"hostPower",0,host_power,0,0,0,napi_default,0}};
+  napi_define_properties(e,o,6,d); return o;
 }
 NAPI_MODULE(NODE_GYP_MODULE_NAME,init)

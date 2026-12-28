@@ -35,6 +35,7 @@ import {
   asObject,
   bootedToIdle,
   isAuthNeededMessage,
+  isConnectionLossMessage,
   isResourceBlockedMessage,
   nonEmptyString,
   parseJsonLine,
@@ -178,12 +179,16 @@ export function museAdapter(opts: MuseAdapterOptions): HarnessAdapter {
       case "turn/completed": {
         const error = asObject(params.error);
         const quota = params.terminal === "failed" ? asObject(error?.quota) : undefined;
+        const reason = String(error?.message ?? params.reason ?? "muse turn failed");
         const evidence = params.terminal === "completed"
           ? successfulTurnClears()
           : params.terminal === "failed"
             ? failureSignals(error, String(params.reason ?? "muse turn failed"), false)
             : [];
-        return [...evidence, ...(quota ? [{ kind: "usage_observed" as const, quota }] : []), { kind: "turn_ended", ...scope }];
+        const stop = params.terminal === "failed" && evidence.length === 0 && isConnectionLossMessage(reason)
+          ? { reason: "provider_error" as const, stopReason: "connection_lost", detail: reason.slice(0, 500) }
+          : undefined;
+        return [...evidence, ...(quota ? [{ kind: "usage_observed" as const, quota }] : []), { kind: "turn_ended", ...scope, ...(stop ? { stop } : {}) }];
       }
       case "usage/changed":
         return [{ kind: "usage_observed", usage: params }];

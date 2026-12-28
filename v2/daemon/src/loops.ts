@@ -67,6 +67,7 @@ import {
   placementContextText,
   prefixPlacementDelivery,
   type ActionRow,
+  type BeeDarkWakeHold,
   type BeeHandoffRow,
   type BeeMoveRow,
   type BeeRow,
@@ -89,6 +90,13 @@ import {
 import { DeadlineHeap } from "./deadlines.ts";
 import type { CaptureReport } from "../../driver-cell/src/index.ts";
 import { deliveryText, isPeerSender, turnTriggerSource } from "./envelope.ts";
+import {
+  DARK_WAKE_HOLD_CODE,
+  DARK_WAKE_HOLD_MESSAGE,
+  HostPowerMonitor,
+  SLEEP_INTERRUPTED_MESSAGE,
+  isConnectionLossError,
+} from "./hostPower.ts";
 import { MultilineFallback, type MultilineFallbackOptions } from "./multilineFallback.ts";
 import { mcpHelperCommands } from "./mcpHelpers.ts";
 import {
@@ -212,6 +220,7 @@ interface ExtendedDriver {
   observeSessions?(): SessionEvidenceLike[];
   /** Drain subscription usage runtimes observed (RuntimeHost.observeUsage). */
   observeUsage?(): UsageEvidenceLike[];
+  observeTurnActivity?(): ReadonlyArray<{ beeId: string; generation: number }>;
   /** Drain runner-journal cursors only after all earlier normalized effects commit. */
   observeRecoveryCursors?(): ObservationCursorEvidenceLike[];
 }
@@ -313,6 +322,8 @@ export interface DaemonCoreOptions {
   reconnectTools?: (command: CommandRow) => Promise<ReconnectToolsReceipt>;
   resolveThreadWriterLock?: (beeId: string, generation: number) => ThreadWriterLockResolution | null;
   resolveThreadWriterLockAsync?: (beeId: string, generation: number) => Promise<ThreadWriterLockResolution>;
+  hostPower?: HostPowerMonitor;
+  isCodexAgent?: (agent: string) => boolean;
 }
 
 /** v24: what the action scheduler needs from the Cell landing owner. Read-only except `capture`. */
@@ -336,6 +347,7 @@ const DEDUP_PROBE_CHUNK = 512;
 
 const FLAGS_KEY = "core:flags";
 const COMMANDS_KEY = "core:commands";
+const DARK_WAKE_KEY = "core:dark_wake";
 const BEE_KEY_PREFIX = "b:";
 const NAMED_KEY_PREFIX = "k:";
 /**
@@ -427,6 +439,13 @@ export class DaemonCore {
   private readonly reconnectTools: DaemonCoreOptions["reconnectTools"];
   private readonly resolveThreadWriterLock: DaemonCoreOptions["resolveThreadWriterLock"];
   private readonly resolveThreadWriterLockAsync: DaemonCoreOptions["resolveThreadWriterLockAsync"];
+  private readonly hostPower: HostPowerMonitor;
+  private readonly isCodexAgent: (agent: string) => boolean;
+  private stepSeq = 0;
+  private darkWakeDue = false;
+  private readonly darkWakeHeldBees = new Map<string, { since: number; messageIds: number[] }>();
+  private readonly darkWakeReleasedAt = new Map<string, number>();
+  private readonly turnAsleepMs = new Map<string, { generation: number; startedAt: number | null; lastActivityAt: number | null }>();
   private readonly pendingLockLookups = new Set<string>();
   private readonly readyLockResolutions: Array<{ beeId: string; generation: number; resolution: ThreadWriterLockResolution; ev: FlagEvidenceLike }> = [];
   private reconnectOwnerClosed = false;
@@ -491,6 +510,9 @@ export class DaemonCore {
     this.reconnectTools = opts.reconnectTools;
     this.resolveThreadWriterLock = opts.resolveThreadWriterLock;
     this.resolveThreadWriterLockAsync = opts.resolveThreadWriterLockAsync;
+    this.hostPower = opts.hostPower ?? new HostPowerMonitor({ now: this.now, log: this.log });
+    this.isCodexAgent = opts.isCodexAgent ?? ((agent: string) => agent === "codex");
+    this.store.setDarkWakeHoldProvider(beeId => this.darkWakeHoldFor(beeId));
     this.store.onChange(change => this.noteChange(change));
   }
 
@@ -538,9 +560,182 @@ export class DaemonCore {
       if (key.startsWith(BEE_KEY_PREFIX)) bees.add(key.slice(BEE_KEY_PREFIX.length));
       else if (key === FLAGS_KEY) this.flagsDue = true;
       else if (key === COMMANDS_KEY) this.commandsDue = true;
+      else if (key === DARK_WAKE_KEY) this.darkWakeDue = true;
       else this.dueNamed.add(key);
     }
     return bees;
+  }
+
+  darkWakeHoldFor(beeId: string): BeeDarkWakeHold | null {
+    const entry = this.darkWakeHeldBees.get(beeId);
+    if (!entry) return null;
+    const bee = this.store.getBee(beeId);
+    if (!bee || bee.lifecycle !== "active") return null;
+    return {
+      code: DARK_WAKE_HOLD_CODE,
+      message: DARK_WAKE_HOLD_MESSAGE,
+      since: entry.since,
+      heldMessageIds: [...entry.messageIds],
+    };
+  }
+
+  isDarkWakeHeldOrActive(beeId: string): boolean {
+    return this.darkWakeHeldBees.has(beeId) || this.hostPower.isHolding;
+  }
+
+  hasDarkWakeHold(): boolean {
+    return this.darkWakeHeldBees.size > 0 || this.store.listPendingSleepRetryBees().length > 0;
+  }
+
+  private isAutomatedMessage(item: MessageRow | Pick<MessageRow, "id" | "humanChat">): boolean {
+    if (item.humanChat !== undefined) return false;
+    const msg = "sender" in item ? item : this.store.getMessageSenderMeta(item.id);
+    if (!msg) return false;
+    if (msg.humanChat !== undefined || msg.phoneInput !== undefined) return false;
+    if (this.store.answeredQuestionId(msg.id) !== null || this.store.dismissedQuestionId(msg.id) !== null) return false;
+    const peer = isPeerSender(msg.sender, (id) => this.store.getBee(id) != null);
+    const origin = this.store.mailOrigin(msg.id);
+    const parentId = this.store.getBee(msg.beeId)?.parentId ?? null;
+    return turnTriggerSource(msg, origin, peer, parentId).kind !== "human";
+  }
+
+  private noteDarkWakeHold(beeId: string, messageIds: number[]): void {
+    this.store.collapseDarkWakeSchedulesForBee(beeId);
+    const pendingAuto = this.store.undeliveredMessages(beeId).filter(m => this.isAutomatedMessage(m)).map(m => m.id);
+    const ids = pendingAuto.length > 0 ? pendingAuto : messageIds;
+    if (ids.length === 0) return;
+    const existing = this.darkWakeHeldBees.get(beeId);
+    const since = existing?.since ?? this.hostPower.heldSince ?? this.now();
+    this.darkWakeHeldBees.set(beeId, { since, messageIds: ids });
+    if (!existing) {
+      this.log(`dark_wake.held bee=${beeId} messages=${ids.join(",")}`);
+    }
+  }
+
+  private releaseDarkWakeHold(beeId: string, now = this.now()): boolean {
+    if (!this.darkWakeHeldBees.delete(beeId)) return false;
+    this.darkWakeReleasedAt.set(beeId, now);
+    this.log(`dark_wake.released bee=${beeId}`);
+    return true;
+  }
+
+  private recheckDarkWakeHolds(scope: Set<string> | null, now: number): void {
+    const pendingRetries = this.store.listPendingSleepRetryBees();
+    if (this.darkWakeHeldBees.size === 0 && pendingRetries.length === 0) return;
+    const delay = this.hostPower.recheckDelayMs();
+    if (!this.darkWakeDue && delay !== null && delay > 0) return;
+    this.darkWakeDue = false;
+    if (!this.hostPower.shouldHoldAutomatedStart(this.stepSeq)) {
+      for (const beeId of [...this.darkWakeHeldBees.keys()]) {
+        this.releaseDarkWakeHold(beeId, now);
+        this.dirtyBees.add(beeId);
+        if (scope !== null) scope.add(beeId);
+        this.commandsDue = true;
+      }
+      for (const beeId of pendingRetries) {
+        this.dirtyBees.add(beeId);
+        if (scope !== null) scope.add(beeId);
+        this.commandsDue = true;
+      }
+    }
+  }
+
+  private reconcileSleepRetries(): void {
+    const pendingBees = this.store.listPendingSleepRetryBees();
+    if (pendingBees.length === 0) return;
+    for (const beeId of pendingBees) {
+      const state = this.store.getSleepRetryState(beeId);
+      const pending = state?.pending;
+      if (!pending) continue;
+      const bee = this.store.getBee(beeId);
+      if (!bee || bee.lifecycle !== "active") {
+        this.store.clearSleepRetryState(beeId);
+        continue;
+      }
+      const rt = this.store.currentRuntime(beeId);
+      if (pending.threadFailed && rt && rt.generation === pending.sourceGeneration && rt.state !== "stopped") {
+        continue;
+      }
+      if (this.hostPower.shouldHoldAutomatedStart(this.stepSeq)) {
+        continue;
+      }
+      const res = this.store.dispatchSleepRetry(beeId);
+      if (res.dispatched) {
+        this.log(`sleep.retry.dispatched bee=${beeId} gen=${pending.sourceGeneration} msgs=${res.retryMessageIds.join(",")}`);
+        this.dirtyBees.add(beeId);
+        this.commandsDue = true;
+      }
+    }
+  }
+
+  private syncDarkWakeHolds(now: number): void {
+    for (const beeId of [...this.darkWakeHeldBees.keys()]) {
+      const bee = this.store.getBee(beeId);
+      if (!bee || bee.lifecycle !== "active") {
+        this.darkWakeHeldBees.delete(beeId);
+        continue;
+      }
+      const pendingAuto = this.store.undeliveredMessages(beeId).filter(m => this.isAutomatedMessage(m)).map(m => m.id);
+      if (pendingAuto.length === 0) {
+        this.releaseDarkWakeHold(beeId, now);
+        continue;
+      }
+      const entry = this.darkWakeHeldBees.get(beeId)!;
+      entry.messageIds = pendingAuto;
+    }
+    if (this.darkWakeHeldBees.size === 0 && this.store.listPendingSleepRetryBees().length === 0) {
+      this.hostPower.clearHoldIfIdle();
+    } else {
+      const delay = this.hostPower.recheckDelayMs();
+      if (delay !== null) this.deadlines.schedule(DARK_WAKE_KEY, now + delay);
+    }
+  }
+
+  private recordTurnStartAsleep(beeId: string, generation: number): void {
+    if (!this.hostPower.isEnabled) return;
+    const existing = this.turnAsleepMs.get(beeId);
+    if (existing && existing.generation === generation) return;
+    const asleep = this.hostPower.readAsleepMs();
+    this.turnAsleepMs.set(beeId, { generation, startedAt: asleep, lastActivityAt: asleep });
+  }
+
+  private recordTurnActivityAsleep(beeId: string, generation: number): void {
+    if (!this.hostPower.isEnabled) return;
+    const asleep = this.hostPower.readAsleepMs();
+    const existing = this.turnAsleepMs.get(beeId);
+    if (existing && existing.generation === generation) {
+      existing.lastActivityAt = asleep;
+    } else {
+      this.turnAsleepMs.set(beeId, { generation, startedAt: asleep, lastActivityAt: asleep });
+    }
+  }
+
+  private sleptSinceLastActivity(beeId: string, generation: number): boolean {
+    if (!this.hostPower.isEnabled) return false;
+    const track = this.turnAsleepMs.get(beeId);
+    if (!track || track.generation !== generation) return false;
+    const baseline = track.lastActivityAt ?? track.startedAt;
+    if (baseline === null) return false;
+    const current = this.hostPower.readAsleepMs();
+    return current !== null && current > baseline;
+  }
+
+  private darkWakeBlockedRuntimeStartBeeIds(): Set<string> {
+    const blocked = new Set<string>();
+    const due = this.store.listDueRuntimeStartCommands();
+    for (const cmd of due) {
+      if (cmd.verb !== "send_wake" && !isSystemRevive(cmd)) continue;
+      if (blocked.has(cmd.beeId)) continue;
+      const pending = this.store.undeliveredMessages(cmd.beeId);
+      if (pending.length === 0 || !pending.every(m => this.isAutomatedMessage(m))) continue;
+      if (this.hostPower.shouldHoldAutomatedStart(this.stepSeq)) {
+        blocked.add(cmd.beeId);
+        this.noteDarkWakeHold(cmd.beeId, pending.map(m => m.id));
+      } else {
+        this.releaseDarkWakeHold(cmd.beeId);
+      }
+    }
+    return blocked;
   }
 
   /** Late asynchronous replies belong to the successor after shutdown. */
@@ -618,6 +813,7 @@ export class DaemonCore {
   }
 
   private stepPhases(): void {
+    this.hostPower.beginStep(++this.stepSeq);
     this.performance.measureSync("core.step.observe", () => this.observe());
     const now = this.now();
     const dueBees = this.takeDueDeadlines(now);
@@ -627,6 +823,8 @@ export class DaemonCore {
     this.dirtyAll = false;
     this.dirtyBees.clear();
     this.hot.clear();
+    this.recheckDarkWakeHolds(scope, now);
+    this.reconcileSleepRetries();
     if (all || this.flagsDue) {
       this.flagsDue = false;
       this.performance.measureSync("core.step.flags", () => this.expireFlags());
@@ -664,6 +862,7 @@ export class DaemonCore {
       this.deliveryLoop(snapshot.work, widened),
     );
     this.performance.measureSync("core.step.tasks", () => this.taskSupplyLoop(widened));
+    this.syncDarkWakeHolds(this.now());
     // This step's freshest committed I1 metadata, held ONLY for the duration
     // of this step as the sweep's membership basis; never cached across ticks.
     let latestI1: readonly I1PendingBee[] | null = null;
@@ -716,11 +915,13 @@ export class DaemonCore {
     // all effects plus the cursor, or neither; there is no durable
     // "completion applied, cursor stale" ambiguity to replay.
     const observations = this.driver.observe();
+    const activities = typeof this.ext.observeTurnActivity === "function" ? this.ext.observeTurnActivity() : [];
     const sessions = typeof this.ext.observeSessions === "function" ? this.ext.observeSessions() : [];
     const evidence = typeof this.ext.observeEvidence === "function" ? this.ext.observeEvidence() : [];
     const usage = typeof this.ext.observeUsage === "function" ? this.ext.observeUsage() : [];
     const cursors = typeof this.ext.observeRecoveryCursors === "function" ? this.ext.observeRecoveryCursors() : [];
     const lockResolutions = this.readyLockResolutions.splice(0);
+    for (const act of activities) this.recordTurnActivityAsleep(act.beeId, act.generation);
     if (observations.length === 0 && sessions.length === 0 && evidence.length === 0 && usage.length === 0 && cursors.length === 0 && lockResolutions.length === 0) return;
     this.store.transact(() => {
       for (const obs of observations) this.applyObservation(obs);
@@ -873,8 +1074,10 @@ export class DaemonCore {
     }
     if (rt.state === target) {
       if (obs.kind === "turn_ended" && obs.threadFailed === true && rt.state === "idle") {
-        if (obs.stop) this.store.recordTurnStop(obs.beeId, obs.generation, obs.stop);
-        this.stopFailedThread(obs.beeId, obs.generation, obs.stop?.stopReason ?? "systemError");
+        const existingStop = this.store.getBee(obs.beeId)?.lastTurnTrigger;
+        const alreadySleep = existingStop?.generation === obs.generation && existingStop.stop?.reason === "sleep_interrupted";
+        if (obs.stop && !alreadySleep) this.store.recordTurnStop(obs.beeId, obs.generation, obs.stop);
+        this.stopFailedThread(obs.beeId, obs.generation, alreadySleep ? "sleep" : (obs.stop?.stopReason ?? "systemError"));
         return;
       }
       this.log(`obs.skip bee=${obs.beeId} gen=${obs.generation} kind=${obs.kind} reason=already_${target}`);
@@ -887,16 +1090,30 @@ export class DaemonCore {
       return;
     }
     if (target === "stopped") {
-      // A generation with no real boot evidence remains countable whether it
-      // exits on its own or the executed boot-hang policy stops it.
+      const sleptOnCrash = obs.exitCause === "crashed" && rt.state === "running" && rt.bootEvidence === "real" && obs.detail !== undefined && isConnectionLossError(obs.detail) && this.sleptSinceLastActivity(obs.beeId, obs.generation);
+      this.turnAsleepMs.delete(obs.beeId);
       const countable = rt.state === "booting" || rt.bootEvidence === "synthetic";
       const failuresBefore = countable ? (this.store.getBee(obs.beeId)?.spawnFailures ?? 0) : null;
       let bootRetryNeeded = false;
+      const crashSleepStop = sleptOnCrash
+        ? { reason: "sleep_interrupted" as const, stopReason: "sleep", detail: `${SLEEP_INTERRUPTED_MESSAGE}: ${obs.detail}`.slice(0, 500) }
+        : undefined;
       this.store.updateRuntimeState(obs.beeId, obs.generation, "stopped", {
         exitCause: obs.exitCause ?? "crashed",
         exitDetail: obs.detail,
         ...(obs.retryable === false ? { exhaustSpawnBudget: true } : {}),
+        ...(crashSleepStop ? { stop: crashSleepStop } : {}),
       });
+      if (sleptOnCrash) {
+        const bee = this.store.getBee(obs.beeId);
+        const sleepTurn = obs.sleepTurn;
+        const canRetry = bee != null && this.isCodexAgent(bee.agent) && sleepTurn !== undefined && sleepTurn.observedFromStart && !sleepTurn.workObserved && sleepTurn.messageIds.length > 0 && this.store.canSleepRetry(obs.beeId, sleepTurn.messageIds);
+        if (canRetry) {
+          this.store.queueSleepRetry(obs.beeId, { sourceGeneration: obs.generation, messageIds: sleepTurn.messageIds, threadFailed: false });
+        } else {
+          this.store.clearSleepRetryState(obs.beeId);
+        }
+      }
       this.log(
         `obs.exited bee=${obs.beeId} gen=${obs.generation} cause=${obs.exitCause}${obs.detail ? ` detail=${obs.detail}` : ""}`,
       );
@@ -935,20 +1152,48 @@ export class DaemonCore {
       });
       this.log(`obs.booted bee=${obs.beeId} gen=${obs.generation} pid=${obs.pid}${obs.synthetic ? " synthetic" : ""}`);
     } else {
+      let effectiveStop = obs.stop;
+      if (obs.kind === "turn_started") {
+        this.recordTurnStartAsleep(obs.beeId, obs.generation);
+      } else if (obs.kind === "turn_ended" && obs.synthetic !== true) {
+        if (effectiveStop) {
+          const slept = this.sleptSinceLastActivity(obs.beeId, obs.generation);
+          this.turnAsleepMs.delete(obs.beeId);
+          if (slept && isConnectionLossError(effectiveStop.detail)) {
+            const bee = this.store.getBee(obs.beeId);
+            const sleepTurn = obs.sleepTurn;
+            const retryEligible = bee != null && this.isCodexAgent(bee.agent) && sleepTurn !== undefined && sleepTurn.observedFromStart && !sleepTurn.workObserved && sleepTurn.messageIds.length > 0 && this.store.canSleepRetry(obs.beeId, sleepTurn.messageIds);
+            if (retryEligible) {
+              this.store.queueSleepRetry(obs.beeId, { sourceGeneration: obs.generation, messageIds: sleepTurn.messageIds, threadFailed: obs.threadFailed === true });
+            } else {
+              this.store.clearSleepRetryState(obs.beeId);
+            }
+            effectiveStop = {
+              reason: "sleep_interrupted",
+              stopReason: "sleep",
+              detail: `${SLEEP_INTERRUPTED_MESSAGE}: ${effectiveStop.detail}`.slice(0, 500),
+            };
+          } else if (!this.store.getSleepRetryState(obs.beeId)?.pending) {
+            this.store.clearSleepRetryState(obs.beeId);
+          }
+        } else {
+          const hadTurn = this.turnAsleepMs.get(obs.beeId)?.generation === obs.generation
+            || this.store.getBee(obs.beeId)?.lastTurnTrigger?.generation === obs.generation;
+          this.turnAsleepMs.delete(obs.beeId);
+          if (hadTurn && !this.store.getSleepRetryState(obs.beeId)?.pending) {
+            this.store.clearSleepRetryState(obs.beeId);
+          }
+        }
+      }
       this.store.updateRuntimeState(
         obs.beeId,
         obs.generation,
         target,
-        // The output/turn-completion fact and running→idle phase are one core
-        // transaction. A crash can replay the journal line, but can never
-        // persist idle without its corresponding last-output fact. A SYNTHETIC
-        // turn_ended (the readyAtSpawn boot-to-ready edge) is a phase fact
-        // only: the agent produced nothing, so lastOutputAt must not move.
-        obs.kind === "turn_ended" && obs.synthetic !== true ? { recordOutput: true, endedQuiet: obs.endedQuiet, lastMessage: obs.lastMessage, stop: obs.stop } : this.turnOpenerOf(obs),
+        obs.kind === "turn_ended" && obs.synthetic !== true ? { recordOutput: true, endedQuiet: obs.endedQuiet, lastMessage: obs.lastMessage, stop: effectiveStop } : this.turnOpenerOf(obs),
       );
-      if (obs.kind === "turn_ended" && obs.stop && obs.held) this.holdStoppedTurn(obs.beeId, obs.generation, obs.stop, obs.held);
+      if (obs.kind === "turn_ended" && effectiveStop && obs.held) this.holdStoppedTurn(obs.beeId, obs.generation, effectiveStop, obs.held);
       if (obs.kind === "turn_ended" && obs.threadFailed === true) {
-        this.stopFailedThread(obs.beeId, obs.generation, obs.stop?.stopReason ?? "systemError");
+        this.stopFailedThread(obs.beeId, obs.generation, effectiveStop?.stopReason ?? "systemError");
       }
       this.log(`obs.${obs.kind} bee=${obs.beeId} gen=${obs.generation}${obs.synthetic ? " synthetic" : ""}`);
       if ((obs.kind === "turn_ended" && obs.synthetic !== true) || obs.kind === "exited") this.onTranscriptQuiet(obs.beeId, obs.generation, obs.kind);
@@ -1378,8 +1623,11 @@ export class DaemonCore {
 
   private executeCommands(): void {
     for (let i = 0; i < this.policy.commandsPerStep; i++) {
+      const darkWakeBlocked = this.darkWakeBlockedRuntimeStartBeeIds();
+      const baseBlocked = this.blockedRuntimeStartBeeIds();
+      const combinedBlocked = darkWakeBlocked.size === 0 ? baseBlocked : new Set([...baseBlocked, ...darkWakeBlocked]);
       const cmd = this.store.claimNextCommand({
-        blockedRuntimeStartBeeIds: this.blockedRuntimeStartBeeIds(),
+        blockedRuntimeStartBeeIds: combinedBlocked,
         blockedIdentityBeeIds: new Set(this.unresolvedIdentity.keys()),
       });
       if (!cmd) return;
@@ -2432,10 +2680,20 @@ export class DaemonCore {
         const batching = this.store.mailBatchingPolicy(rt.beeId).enabled;
         const humanHead = humanState.head;
         const humanPending = humanHead !== null;
-        const eligible = quotaGate.messageIds.length > 0
+        let eligible = quotaGate.messageIds.length > 0
           ? pending.filter(message => !trulyMidTurn || message.urgency !== "idle")
           : pending.filter(message => this.humanFirstEligible(message, trulyMidTurn, humanState));
         const urgentHuman = humanFirst ? pending.find(message => message.humanChat !== undefined && message.urgency === "now" && !this.interruptRequested.has(message.id) && !this.store.getDeliveryConfirmationIntent(message.id)) : undefined;
+
+        if (!trulyMidTurn && this.hostPower.isEnabled && eligible.some(message => this.isAutomatedMessage(message))) {
+          if (this.hostPower.shouldHoldAutomatedStart(this.stepSeq)) {
+            const heldAutoIds = eligible.filter(message => this.isAutomatedMessage(message)).map(message => message.id);
+            this.noteDarkWakeHold(rt.beeId, heldAutoIds);
+            eligible = eligible.filter(message => !this.isAutomatedMessage(message));
+          } else {
+            this.releaseDarkWakeHold(rt.beeId);
+          }
+        }
 
         if (!humanFirst && eligible.length === 0) continue;
         const move = this.store.activeMoveOf(rt.beeId);
@@ -2451,7 +2709,8 @@ export class DaemonCore {
         const handoffSeedId = this.store.pendingHandoffSeedMessageId(rt.beeId);
         const seedId = handoffSeedId ?? humanState.seed;
         const seedCandidate = seedId == null ? null : pending.find((m) => m.id === seedId) ?? null;
-        const seed = seedCandidate && (handoffSeedId !== null || this.humanFirstEligible(seedCandidate, trulyMidTurn, humanState)) ? seedCandidate : null;
+        const seedHeldByDarkWake = seedCandidate !== null && !trulyMidTurn && this.darkWakeHeldBees.has(rt.beeId) && this.isAutomatedMessage(seedCandidate);
+        const seed = seedCandidate && !seedHeldByDarkWake && (handoffSeedId !== null || this.humanFirstEligible(seedCandidate, trulyMidTurn, humanState)) ? seedCandidate : null;
         if (eligible.length === 0 && !seed && !urgentHuman) continue;
         let admission: boolean | undefined;
         const turnAdmitted = (): boolean => trulyMidTurn || !this.beforeTurn || (admission ??= this.beforeTurn(rt.beeId, rt.generation));
@@ -2641,6 +2900,7 @@ export class DaemonCore {
           : this.driver.deliver(rt.beeId, rt.generation, msg.id, body, { confirmation, freshTurn, multilineWaitExpired: msg.deliveryHold?.stage === "expired" });
         if (outcome.accepted) {
           this.deliveryRetries.delete(rt.beeId);
+          if (!trulyMidTurn) this.recordTurnStartAsleep(rt.beeId, rt.generation);
           if (fallback?.confirmationBody) this.store.completeMultilineFallback(msg.id, rt.generation, this.turnTriggerSourceOf(msg, peer), true);
           else if (!fallback?.handled) {
             if (batch) this.store.markMailBatchDelivered(batch.id,rt.generation,reorderNotice.messageIds);
@@ -2672,6 +2932,7 @@ export class DaemonCore {
           }
           if (outcome.reason === "not_ready" && !unsupportedAttempts.has(msg.id) && !this.store.inTransaction) backOff();
           else this.deliveryRetries.delete(rt.beeId);
+          if (outcome.pendingConfirmation && !trulyMidTurn) this.recordTurnStartAsleep(rt.beeId, rt.generation);
           this.log(outcome.pendingConfirmation
             ? `deliver.pending bee=${rt.beeId} msg=${msg.id} gen=${rt.generation} urgency=${msg.urgency}`
             : `deliver.refused bee=${rt.beeId} msg=${msg.id} reason=${outcome.reason}` + (outcome.detail ? ` detail=${outcome.detail}` : ""));
@@ -2766,7 +3027,7 @@ export class DaemonCore {
         for (const message of pending) this.humanEligibilitySince.delete(message.id);
         continue;
       }
-      const resumedAt = this.unarchivedAt.get(beeId) ?? 0;
+      const resumedAt = Math.max(this.unarchivedAt.get(beeId) ?? 0, this.darkWakeReleasedAt.get(beeId) ?? 0);
       if (humanState.enabled && !quotaGate?.held) {
         const trigger = this.store.getBee(beeId)?.lastTurnTrigger;
         const waiting = humanState.head === null ? null : this.store.getMessage(humanState.head);
@@ -2787,11 +3048,7 @@ export class DaemonCore {
       }
       const batchDueAt = pending.length > 0 ? this.store.asleepMailBatchDueAt(beeId) : null;
       pending.forEach((m, pos) => {
-        // v8 (Q2 amendment): an `idle` message's deadline clock starts when it
-        // becomes ELIGIBLE (the runtime not `running`), not at enqueue — a
-        // long turn is exactly what `idle` opted into waiting for, never an
-        // I1 violation. While the runtime is running the clock is suspended;
-        // once out of `running`, the base is that transition (rt.updatedAt).
+        if (this.darkWakeHeldBees.has(beeId) && this.isAutomatedMessage(m)) return;
         let base = Math.max(m.enqueuedAt, resumedAt);
         if (batchDueAt !== null && m.enqueuedAt <= batchDueAt) {
           if (batchDueAt > now) { wakeAt(batchDueAt + 1); return; }

@@ -61,7 +61,8 @@ def build(root, workspace, tools, node, env, kind='delivery-file', source_sha256
     if version is None:
         raise ValueError('native compiler resource version unavailable')
     resource = toolchain / 'usr/lib/clang' / version.group(1)
-    argv = ['/usr/bin/sandbox-exec', '-f', str(root / 'compiler.sb'), tools['clang'], '-fintegrated-cc1', '-ccc-install-dir', str(Path(tools['clang']).parent), '-resource-dir', str(resource), '-isysroot', tools['sdk'], '--ld-path=' + tools['ld'], '-Wl,-lto_library,' + str(toolchain / 'usr/lib/libLTO.dylib'), '-fmodules-cache-path=' + str(root / 'cache/clang'), '-DNAPI_VERSION=8', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-bundle', '-undefined', 'dynamic_lookup', '-I' + str(include), str(source), '-o', str(binary)]
+    frameworks = ['-framework', 'IOKit', '-framework', 'CoreFoundation'] if kind == 'peercred' else []
+    argv = ['/usr/bin/sandbox-exec', '-f', str(root / 'compiler.sb'), tools['clang'], '-fintegrated-cc1', '-ccc-install-dir', str(Path(tools['clang']).parent), '-resource-dir', str(resource), '-isysroot', tools['sdk'], '--ld-path=' + tools['ld'], '-Wl,-lto_library,' + str(toolchain / 'usr/lib/libLTO.dylib'), '-fmodules-cache-path=' + str(root / 'cache/clang'), '-DNAPI_VERSION=8', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-bundle', '-undefined', 'dynamic_lookup', *frameworks, '-I' + str(include), str(source), '-o', str(binary)]
     with (root / ('native-build-' + kind + '.log')).open('xb') as output:
         result = subprocess.run(argv, cwd=workspace, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=120)
     if result.returncode:

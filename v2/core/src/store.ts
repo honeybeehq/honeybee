@@ -2,7 +2,7 @@ import { StoreBackupError, backupStore, backupStoreOnline, type OnlineBackupOpti
 import { STORE_RETENTION, auditRetention, type StoreRetentionSlice } from "./storeRetention.ts";
 import { HUMAN_OUTPUT_SQL, HUMAN_OUTPUT_FACT_COLUMNS, HUMAN_OUTPUT_FACT_JOIN, HumanOutputLedger, humanOutputFacts, type BeeTellParams, type BeeReactParams, type HumanOutputMode, type BeeTellRow, type BeeReactionRow } from "./humanOutput.ts";
 import { readMailBatchPage, renderMailBatch } from "./mailBatch.ts";
-import { automationDeliveryClass, type AutomationKind, type AutomationReference, type MailBatch, type MailBatchingPolicy } from "./types.ts";
+import { automationDeliveryClass, type AutomationKind, type AutomationReference, type BeeDarkWakeHold, type MailBatch, type MailBatchingPolicy } from "./types.ts";
 import type { HumanChatAdmission, HumanChatProvenance, HumanChatReceipt, HumanFirstPolicy } from "./types.ts";
 import { HUMAN_FIRST_SQL, MAIL_BATCHING_SQL } from "./schema.ts";
 import { createHash } from "node:crypto";
@@ -633,6 +633,18 @@ export interface SendResult {
   wakeCommand: CommandRow | null;
   /** True when the send auto-unarchived an archived bee (Q3). */
   unarchived: boolean;
+}
+
+export interface SleepRetryPending {
+  sourceGeneration: number;
+  messageIds: number[];
+  createdAt: number;
+  threadFailed: boolean;
+}
+
+export interface SleepRetryState {
+  pending: SleepRetryPending | null;
+  attemptedIds: number[];
 }
 
 /** Outcome of a wake request (send() inline, or the daemon's sweeps). */
@@ -1921,6 +1933,7 @@ export class CoreStore {
   private readonly maxRpcIdempotencyRows: number;
   private readonly asleepMailBatchMsForBee: ((bee: BeeRow) => number | null) | null;
   private readonly asleepMailBatchConfigured: () => boolean;
+  private darkWakeHoldForBee: ((beeId: string) => BeeDarkWakeHold | null) | null = null;
   private readonly multilineUnsupportedActive = new Map<number, { beeId: string; generation: number }>();
   private readonly stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
   private readonly pendingStartBoundAtCache = new Map<string, {generation: number; at: number | null}>();
@@ -3576,6 +3589,7 @@ export class CoreStore {
 
   private applyArchive(beeId: string): BeeRow {
     this.cancelAuthDeathRecovery(beeId);
+    this.deleteDarkWakeAndSleepMeta(beeId);
     const at = this.now();
     this.stmt("UPDATE bees SET lifecycle = 'archived', archived_at = ? WHERE id = ?").run(at, beeId);
     this.audit("bee.archived", beeId, { beeId, archivedAt: at });
@@ -3678,6 +3692,7 @@ export class CoreStore {
       // tasks, and task_supply.
       this.stmt("DELETE FROM delivery_confirmation_decisions WHERE bee_id = ?").run(beeId);
       this.stmt("DELETE FROM mail_history_enqueues WHERE bee_id = ?").run(beeId);
+      this.deleteDarkWakeAndSleepMeta(beeId);
       this.stmt("DELETE FROM bees WHERE id = ?").run(beeId);
       this.audit(
         "bee.deleted",
@@ -3840,7 +3855,7 @@ export class CoreStore {
       if (state === "stopped") this.pauseMultilineDeliveryBee(beeId);
       const turnTrigger = current.state === "idle" && state === "running"
         ? this.applyTurnStartTrigger(beeId, current, opts.turnOpener, at)
-        : current.state === "running" && state === "idle" ? this.applyTurnEndTrigger(beeId, generation, at, opts.endedQuiet, opts.stop) : null;
+        : current.state === "running" && (state === "idle" || (state === "stopped" && opts.stop !== undefined)) ? this.applyTurnEndTrigger(beeId, generation, at, opts.endedQuiet, opts.stop) : null;
       const runtime = this.currentRuntime(beeId);
       const exitDetail = state === "stopped" && opts.exitCause === "stopped_by_system"
         ? this.systemStopReason(beeId, generation) ?? opts.exitDetail
@@ -5617,7 +5632,7 @@ export class CoreStore {
   send(
     beeId: string,
     body: string,
-    opts: { sender?: string; priority?: number; urgency?: Urgency; origin?: MailOrigin; senderKind?: SenderKind; humanChat?: HumanChatAdmission; automationKind?: AutomationKind; automationRef?: string; automationReference?: AutomationReference; replayHumanChatMessageId?: number; phone?: { origin: PhoneOriginRequest; key: string } } = {},
+    opts: { sender?: string; priority?: number; urgency?: Urgency; origin?: MailOrigin; senderKind?: SenderKind; humanChat?: HumanChatAdmission; automationKind?: AutomationKind; automationRef?: string; automationReference?: AutomationReference; replayHumanChatMessageId?: number; phone?: { origin: PhoneOriginRequest; key: string }; scheduleKey?: string } = {},
   ): SendResult {
     const urgency = opts.urgency ?? "next";
     if (opts.senderKind !== undefined && !(SENDER_KINDS as readonly string[]).includes(opts.senderKind)) throw new CoreError(`unknown sender kind: ${String(opts.senderKind)}`);
@@ -5679,6 +5694,9 @@ export class CoreStore {
       if (phoneInput) this.stmt("INSERT INTO phone_inputs(message_id, admission_id, input_json) VALUES(?, ?, ?)").run(message.id, phoneInput.envelope.admissionId, JSON.stringify(phoneInput));
       const enqueueSeq = this.audit("mail.enqueued", beeId, { message, origin });
       this.insertMailHistoryEnqueue(enqueueSeq, message, origin);
+      if (opts.scheduleKey && opts.senderKind === "automation") {
+        this.recordDarkWakeScheduleKey(beeId, message.id, opts.scheduleKey);
+      }
       // Human (and bee) interaction resets the consecutive-feed counter; the
       // supply loop's own sends are excluded by sender name.
       if (sender !== TASK_SUPPLY_SENDER_NAME) {
@@ -5794,6 +5812,20 @@ export class CoreStore {
   getMessage(messageId: number): MessageRow | null {
     const row = this.stmt("SELECT * FROM mailbox WHERE id = ?").get(messageId) as Row | undefined;
     return row ? this.mapPhoneMessage(row) : null;
+  }
+
+  getMessageSenderMeta(messageId: number): Pick<MessageRow, "id" | "beeId" | "sender" | "senderKind" | "humanChat" | "phoneInput"> | null {
+    const r = this.stmt("SELECT id, bee_id, sender, sender_kind, human_chat FROM mailbox WHERE id = ?").get(messageId) as Row | undefined;
+    if (!r) return null;
+    const phoneInput = this.phoneInput(messageId);
+    return {
+      id: Number(r.id),
+      beeId: r.bee_id as string,
+      sender: r.sender as string,
+      ...(r.sender_kind == null ? {} : { senderKind: r.sender_kind as SenderKind }),
+      ...(r.human_chat == null ? {} : { humanChat: JSON.parse(String(r.human_chat)) as HumanChatProvenance }),
+      ...(phoneInput ? { phoneInput } : {}),
+    };
   }
 
   /**
@@ -5979,6 +6011,7 @@ export class CoreStore {
     const intent = this.getDeliveryConfirmationIntent(message.id);
     this.deleteMailboxRowKeepingHistoryText(message);
     this.multilineUnsupportedActive.delete(message.id);
+    this.pruneDarkWakeScheduleKey(message.beeId, message.id);
     this.auditMailCanceled(message, "requested", at, intent ? { owner, confirmation: publicDeliveryConfirmation(intent) } : undefined);
   }
 
@@ -6075,6 +6108,7 @@ export class CoreStore {
       this.db
         .prepare("UPDATE mailbox SET delivered_at = ?, delivered_generation = ? WHERE id = ?")
         .run(at, generation, messageId);
+      this.pruneDarkWakeScheduleKey(message.beeId, messageId);
       const latestTrigger = this.getBee(message.beeId)?.lastTurnTrigger;
       const superseded = (this.humanFirstPolicy(message.beeId).enabled || this.mailBatchingPolicy(message.beeId).enabled) && intent && (latestTrigger?.generation === generation && ((latestTrigger.messageId !== messageId || latestTrigger.endedAt !== null) && latestTrigger.startedAt >= intent.since || latestTrigger.endedAt !== null && latestTrigger.endedAt >= intent.since) || this.listDeliveryConfirmationIntents(message.beeId).some(other => other.messageId !== messageId && other.generation === generation && other.wireLine !== null && (other.since > intent.since || other.since === intent.since && other.messageId > messageId)));
       const turnTrigger = source && currentMatches && !superseded ? this.applyDeliveryTurnTrigger(message.beeId, current!, messageId, source, at) : null;
@@ -7592,6 +7626,238 @@ export class CoreStore {
     this.agyAgentNames = new Set(names);
   }
 
+  setDarkWakeHoldProvider(fn: ((beeId: string) => BeeDarkWakeHold | null) | null): void {
+    this.darkWakeHoldForBee = fn;
+  }
+
+  private darkWakeScheduleMetaKey(beeId: string): string {
+    return `dark_wake_sched:${beeId}`;
+  }
+
+  private sleepRetryMetaKey(beeId: string): string {
+    return `sleep_retry:${beeId}`;
+  }
+
+  private readDarkWakeScheduleKeys(beeId: string): Record<string, string> {
+    const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(this.darkWakeScheduleMetaKey(beeId)) as Row | undefined;
+    if (!row) return {};
+    try {
+      const parsed = JSON.parse(String(row.value));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, string> : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private writeDarkWakeScheduleKeys(beeId: string, entries: Record<string, string>): void {
+    const key = this.darkWakeScheduleMetaKey(beeId);
+    if (Object.keys(entries).length === 0) {
+      this.stmt("DELETE FROM meta WHERE key = ?").run(key);
+      return;
+    }
+    this.stmt("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, JSON.stringify(entries));
+  }
+
+  private recordDarkWakeScheduleKey(beeId: string, messageId: number, scheduleKey: string): void {
+    const entries = this.readDarkWakeScheduleKeys(beeId);
+    entries[String(messageId)] = scheduleKey;
+    this.writeDarkWakeScheduleKeys(beeId, entries);
+  }
+
+  private pruneDarkWakeScheduleKey(beeId: string, messageId: number): void {
+    const entries = this.readDarkWakeScheduleKeys(beeId);
+    const idKey = String(messageId);
+    if (!(idKey in entries)) return;
+    delete entries[idKey];
+    this.writeDarkWakeScheduleKeys(beeId, entries);
+  }
+
+  private deleteDarkWakeAndSleepMeta(beeId: string): void {
+    this.stmt("DELETE FROM meta WHERE key IN (?, ?)").run(this.darkWakeScheduleMetaKey(beeId), this.sleepRetryMetaKey(beeId));
+  }
+
+  collapseDarkWakeSchedule(beeId: string, scheduleKey: string, newestMessageId: number, body: string): number[] {
+    return this.tx(() => {
+      const entries = this.readDarkWakeScheduleKeys(beeId);
+      const canceledIds: number[] = [];
+      const at = this.now();
+      for (const [idStr, key] of Object.entries(entries)) {
+        if (key !== scheduleKey) continue;
+        const id = Number(idStr);
+        if (!Number.isSafeInteger(id) || id === newestMessageId) continue;
+        const msg = this.getMessage(id);
+        if (!msg || msg.beeId !== beeId || msg.deliveredAt != null) {
+          delete entries[idStr];
+          continue;
+        }
+        if (msg.body !== body || msg.mailBatchId || this.getDeliveryConfirmationIntent(id)) continue;
+        this.removeOwnedMessage(msg, "dark_wake.collapse", at);
+        delete entries[idStr];
+        canceledIds.push(id);
+      }
+      this.writeDarkWakeScheduleKeys(beeId, entries);
+      if (canceledIds.length > 0) {
+        this.audit("mail.dark_wake.collapsed", beeId, { beeId, scheduleKey, keptMessageId: newestMessageId, canceledMessageIds: canceledIds });
+      }
+      return canceledIds;
+    });
+  }
+
+  collapseDarkWakeSchedulesForBee(beeId: string): number[] {
+    return this.tx(() => {
+      const entries = this.readDarkWakeScheduleKeys(beeId);
+      const byGroup = new Map<string, MessageRow[]>();
+      let dirty = false;
+      for (const [idStr, scheduleKey] of Object.entries(entries)) {
+        const id = Number(idStr);
+        const msg = Number.isSafeInteger(id) ? this.getMessage(id) : null;
+        if (!msg || msg.beeId !== beeId || msg.deliveredAt != null) {
+          delete entries[idStr];
+          dirty = true;
+          continue;
+        }
+        if (msg.mailBatchId || this.getDeliveryConfirmationIntent(id)) continue;
+        const groupKey = `${scheduleKey}\0${msg.body}`;
+        const list = byGroup.get(groupKey) ?? [];
+        list.push(msg);
+        byGroup.set(groupKey, list);
+      }
+      const canceledIds: number[] = [];
+      const at = this.now();
+      for (const list of byGroup.values()) {
+        if (list.length <= 1) continue;
+        list.sort((a, b) => a.id - b.id);
+        const kept = list[list.length - 1]!;
+        const dropped: number[] = [];
+        for (let i = 0; i < list.length - 1; i++) {
+          const older = list[i]!;
+          this.removeOwnedMessage(older, "dark_wake.collapse", at);
+          delete entries[String(older.id)];
+          dirty = true;
+          dropped.push(older.id);
+          canceledIds.push(older.id);
+        }
+        if (dropped.length > 0) {
+          this.audit("mail.dark_wake.collapsed", beeId, { beeId, scheduleKey: entries[String(kept.id)] ?? null, keptMessageId: kept.id, canceledMessageIds: dropped });
+        }
+      }
+      if (dirty) this.writeDarkWakeScheduleKeys(beeId, entries);
+      return canceledIds;
+    });
+  }
+
+  getSleepRetryState(beeId: string): SleepRetryState | null {
+    const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(this.sleepRetryMetaKey(beeId)) as Row | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(String(row.value)) as SleepRetryState;
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.attemptedIds)) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeSleepRetryState(beeId: string, state: SleepRetryState | null): void {
+    const key = this.sleepRetryMetaKey(beeId);
+    if (!state || (state.pending === null && state.attemptedIds.length === 0)) {
+      this.stmt("DELETE FROM meta WHERE key = ?").run(key);
+      return;
+    }
+    this.stmt("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, JSON.stringify(state));
+  }
+
+  canSleepRetry(beeId: string, messageIds: readonly number[]): boolean {
+    if (messageIds.length === 0) return false;
+    const state = this.getSleepRetryState(beeId);
+    if (!state) return true;
+    const attempted = new Set(state.attemptedIds);
+    return messageIds.every(id => !attempted.has(id));
+  }
+
+  queueSleepRetry(beeId: string, input: { sourceGeneration: number; messageIds: readonly number[]; threadFailed: boolean }): boolean {
+    return this.tx(() => {
+      const ids = [...new Set(input.messageIds)].sort((a, b) => a - b);
+      if (!this.canSleepRetry(beeId, ids)) return false;
+      const existing = this.getSleepRetryState(beeId);
+      if (existing?.pending) return false;
+      const attemptedIds = [...new Set([...(existing?.attemptedIds ?? []), ...ids])];
+      const next: SleepRetryState = {
+        pending: { sourceGeneration: input.sourceGeneration, messageIds: ids, createdAt: this.now(), threadFailed: input.threadFailed },
+        attemptedIds,
+      };
+      this.writeSleepRetryState(beeId, next);
+      this.audit("sleep.retry.queued", beeId, { beeId, sourceGeneration: input.sourceGeneration, messageIds: ids, threadFailed: input.threadFailed });
+      return true;
+    });
+  }
+
+  dispatchSleepRetry(beeId: string): { dispatched: boolean; retryMessageIds: number[] } {
+    return this.tx(() => {
+      const bee = this.getBee(beeId);
+      if (!bee || bee.lifecycle !== "active") {
+        this.writeSleepRetryState(beeId, null);
+        return { dispatched: false, retryMessageIds: [] };
+      }
+      const state = this.getSleepRetryState(beeId);
+      if (!state?.pending) return { dispatched: false, retryMessageIds: [] };
+      const pending = state.pending;
+      const originals = pending.messageIds.map(id => this.getMessage(id));
+      if (originals.length === 0 || originals.some(msg => !msg || msg.beeId !== beeId)) {
+        this.writeSleepRetryState(beeId, null);
+        return { dispatched: false, retryMessageIds: [] };
+      }
+      const retryMessageIds: number[] = [];
+      for (const msg of originals as MessageRow[]) {
+        const sent = this.send(beeId, msg.phoneInput?.originalContent ?? msg.body, {
+          sender: msg.sender,
+          urgency: msg.urgency,
+          priority: msg.priority,
+          origin: "mail.send",
+          ...(msg.senderKind === undefined ? {} : { senderKind: msg.senderKind }),
+          ...(msg.humanChat ? { replayHumanChatMessageId: msg.id } : {}),
+          ...this.replayAutomation(msg),
+          ...(msg.phoneInput ? { phone: { origin: forwardPhoneOrigin(msg.phoneInput, "forward"), key: `sleep-retry:${pending.sourceGeneration}:${msg.id}` } } : {}),
+        });
+        retryMessageIds.push(sent.message.id);
+      }
+      const attemptedIds = [...new Set([...state.attemptedIds, ...retryMessageIds])];
+      this.writeSleepRetryState(beeId, { pending: null, attemptedIds });
+      this.audit("sleep.retry.dispatched", beeId, { beeId, sourceGeneration: pending.sourceGeneration, originalMessageIds: pending.messageIds, retryMessageIds });
+      return { dispatched: true, retryMessageIds };
+    });
+  }
+
+  clearSleepRetryState(beeId: string): void {
+    this.tx(() => {
+      if (!this.getSleepRetryState(beeId)) return;
+      this.writeSleepRetryState(beeId, null);
+    });
+  }
+
+  listPendingSleepRetryBees(): string[] {
+    const rows = this.stmt("SELECT key, value FROM meta WHERE key LIKE 'sleep_retry:%'").all() as Row[];
+    const bees: string[] = [];
+    for (const row of rows) {
+      const key = String(row.key);
+      try {
+        const parsed = JSON.parse(String(row.value)) as SleepRetryState;
+        if (parsed?.pending) bees.push(key.slice("sleep_retry:".length));
+      } catch {
+      }
+    }
+    return bees;
+  }
+
+  listDarkWakeAndSleepMetaKeys(beeId?: string): string[] {
+    if (beeId !== undefined) {
+      const rows = this.stmt("SELECT key FROM meta WHERE key IN (?, ?) ORDER BY key").all(this.darkWakeScheduleMetaKey(beeId), this.sleepRetryMetaKey(beeId)) as Row[];
+      return rows.map(row => String(row.key));
+    }
+    const rows = this.stmt("SELECT key FROM meta WHERE key LIKE 'dark_wake_sched:%' OR key LIKE 'sleep_retry:%' ORDER BY key").all() as Row[];
+    return rows.map(row => String(row.key));
+  }
+
   liveQuotaRecoveries(beeId?: string): QuotaRecoveryRow[] {
     return (this.stmt("SELECT recovery.payload FROM quota_recoveries AS recovery WHERE recovery.state IN ('waiting','rotating') AND (? IS NULL OR recovery.bee_id = ?) AND NOT EXISTS (SELECT 1 FROM runtimes WHERE bee_id = recovery.bee_id AND generation >= json_extract(recovery.payload, '$.sourceGeneration') AND exit_cause = 'stopped_by_user')").all(beeId ?? null, beeId ?? null) as Row[])
       .map(row => ({ trigger: "provider_limit", ...JSON.parse(String(row.payload)) }) as QuotaRecoveryRow);
@@ -7606,7 +7872,7 @@ export class CoreStore {
       bee,
       runtime,
       flags.map((f) => f.flag),
-      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)), heldTurn: bee ? this.heldRateLimitedTurn(beeId) : null, accountPin: bee ? this.accountPinOf(bee) : null, agyAgent: bee ? this.agyAgentNames.has(bee.agent) : false },
+      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), darkWakeHold: bee ? (this.darkWakeHoldForBee?.(beeId) ?? null) : null, deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)), heldTurn: bee ? this.heldRateLimitedTurn(beeId) : null, accountPin: bee ? this.accountPinOf(bee) : null, agyAgent: bee ? this.agyAgentNames.has(bee.agent) : false },
     );
   }
 
@@ -7761,7 +8027,7 @@ export class CoreStore {
       return {
         bee,
         runtime,
-        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []), heldTurn: heldRateLimitedTurnOf(bee, runtime, recoveriesByBee.get(bee.id) ?? []), accountPin: this.accountPinOf(bee, pins), agyAgent: this.agyAgentNames.has(bee.agent) }),
+        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), darkWakeHold: this.darkWakeHoldForBee?.(bee.id) ?? null, threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []), heldTurn: heldRateLimitedTurnOf(bee, runtime, recoveriesByBee.get(bee.id) ?? []), accountPin: this.accountPinOf(bee, pins), agyAgent: this.agyAgentNames.has(bee.agent) }),
         move: move ? toBeeMoveView(mapBeeMove(move)) : null,
         cell: bee.cellId ? (cellsById.get(bee.cellId) ?? null) : null,
         handoff: handoff ? toBeeHandoffView(handoff) : null,

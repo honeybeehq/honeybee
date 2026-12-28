@@ -340,6 +340,7 @@ export function codexAdapter(opts: CodexAdapterOptions): HarnessAdapter {
   return {
     harness: "codex",
     agentOutput: codexAgentOutput,
+    turnActivity: codexTurnActivity,
     // Codex has a native active-turn accept point: turn/steer with the exact
     // turn id reported by turn/started.
     acceptsMidTurn: true,
@@ -1246,4 +1247,20 @@ function codexAgentOutput(line: string): boolean {
   return line.includes('"item/agentMessage/delta"')
     || line.includes('"item/reasoning/')
     || (line.includes('"item/started"') && !line.includes('"userMessage"'));
+}
+
+function codexTurnActivity(line: string, rootThreadId: string | null): boolean {
+  const msg = parseJsonLine(line);
+  if (!msg || typeof msg.method !== "string") return false;
+  const params = asObject(msg.params) ?? {};
+  const threadId = typeof params.threadId === "string" && params.threadId.length > 0 ? params.threadId : undefined;
+  if (threadId && rootThreadId && threadId !== rootThreadId) return false;
+  if (msg.method === "item/started" || msg.method === "item/completed") {
+    const itemType = asObject(params.item)?.type;
+    return typeof itemType === "string" && itemType !== "userMessage";
+  }
+  return msg.method === "item/agentMessage/delta"
+    || msg.method === "item/commandExecution/outputDelta"
+    || msg.method === "item/fileChange/outputDelta"
+    || msg.method.startsWith("item/reasoning/");
 }

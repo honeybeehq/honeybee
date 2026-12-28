@@ -1181,8 +1181,16 @@ export interface BeeTurnStop {
   recoveryId: string | null;
 }
 
+export interface BeeDarkWakeHold {
+  code: "mac_dark_wake";
+  message: string;
+  since: number;
+  heldMessageIds: number[];
+}
+
 export interface BeeView extends Partial<HumanOutputFacts> {
   deliveryConfirmations?: DeliveryConfirmation[];
+  darkWakeHold?: BeeDarkWakeHold;
   threadWriterLock?: ThreadWriterLockState;
   turnStop?: BeeTurnStop;
   accountPin?: BeeAccountPin;

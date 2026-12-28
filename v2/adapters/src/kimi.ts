@@ -1,5 +1,5 @@
 /** Kimi Code ACP. Pure protocol translation; session IDs come only from Kimi. */
-import { asObject, bootedToIdle, isAuthNeededMessage, isResourceBlockedMessage, parseJsonLine, successfulTurnClears, type AdapterSignal, type HarnessAdapter } from "./types.ts";
+import { asObject, bootedToIdle, isAuthNeededMessage, isConnectionLossMessage, isResourceBlockedMessage, parseJsonLine, successfulTurnClears, type AdapterSignal, type HarnessAdapter } from "./types.ts";
 import { createGrokProjector, isGrokCheckpointState, type GrokCheckpointState, type GrokMcpServerStdio } from "./grok.ts";
 import { projectorCheckpoint, type TranscriptFamily, type TranscriptProjector } from "./transcript.ts";
 
@@ -84,7 +84,11 @@ export function kimiAdapter(opts: KimiAdapterOptions): HarnessAdapter {
       if (!prompt && !startup) return [];
       if ("error" in row) {
         const message = String(asObject(row.error)?.message ?? "Kimi ACP request failed");
-        return [...failure(message, startup), ...(prompt ? [{ kind: "turn_ended" } satisfies AdapterSignal] : [])];
+        const flags = failure(message, startup);
+        const stop = prompt && flags.length === 0 && isConnectionLossMessage(message)
+          ? { reason: "provider_error" as const, stopReason: "connection_lost", detail: message.slice(0, 500) }
+          : undefined;
+        return [...flags, ...(prompt ? [{ kind: "turn_ended", ...(stop ? { stop } : {}) } satisfies AdapterSignal] : [])];
       }
       if (!("result" in row)) return [];
       if (prompt) return [...successfulTurnClears(), { kind: "turn_ended" }];
