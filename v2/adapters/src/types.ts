@@ -46,7 +46,7 @@ export type AdapterSignal =
    * threads on the root bee's stream.
    */
   | { kind: "turn_started"; turnId?: string; threadId?: string }
-  | { kind: "turn_ended"; threadId?: string; stop?: TurnStop; threadFailed?: boolean }
+  | { kind: "turn_ended"; threadId?: string; stop?: TurnStop; threadFailed?: boolean; errorDetail?: string }
   | { kind: "thread_error"; threadId?: string; detail: string; fatal: boolean; stopReason?: string }
   /**
    * The provider served real work inside the current turn (model output, a
@@ -282,56 +282,6 @@ export function isResourceBlockedMessage(message: string): boolean {
   if (m.includes("overloaded")) return true;
   if (m.includes("quota") && (m.includes("exceeded") || m.includes("exhausted"))) return true;
   return false;
-}
-
-export function isConnectionLossMessage(message: string): boolean {
-  const m = message.toLowerCase();
-  if (!m) return false;
-  if (isAuthNeededMessage(message) || isResourceBlockedMessage(message)) return false;
-  if (
-    m.includes("bad request")
-    || m.includes("invalid_request")
-    || m.includes("invalid request")
-    || m.includes("400")
-    || m.includes("403")
-    || m.includes("refusal")
-  ) {
-    return false;
-  }
-  return (
-    m.includes("workspace routing discovery failed")
-    || m.includes("reconnecting")
-    || m.includes("connection")
-    || m.includes("network")
-    || m.includes("econnreset")
-    || m.includes("econnrefused")
-    || m.includes("econn")
-    || m.includes("etimedout")
-    || m.includes("enotfound")
-    || m.includes("enetdown")
-    || m.includes("enetunreach")
-    || m.includes("ehostunreach")
-    || m.includes("epipe")
-    || m.includes("socket hang up")
-    || m.includes("socket closed")
-    || m.includes("stream disconnected")
-    || m.includes("stream closed")
-    || m.includes("transport")
-    || m.includes("fetch failed")
-    || m.includes("broken pipe")
-    || m.includes("unexpected eof")
-    || m.includes("unexpected end of file")
-    || m.includes("timed out")
-    || m.includes("timeout")
-    || m.includes("dns")
-    || m.includes("error sending request")
-    || m.includes("failed to lookup")
-    || m.includes("reset by peer")
-    || m.includes("disconnected")
-    || m.includes("channel closed")
-    || m.includes("offline")
-    || m.includes("unreachable")
-  );
 }
 
 /** Convert a UNIX-seconds epoch to an ISO hint, or undefined if unusable. */

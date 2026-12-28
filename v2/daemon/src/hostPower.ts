@@ -16,9 +16,11 @@ export const DARK_WAKE_STUCK_RELEASE_MS = 10 * 60_000;
 export const DARK_WAKE_HOLD_CODE = "mac_dark_wake" as const;
 export const DARK_WAKE_HOLD_MESSAGE = "Waiting for full wake (Mac is sleeping on battery)" as const;
 export const SLEEP_INTERRUPTED_MESSAGE = "Stopped because the Mac went to sleep" as const;
+export const SLEEP_RETRY_PENDING_MESSAGE = "Interrupted by Mac sleep; will retry after full wake" as const;
+export const SLEEP_GROWTH_MIN_MS = 1_000;
 
 interface NativePowerBridge {
-  hostPower?: () => unknown;
+  hostPower?: (clockOnly?: boolean) => unknown;
 }
 
 let cachedBridge: NativePowerBridge | null | undefined;
@@ -61,7 +63,18 @@ export function readNativeHostPower(): HostPowerReading | null {
   const bridge = loadNativePowerBridge();
   if (!bridge?.hostPower) return null;
   try {
-    return decodeHostPowerReading(bridge.hostPower());
+    return decodeHostPowerReading(bridge.hostPower(false));
+  } catch {
+    return null;
+  }
+}
+
+export function readNativeHostAsleepMs(): number | null {
+  if (process.platform !== "darwin") return null;
+  const bridge = loadNativePowerBridge();
+  if (!bridge?.hostPower) return null;
+  try {
+    return decodeHostPowerReading(bridge.hostPower(true))?.asleepMs ?? null;
   } catch {
     return null;
   }
@@ -138,6 +151,7 @@ export function scheduleCollapseKeyOf(idempotencyKey: string | undefined): strin
 export interface HostPowerMonitorOptions {
   platform?: NodeJS.Platform;
   read?: () => HostPowerReading | null;
+  readAsleepMs?: () => number | null;
   now?: () => number;
   recheckMs?: number;
   stuckReleaseMs?: number;
@@ -147,6 +161,7 @@ export interface HostPowerMonitorOptions {
 export class HostPowerMonitor {
   private readonly enabled: boolean;
   private readonly readFn: () => HostPowerReading | null;
+  private readonly readAsleepFn: () => number | null;
   private readonly now: () => number;
   private readonly recheckMs: number;
   private readonly stuckReleaseMs: number;
@@ -159,11 +174,13 @@ export class HostPowerMonitor {
   private stuckReleased = false;
   private stepEpoch = -1;
   private stepHoldDecision: boolean | null = null;
+  private stepAsleepMs: number | null | undefined = undefined;
 
   constructor(opts: HostPowerMonitorOptions = {}) {
     const platform = opts.platform ?? process.platform;
-    this.enabled = platform === "darwin" || opts.read !== undefined;
+    this.enabled = platform === "darwin" || opts.read !== undefined || opts.readAsleepMs !== undefined;
     this.readFn = opts.read ?? readNativeHostPower;
+    this.readAsleepFn = opts.readAsleepMs ?? (opts.read ? () => decodeHostPowerReading(opts.read!())?.asleepMs ?? null : readNativeHostAsleepMs);
     this.now = opts.now ?? Date.now;
     this.recheckMs = opts.recheckMs ?? DARK_WAKE_RECHECK_MS;
     this.stuckReleaseMs = opts.stuckReleaseMs ?? DARK_WAKE_STUCK_RELEASE_MS;
@@ -194,6 +211,7 @@ export class HostPowerMonitor {
   beginStep(epoch: number): void {
     this.stepEpoch = epoch;
     this.stepHoldDecision = null;
+    this.stepAsleepMs = undefined;
   }
 
   clearHoldIfIdle(): void {
@@ -213,15 +231,32 @@ export class HostPowerMonitor {
     }
   }
 
-  readAsleepMs(): number | null {
-    const reading = this.safeRead();
-    if (!reading || reading.asleepMs === null) return null;
-    if (this.lastAsleepMs !== null && reading.asleepMs > this.lastAsleepMs) {
-      this.lastAsleepMs = reading.asleepMs;
+  private safeReadAsleepMs(): number | null {
+    if (!this.enabled) return null;
+    try {
+      const v = this.readAsleepFn();
+      return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
+  readAsleepMs(epoch = this.stepEpoch): number | null {
+    if (!this.enabled) return null;
+    if (epoch >= 0 && this.stepEpoch === epoch && this.stepAsleepMs !== undefined) {
+      return this.stepAsleepMs;
+    }
+    const asleepMs = this.safeReadAsleepMs();
+    if (epoch >= 0) {
+      this.stepEpoch = epoch;
+      this.stepAsleepMs = asleepMs;
+    }
+    if (asleepMs !== null && this.lastAsleepMs !== null && asleepMs - this.lastAsleepMs >= SLEEP_GROWTH_MIN_MS) {
+      this.lastAsleepMs = asleepMs;
       this.lastAsleepGrowthAt = this.now();
       this.stuckReleased = false;
     }
-    return reading.asleepMs;
+    return asleepMs;
   }
 
   shouldHoldAutomatedStart(epoch = this.stepEpoch): boolean {
@@ -236,6 +271,9 @@ export class HostPowerMonitor {
       return true;
     }
     const reading = this.safeRead();
+    if (epoch >= 0 && reading) {
+      this.stepAsleepMs = reading.asleepMs;
+    }
     const decision = this.evaluate(reading, now);
     this.stepEpoch = epoch;
     this.stepHoldDecision = decision;
@@ -245,7 +283,7 @@ export class HostPowerMonitor {
   private evaluate(reading: HostPowerReading | null, now: number): boolean {
     const asleepMs = reading?.asleepMs ?? null;
     if (asleepMs !== null) {
-      if (this.lastAsleepMs !== null && asleepMs > this.lastAsleepMs) {
+      if (this.lastAsleepMs !== null && asleepMs - this.lastAsleepMs >= SLEEP_GROWTH_MIN_MS) {
         this.lastAsleepMs = asleepMs;
         this.lastAsleepGrowthAt = now;
         this.stuckReleased = false;

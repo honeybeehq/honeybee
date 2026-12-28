@@ -29,7 +29,6 @@ import { claudeQuotaBoundary, quotaSourceId } from "./quota.ts";
 import {
   bootedToIdle,
   isAuthNeededMessage,
-  isConnectionLossMessage,
   isResourceBlockedMessage,
   isoFromEpochSeconds,
   parseJsonLine,
@@ -84,10 +83,8 @@ function resultSignals(msg: Record<string, unknown>): AdapterSignal[] {
     } else if (isResourceBlockedMessage(message)) {
       signals.push({ kind: "flag", flag: "resource_blocked", action: "set", detail: message.slice(0, 500) });
       signals.push({ kind: "turn_ended" });
-    } else if (isConnectionLossMessage(message)) {
-      signals.push({ kind: "turn_ended", stop: { reason: "provider_error", stopReason: "connection_lost", detail: message.slice(0, 500) } });
     } else {
-      signals.push({ kind: "turn_ended" });
+      signals.push({ kind: "turn_ended", errorDetail: message.slice(0, 500) });
     }
     return signals;
   }

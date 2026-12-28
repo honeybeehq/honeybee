@@ -852,6 +852,7 @@ export interface HiveDaemonDeps {
   startFloorSampleMs?: number;
   startFloorBelowSampleMs?: number;
   readHostPower?: () => HostPowerReading | null;
+  readHostAsleepMs?: () => number | null;
   hostPowerPlatform?: NodeJS.Platform;
   darkWakeRecheckMs?: number;
   darkWakeStuckReleaseMs?: number;
@@ -1491,6 +1492,7 @@ export class HiveDaemon {
     this.hostPower = new HostPowerMonitor({
       ...(this.deps.hostPowerPlatform !== undefined ? { platform: this.deps.hostPowerPlatform } : {}),
       ...(this.deps.readHostPower !== undefined ? { read: this.deps.readHostPower } : {}),
+      ...(this.deps.readHostAsleepMs !== undefined ? { readAsleepMs: this.deps.readHostAsleepMs } : {}),
       ...(this.deps.darkWakeRecheckMs !== undefined ? { recheckMs: this.deps.darkWakeRecheckMs } : {}),
       ...(this.deps.darkWakeStuckReleaseMs !== undefined ? { stuckReleaseMs: this.deps.darkWakeStuckReleaseMs } : {}),
       now: nowFn,
@@ -7659,13 +7661,13 @@ export class HiveDaemon {
     if (humanChat) senderKind = "human";
     if (this.phoneOriginOf(params)) { sender = `remote:${this.phoneOriginOf(params)!.issuerNodeId}/phone`; senderKind = undefined; }
     const idempotencyKey = this.idempotencyKeyOf(params);
-    const scheduleKey = senderKind === "automation" ? scheduleCollapseKeyOf(idempotencyKey ?? undefined) : null;
+    const scheduleKey = this.hostPower?.isEnabled && senderKind === "automation" ? scheduleCollapseKeyOf(idempotencyKey ?? undefined) : null;
     const res = store.send(beeId, body, { sender, urgency, ...(params.automationKind !== undefined ? { automationKind: params.automationKind as AutomationKind, ...(typeof params.automationRef === "string" ? { automationRef: params.automationRef } : {}) } : {}), ...((params as Record<PropertyKey,unknown>)[AUTOMATION_REFERENCE] ? {automationReference:(params as Record<PropertyKey,unknown>)[AUTOMATION_REFERENCE] as import("../../core/src/types.ts").AutomationReference} : {}), ...(humanChat ? { humanChat } : {}), ...(senderKind ? { senderKind } : {}), ...(scheduleKey ? { scheduleKey } : {}), ...this.phoneSendOptions(params) });
     if (scheduleKey && this.core?.isDarkWakeHeldOrActive(beeId)) {
       store.collapseDarkWakeSchedule(beeId, scheduleKey, res.message.id, res.message.body);
     }
     const isHumanSend = Boolean(humanChat) || Boolean(this.phoneOriginOf(params)) || (senderKind !== "automation" && params.automationKind === undefined && !isPeerSender(sender, (id) => store.getBee(id) != null) && (sender === "operator" || sender.startsWith("human:")));
-    if (isHumanSend && store.getSleepRetryState(beeId)?.pending) {
+    if (isHumanSend && store.hasPendingSleepRetry(beeId)) {
       store.clearSleepRetryState(beeId);
     }
     this.forwardIfMailboxOnly(beeId, res.message);

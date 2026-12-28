@@ -94,7 +94,9 @@ import {
   DARK_WAKE_HOLD_CODE,
   DARK_WAKE_HOLD_MESSAGE,
   HostPowerMonitor,
+  SLEEP_GROWTH_MIN_MS,
   SLEEP_INTERRUPTED_MESSAGE,
+  SLEEP_RETRY_PENDING_MESSAGE,
   isConnectionLossError,
 } from "./hostPower.ts";
 import { MultilineFallback, type MultilineFallbackOptions } from "./multilineFallback.ts";
@@ -620,6 +622,7 @@ export class DaemonCore {
   }
 
   private recheckDarkWakeHolds(scope: Set<string> | null, now: number): void {
+    if (!this.hostPower.isEnabled) return;
     const pendingRetries = this.store.listPendingSleepRetryBees();
     if (this.darkWakeHeldBees.size === 0 && pendingRetries.length === 0) return;
     const delay = this.hostPower.recheckDelayMs();
@@ -641,6 +644,7 @@ export class DaemonCore {
   }
 
   private reconcileSleepRetries(): void {
+    if (!this.hostPower.isEnabled) return;
     const pendingBees = this.store.listPendingSleepRetryBees();
     if (pendingBees.length === 0) return;
     for (const beeId of pendingBees) {
@@ -657,8 +661,10 @@ export class DaemonCore {
         continue;
       }
       if (this.hostPower.shouldHoldAutomatedStart(this.stepSeq)) {
+        this.noteDarkWakeHold(beeId, pending.messageIds);
         continue;
       }
+      this.releaseDarkWakeHold(beeId);
       const res = this.store.dispatchSleepRetry(beeId);
       if (res.dispatched) {
         this.log(`sleep.retry.dispatched bee=${beeId} gen=${pending.sourceGeneration} msgs=${res.retryMessageIds.join(",")}`);
@@ -669,11 +675,19 @@ export class DaemonCore {
   }
 
   private syncDarkWakeHolds(now: number): void {
+    if (!this.hostPower.isEnabled) return;
     for (const beeId of [...this.darkWakeHeldBees.keys()]) {
       const bee = this.store.getBee(beeId);
       if (!bee || bee.lifecycle !== "active") {
         this.darkWakeHeldBees.delete(beeId);
         continue;
+      }
+      if (this.store.hasPendingSleepRetry(beeId)) {
+        const pending = this.store.getSleepRetryState(beeId)?.pending;
+        if (pending && pending.messageIds.length > 0) {
+          this.darkWakeHeldBees.get(beeId)!.messageIds = [...pending.messageIds];
+          continue;
+        }
       }
       const pendingAuto = this.store.undeliveredMessages(beeId).filter(m => this.isAutomatedMessage(m)).map(m => m.id);
       if (pendingAuto.length === 0) {
@@ -695,13 +709,13 @@ export class DaemonCore {
     if (!this.hostPower.isEnabled) return;
     const existing = this.turnAsleepMs.get(beeId);
     if (existing && existing.generation === generation) return;
-    const asleep = this.hostPower.readAsleepMs();
+    const asleep = this.hostPower.readAsleepMs(this.stepSeq);
     this.turnAsleepMs.set(beeId, { generation, startedAt: asleep, lastActivityAt: asleep });
   }
 
   private recordTurnActivityAsleep(beeId: string, generation: number): void {
     if (!this.hostPower.isEnabled) return;
-    const asleep = this.hostPower.readAsleepMs();
+    const asleep = this.hostPower.readAsleepMs(this.stepSeq);
     const existing = this.turnAsleepMs.get(beeId);
     if (existing && existing.generation === generation) {
       existing.lastActivityAt = asleep;
@@ -716,12 +730,13 @@ export class DaemonCore {
     if (!track || track.generation !== generation) return false;
     const baseline = track.lastActivityAt ?? track.startedAt;
     if (baseline === null) return false;
-    const current = this.hostPower.readAsleepMs();
-    return current !== null && current > baseline;
+    const current = this.hostPower.readAsleepMs(this.stepSeq);
+    return current !== null && current - baseline >= SLEEP_GROWTH_MIN_MS;
   }
 
   private darkWakeBlockedRuntimeStartBeeIds(): Set<string> {
     const blocked = new Set<string>();
+    if (!this.hostPower.isEnabled) return blocked;
     const due = this.store.listDueRuntimeStartCommands();
     for (const cmd of due) {
       if (cmd.verb !== "send_wake" && !isSystemRevive(cmd)) continue;
@@ -1090,13 +1105,26 @@ export class DaemonCore {
       return;
     }
     if (target === "stopped") {
-      const sleptOnCrash = obs.exitCause === "crashed" && rt.state === "running" && rt.bootEvidence === "real" && obs.detail !== undefined && isConnectionLossError(obs.detail) && this.sleptSinceLastActivity(obs.beeId, obs.generation);
+      const sleptOnCrash = obs.exitCause === "crashed" && rt.state === "running" && rt.bootEvidence === "real" && obs.detail !== undefined && this.sleptSinceLastActivity(obs.beeId, obs.generation) && isConnectionLossError(obs.detail);
       this.turnAsleepMs.delete(obs.beeId);
       const countable = rt.state === "booting" || rt.bootEvidence === "synthetic";
       const failuresBefore = countable ? (this.store.getBee(obs.beeId)?.spawnFailures ?? 0) : null;
       let bootRetryNeeded = false;
+      let crashRetryQueued = false;
+      if (sleptOnCrash) {
+        const bee = this.store.getBee(obs.beeId);
+        const sleepTurn = obs.sleepTurn;
+        const canRetry = bee != null && this.isCodexAgent(bee.agent) && sleepTurn !== undefined && sleepTurn.observedFromStart && !sleepTurn.workObserved && sleepTurn.messageIds.length > 0 && this.store.canSleepRetry(obs.beeId, sleepTurn.messageIds);
+        if (canRetry) {
+          crashRetryQueued = this.store.queueSleepRetry(obs.beeId, { sourceGeneration: obs.generation, messageIds: sleepTurn.messageIds, threadFailed: false });
+        } else {
+          this.store.clearSleepRetryState(obs.beeId);
+        }
+      }
       const crashSleepStop = sleptOnCrash
-        ? { reason: "sleep_interrupted" as const, stopReason: "sleep", detail: `${SLEEP_INTERRUPTED_MESSAGE}: ${obs.detail}`.slice(0, 500) }
+        ? crashRetryQueued
+          ? { reason: "sleep_interrupted" as const, stopReason: "sleep_retry_pending", detail: SLEEP_RETRY_PENDING_MESSAGE }
+          : { reason: "sleep_interrupted" as const, stopReason: "sleep", detail: `${SLEEP_INTERRUPTED_MESSAGE}: ${obs.detail}`.slice(0, 500) }
         : undefined;
       this.store.updateRuntimeState(obs.beeId, obs.generation, "stopped", {
         exitCause: obs.exitCause ?? "crashed",
@@ -1104,16 +1132,6 @@ export class DaemonCore {
         ...(obs.retryable === false ? { exhaustSpawnBudget: true } : {}),
         ...(crashSleepStop ? { stop: crashSleepStop } : {}),
       });
-      if (sleptOnCrash) {
-        const bee = this.store.getBee(obs.beeId);
-        const sleepTurn = obs.sleepTurn;
-        const canRetry = bee != null && this.isCodexAgent(bee.agent) && sleepTurn !== undefined && sleepTurn.observedFromStart && !sleepTurn.workObserved && sleepTurn.messageIds.length > 0 && this.store.canSleepRetry(obs.beeId, sleepTurn.messageIds);
-        if (canRetry) {
-          this.store.queueSleepRetry(obs.beeId, { sourceGeneration: obs.generation, messageIds: sleepTurn.messageIds, threadFailed: false });
-        } else {
-          this.store.clearSleepRetryState(obs.beeId);
-        }
-      }
       this.log(
         `obs.exited bee=${obs.beeId} gen=${obs.generation} cause=${obs.exitCause}${obs.detail ? ` detail=${obs.detail}` : ""}`,
       );
@@ -1156,31 +1174,37 @@ export class DaemonCore {
       if (obs.kind === "turn_started") {
         this.recordTurnStartAsleep(obs.beeId, obs.generation);
       } else if (obs.kind === "turn_ended" && obs.synthetic !== true) {
-        if (effectiveStop) {
+        const candidateDetail = effectiveStop?.detail ?? obs.errorDetail;
+        if (candidateDetail !== undefined) {
           const slept = this.sleptSinceLastActivity(obs.beeId, obs.generation);
           this.turnAsleepMs.delete(obs.beeId);
-          if (slept && isConnectionLossError(effectiveStop.detail)) {
+          if (slept && isConnectionLossError(candidateDetail)) {
             const bee = this.store.getBee(obs.beeId);
             const sleepTurn = obs.sleepTurn;
             const retryEligible = bee != null && this.isCodexAgent(bee.agent) && sleepTurn !== undefined && sleepTurn.observedFromStart && !sleepTurn.workObserved && sleepTurn.messageIds.length > 0 && this.store.canSleepRetry(obs.beeId, sleepTurn.messageIds);
-            if (retryEligible) {
-              this.store.queueSleepRetry(obs.beeId, { sourceGeneration: obs.generation, messageIds: sleepTurn.messageIds, threadFailed: obs.threadFailed === true });
-            } else {
+            const retryQueued = retryEligible && this.store.queueSleepRetry(obs.beeId, { sourceGeneration: obs.generation, messageIds: sleepTurn.messageIds, threadFailed: obs.threadFailed === true });
+            if (!retryQueued) {
               this.store.clearSleepRetryState(obs.beeId);
             }
-            effectiveStop = {
-              reason: "sleep_interrupted",
-              stopReason: "sleep",
-              detail: `${SLEEP_INTERRUPTED_MESSAGE}: ${effectiveStop.detail}`.slice(0, 500),
-            };
-          } else if (!this.store.getSleepRetryState(obs.beeId)?.pending) {
+            effectiveStop = retryQueued
+              ? {
+                  reason: "sleep_interrupted",
+                  stopReason: "sleep_retry_pending",
+                  detail: SLEEP_RETRY_PENDING_MESSAGE,
+                }
+              : {
+                  reason: "sleep_interrupted",
+                  stopReason: "sleep",
+                  detail: `${SLEEP_INTERRUPTED_MESSAGE}: ${candidateDetail}`.slice(0, 500),
+                };
+          } else if (!this.store.hasPendingSleepRetry(obs.beeId)) {
             this.store.clearSleepRetryState(obs.beeId);
           }
         } else {
           const hadTurn = this.turnAsleepMs.get(obs.beeId)?.generation === obs.generation
             || this.store.getBee(obs.beeId)?.lastTurnTrigger?.generation === obs.generation;
           this.turnAsleepMs.delete(obs.beeId);
-          if (hadTurn && !this.store.getSleepRetryState(obs.beeId)?.pending) {
+          if (hadTurn && !this.store.hasPendingSleepRetry(obs.beeId)) {
             this.store.clearSleepRetryState(obs.beeId);
           }
         }
@@ -1622,10 +1646,10 @@ export class DaemonCore {
   // -------------------------------------------------------------------------
 
   private executeCommands(): void {
+    const darkWakeBlocked = this.hostPower.isEnabled ? this.darkWakeBlockedRuntimeStartBeeIds() : null;
     for (let i = 0; i < this.policy.commandsPerStep; i++) {
-      const darkWakeBlocked = this.darkWakeBlockedRuntimeStartBeeIds();
       const baseBlocked = this.blockedRuntimeStartBeeIds();
-      const combinedBlocked = darkWakeBlocked.size === 0 ? baseBlocked : new Set([...baseBlocked, ...darkWakeBlocked]);
+      const combinedBlocked = !darkWakeBlocked || darkWakeBlocked.size === 0 ? baseBlocked : new Set([...baseBlocked, ...darkWakeBlocked]);
       const cmd = this.store.claimNextCommand({
         blockedRuntimeStartBeeIds: combinedBlocked,
         blockedIdentityBeeIds: new Set(this.unresolvedIdentity.keys()),

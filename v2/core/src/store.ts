@@ -1934,6 +1934,7 @@ export class CoreStore {
   private readonly asleepMailBatchMsForBee: ((bee: BeeRow) => number | null) | null;
   private readonly asleepMailBatchConfigured: () => boolean;
   private darkWakeHoldForBee: ((beeId: string) => BeeDarkWakeHold | null) | null = null;
+  private darkWakeMetaCache: { sched: Set<string>; sleepAll: Set<string>; sleepPending: Set<string> } | null = null;
   private readonly multilineUnsupportedActive = new Map<number, { beeId: string; generation: number }>();
   private readonly stmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
   private readonly pendingStartBoundAtCache = new Map<string, {generation: number; at: number | null}>();
@@ -2034,6 +2035,7 @@ export class CoreStore {
     ).run(String(this.now()));
     this.bootRequeueRunningCommands();
     if (rebuildQuestions) this.assertQuestionMigrationForeignKeys();
+    this.ensureDarkWakeMetaCache();
   }
 
   backup(sourceBuild: string): StoreBackupResult {
@@ -2189,6 +2191,7 @@ export class CoreStore {
       this.commitCallbacks = [];
       this.cachedAuditSeq = null;
       this.mailHistoryProjectionSeq = null;
+      this.darkWakeMetaCache = null;
       try { this.db.exec("ROLLBACK"); } catch { /* rollback after failed commit */ }
       throw err;
     } finally {
@@ -2219,6 +2222,7 @@ export class CoreStore {
       this.commitCallbacks = [];
       this.cachedAuditSeq = null;
       this.mailHistoryProjectionSeq = null;
+      this.darkWakeMetaCache = null;
       try {
         if (changesBefore !== null && this.totalChanges() !== changesBefore) this.onlineBackupRestarts += 1;
         this.db.exec("ROLLBACK");
@@ -7638,7 +7642,32 @@ export class CoreStore {
     return `sleep_retry:${beeId}`;
   }
 
+  private ensureDarkWakeMetaCache(): { sched: Set<string>; sleepAll: Set<string>; sleepPending: Set<string> } {
+    if (this.darkWakeMetaCache !== null) return this.darkWakeMetaCache;
+    const sched = new Set<string>();
+    const sleepAll = new Set<string>();
+    const sleepPending = new Set<string>();
+    const rows = this.stmt("SELECT key, value FROM meta WHERE key LIKE 'dark_wake_sched:%' OR key LIKE 'sleep_retry:%'").all() as Row[];
+    for (const row of rows) {
+      const key = String(row.key);
+      if (key.startsWith("dark_wake_sched:")) {
+        sched.add(key.slice("dark_wake_sched:".length));
+      } else if (key.startsWith("sleep_retry:")) {
+        const beeId = key.slice("sleep_retry:".length);
+        sleepAll.add(beeId);
+        try {
+          const parsed = JSON.parse(String(row.value)) as SleepRetryState;
+          if (parsed?.pending) sleepPending.add(beeId);
+        } catch {
+        }
+      }
+    }
+    this.darkWakeMetaCache = { sched, sleepAll, sleepPending };
+    return this.darkWakeMetaCache;
+  }
+
   private readDarkWakeScheduleKeys(beeId: string): Record<string, string> {
+    if (!this.ensureDarkWakeMetaCache().sched.has(beeId)) return {};
     const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(this.darkWakeScheduleMetaKey(beeId)) as Row | undefined;
     if (!row) return {};
     try {
@@ -7651,11 +7680,13 @@ export class CoreStore {
 
   private writeDarkWakeScheduleKeys(beeId: string, entries: Record<string, string>): void {
     const key = this.darkWakeScheduleMetaKey(beeId);
+    const cache = this.ensureDarkWakeMetaCache();
     if (Object.keys(entries).length === 0) {
-      this.stmt("DELETE FROM meta WHERE key = ?").run(key);
+      if (cache.sched.delete(beeId)) this.stmt("DELETE FROM meta WHERE key = ?").run(key);
       return;
     }
     this.stmt("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, JSON.stringify(entries));
+    cache.sched.add(beeId);
   }
 
   private recordDarkWakeScheduleKey(beeId: string, messageId: number, scheduleKey: string): void {
@@ -7665,6 +7696,7 @@ export class CoreStore {
   }
 
   private pruneDarkWakeScheduleKey(beeId: string, messageId: number): void {
+    if (!this.ensureDarkWakeMetaCache().sched.has(beeId)) return;
     const entries = this.readDarkWakeScheduleKeys(beeId);
     const idKey = String(messageId);
     if (!(idKey in entries)) return;
@@ -7673,6 +7705,11 @@ export class CoreStore {
   }
 
   private deleteDarkWakeAndSleepMeta(beeId: string): void {
+    const cache = this.ensureDarkWakeMetaCache();
+    const hadSched = cache.sched.delete(beeId);
+    const hadSleep = cache.sleepAll.delete(beeId);
+    cache.sleepPending.delete(beeId);
+    if (!hadSched && !hadSleep) return;
     this.stmt("DELETE FROM meta WHERE key IN (?, ?)").run(this.darkWakeScheduleMetaKey(beeId), this.sleepRetryMetaKey(beeId));
   }
 
@@ -7747,6 +7784,7 @@ export class CoreStore {
   }
 
   getSleepRetryState(beeId: string): SleepRetryState | null {
+    if (!this.ensureDarkWakeMetaCache().sleepAll.has(beeId)) return null;
     const row = this.stmt("SELECT value FROM meta WHERE key = ?").get(this.sleepRetryMetaKey(beeId)) as Row | undefined;
     if (!row) return null;
     try {
@@ -7760,11 +7798,16 @@ export class CoreStore {
 
   private writeSleepRetryState(beeId: string, state: SleepRetryState | null): void {
     const key = this.sleepRetryMetaKey(beeId);
+    const cache = this.ensureDarkWakeMetaCache();
     if (!state || (state.pending === null && state.attemptedIds.length === 0)) {
-      this.stmt("DELETE FROM meta WHERE key = ?").run(key);
+      cache.sleepPending.delete(beeId);
+      if (cache.sleepAll.delete(beeId)) this.stmt("DELETE FROM meta WHERE key = ?").run(key);
       return;
     }
     this.stmt("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, JSON.stringify(state));
+    cache.sleepAll.add(beeId);
+    if (state.pending) cache.sleepPending.add(beeId);
+    else cache.sleepPending.delete(beeId);
   }
 
   canSleepRetry(beeId: string, messageIds: readonly number[]): boolean {
@@ -7829,24 +7872,19 @@ export class CoreStore {
   }
 
   clearSleepRetryState(beeId: string): void {
+    if (!this.ensureDarkWakeMetaCache().sleepAll.has(beeId)) return;
     this.tx(() => {
       if (!this.getSleepRetryState(beeId)) return;
       this.writeSleepRetryState(beeId, null);
     });
   }
 
+  hasPendingSleepRetry(beeId: string): boolean {
+    return this.ensureDarkWakeMetaCache().sleepPending.has(beeId);
+  }
+
   listPendingSleepRetryBees(): string[] {
-    const rows = this.stmt("SELECT key, value FROM meta WHERE key LIKE 'sleep_retry:%'").all() as Row[];
-    const bees: string[] = [];
-    for (const row of rows) {
-      const key = String(row.key);
-      try {
-        const parsed = JSON.parse(String(row.value)) as SleepRetryState;
-        if (parsed?.pending) bees.push(key.slice("sleep_retry:".length));
-      } catch {
-      }
-    }
-    return bees;
+    return [...this.ensureDarkWakeMetaCache().sleepPending];
   }
 
   listDarkWakeAndSleepMetaKeys(beeId?: string): string[] {
@@ -7872,7 +7910,7 @@ export class CoreStore {
       bee,
       runtime,
       flags.map((f) => f.flag),
-      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), darkWakeHold: bee ? (this.darkWakeHoldForBee?.(beeId) ?? null) : null, deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)), heldTurn: bee ? this.heldRateLimitedTurn(beeId) : null, accountPin: bee ? this.accountPinOf(bee) : null, agyAgent: bee ? this.agyAgentNames.has(bee.agent) : false },
+      { ...opts, threadWriterLock: flags.map(threadWriterLockState).find(state => state !== null) ?? null, runtimeStartHeld: flags.some(row => row.flag === "resource_blocked" && row.detail.startsWith("runtime_start_held:")), darkWakeHold: bee ? (this.darkWakeHoldForBee?.(beeId) ?? null) : null, pendingSleepRetry: bee ? this.hasPendingSleepRetry(beeId) : false, deliveryConfirmations: this.deliveryConfirmations(beeId), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, this.liveQuotaRecoveries(beeId)), heldTurn: bee ? this.heldRateLimitedTurn(beeId) : null, accountPin: bee ? this.accountPinOf(bee) : null, agyAgent: bee ? this.agyAgentNames.has(bee.agent) : false },
     );
   }
 
@@ -8027,7 +8065,7 @@ export class CoreStore {
       return {
         bee,
         runtime,
-        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), darkWakeHold: this.darkWakeHoldForBee?.(bee.id) ?? null, threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []), heldTurn: heldRateLimitedTurnOf(bee, runtime, recoveriesByBee.get(bee.id) ?? []), accountPin: this.accountPinOf(bee, pins), agyAgent: this.agyAgentNames.has(bee.agent) }),
+        view: deriveBeeView(bee.id, bee, runtime, flagsByBee.get(bee.id) ?? [], { runtimeStartHeld: runtimeStartHeld.has(bee.id), darkWakeHold: this.darkWakeHoldForBee?.(bee.id) ?? null, pendingSleepRetry: this.hasPendingSleepRetry(bee.id), threadWriterLock: threadWriterLocks.get(bee.id) ?? null, deliveryConfirmations: confirmationsByBee.get(bee.id), automaticQuotaRecovery: automaticQuotaRecovery(bee, runtime, recoveriesByBee.get(bee.id) ?? []), heldTurn: heldRateLimitedTurnOf(bee, runtime, recoveriesByBee.get(bee.id) ?? []), accountPin: this.accountPinOf(bee, pins), agyAgent: this.agyAgentNames.has(bee.agent) }),
         move: move ? toBeeMoveView(mapBeeMove(move)) : null,
         cell: bee.cellId ? (cellsById.get(bee.cellId) ?? null) : null,
         handoff: handoff ? toBeeHandoffView(handoff) : null,

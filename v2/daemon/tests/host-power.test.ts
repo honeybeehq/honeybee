@@ -6,9 +6,11 @@ import {
   HOST_CAP_CPU,
   HOST_CAP_GRAPHICS,
   HostPowerMonitor,
+  SLEEP_GROWTH_MIN_MS,
   decodeHostPowerReading,
   isConnectionLossError,
   isDarkWakeOnBattery,
+  readNativeHostAsleepMs,
   readNativeHostPower,
   scheduleCollapseKeyOf,
   type HostPowerReading,
@@ -137,16 +139,78 @@ test("HostPowerMonitor caches per step, rechecks slowly while held, keeps holdin
   assert.equal(logs.some(line => line.includes("host_power.dark_wake.released reason=full_wake")), true);
 });
 
-test("native peercred addon reports valid hostPower on darwin and null on linux", () => {
+test("1 ms and sub-second asleepMs rounding jitter does not reset the 10-minute stuck-hold release timer", () => {
+  let now = 5_000_000;
+  let asleepMs = 10_000;
+  const logs: string[] = [];
+  const monitor = new HostPowerMonitor({
+    platform: "darwin",
+    now: () => now,
+    read: () => ({ capabilities: HOST_CAP_CPU | 0x08, onBattery: true, asleepMs }),
+    readAsleepMs: () => asleepMs,
+    log: (line) => logs.push(line),
+  });
+
+  monitor.beginStep(1);
+  assert.equal(monitor.shouldHoldAutomatedStart(1), true);
+
+  for (let i = 1; i <= 39; i++) {
+    now += DARK_WAKE_RECHECK_MS;
+    asleepMs = 10_000 + (i % 2 === 0 ? 1 : SLEEP_GROWTH_MIN_MS - 1);
+    monitor.beginStep(1 + i);
+    assert.equal(monitor.shouldHoldAutomatedStart(1 + i), true);
+  }
+
+  now += DARK_WAKE_RECHECK_MS;
+  asleepMs = 10_000 + 1;
+  monitor.beginStep(50);
+  assert.equal(monitor.shouldHoldAutomatedStart(50), false);
+  assert.equal(logs.some(line => line.includes("host_power.dark_wake.stuck_release")), true);
+});
+
+test("HostPowerMonitor.readAsleepMs uses clock-only reader and caches once per step", () => {
+  let fullCalls = 0;
+  let clockCalls = 0;
+  const monitor = new HostPowerMonitor({
+    platform: "darwin",
+    read: () => {
+      fullCalls += 1;
+      return { capabilities: HOST_CAP_CPU | HOST_CAP_GRAPHICS | 0x0c, onBattery: false, asleepMs: 4_000 };
+    },
+    readAsleepMs: () => {
+      clockCalls += 1;
+      return 4_000;
+    },
+  });
+
+  monitor.beginStep(1);
+  assert.equal(monitor.readAsleepMs(1), 4_000);
+  assert.equal(monitor.readAsleepMs(1), 4_000);
+  assert.equal(monitor.readAsleepMs(1), 4_000);
+  assert.equal(fullCalls, 0);
+  assert.equal(clockCalls, 1);
+
+  monitor.beginStep(2);
+  assert.equal(monitor.shouldHoldAutomatedStart(2), false);
+  assert.equal(monitor.readAsleepMs(2), 4_000);
+  assert.equal(fullCalls, 1);
+  assert.equal(clockCalls, 1);
+});
+
+test("native peercred addon reports valid hostPower and clock-only asleepMs on darwin and null on linux", () => {
   const reading = readNativeHostPower();
+  const clockOnly = readNativeHostAsleepMs();
   if (process.platform === "darwin") {
     assert.ok(reading !== null);
     assert.equal(typeof reading.capabilities, "number");
     assert.equal(typeof reading.onBattery, "boolean");
     assert.equal(typeof reading.asleepMs, "number");
     assert.ok(reading.asleepMs! >= 0);
+    assert.equal(typeof clockOnly, "number");
+    assert.ok(clockOnly! >= 0);
     assert.equal(isDarkWakeOnBattery(reading), false);
   } else {
     assert.equal(reading, null);
+    assert.equal(clockOnly, null);
   }
 });

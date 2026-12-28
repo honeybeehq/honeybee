@@ -4,9 +4,23 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HiveDaemon, loadNodeConfig, type HostPowerReading } from "../src/index.ts";
-import { HOST_CAP_CPU, HOST_CAP_GRAPHICS, DARK_WAKE_HOLD_CODE, DARK_WAKE_HOLD_MESSAGE, SLEEP_INTERRUPTED_MESSAGE } from "../src/hostPower.ts";
+import { DaemonCore } from "../src/loops.ts";
+import {
+  DARK_WAKE_HOLD_CODE,
+  DARK_WAKE_HOLD_MESSAGE,
+  HOST_CAP_CPU,
+  HOST_CAP_GRAPHICS,
+  HostPowerMonitor,
+  SLEEP_INTERRUPTED_MESSAGE,
+  SLEEP_RETRY_PENDING_MESSAGE,
+} from "../src/hostPower.ts";
+import { claudeAdapter } from "../../adapters/src/claude.ts";
+import { grokAdapter } from "../../adapters/src/grok.ts";
+import { kimiAdapter } from "../../adapters/src/kimi.ts";
+import { museAdapter } from "../../adapters/src/muse.ts";
+import type { DriverObservation, RuntimeDriver } from "../../harness/src/driver.ts";
 import { RpcClient } from "../../cli/src/client.ts";
-import type { CoreStore } from "../../core/src/store.ts";
+import { CoreStore } from "../../core/src/store.ts";
 import type { MailboxResult, SendRpcResult, SpawnResult, ViewResult } from "../src/protocol.ts";
 import { makeDaemonDir, sleep, waitFor } from "./helpers.ts";
 
@@ -341,8 +355,15 @@ test("codex sleep-interrupted turn with no output retries once after full wake a
   writeFileSync(failTrigger, "1");
 
   await waitFor(async () => (await client.request<ViewResult>("view", { beeId: bee.beeId })).runtime?.state === "stopped", "broken gen stops", 10_000);
-  await sleep(150);
-  assert.equal((await client.request<ViewResult>("view", { beeId: bee.beeId })).runtime?.generation, 1);
+  await waitFor(async () => (await client.request<ViewResult>("view", { beeId: bee.beeId })).view.darkWakeHold !== undefined, "pending retry darkWakeHold", 5_000);
+  const pendingView = await client.request<ViewResult>("view", { beeId: bee.beeId });
+  assert.equal(pendingView.runtime?.generation, 1);
+  assert.equal(pendingView.view.waitingForYou, false);
+  assert.equal(pendingView.view.turnStop?.reason, "sleep_interrupted");
+  assert.equal(pendingView.view.turnStop?.stopReason, "sleep_retry_pending");
+  assert.equal(pendingView.view.turnStop?.detail, SLEEP_RETRY_PENDING_MESSAGE);
+  assert.equal(pendingView.view.darkWakeHold?.code, DARK_WAKE_HOLD_CODE);
+  assert.equal(pendingView.view.darkWakeHold?.message, DARK_WAKE_HOLD_MESSAGE);
 
   reading = { capabilities: HOST_CAP_CPU | HOST_CAP_GRAPHICS | 0x0c, onBattery: true, asleepMs: 900_000 };
   fakeNow += 100;
@@ -383,6 +404,7 @@ test("codex sleep-interrupted turn with no output retries once after full wake a
   await sleep(150);
   assert.equal((await client.request<ViewResult>("view", { beeId: bee2.beeId })).runtime?.generation, 2);
   assert.equal(finalView.view.turnStop?.reason, "sleep_interrupted");
+  assert.equal(finalView.view.turnStop?.stopReason, "sleep");
   assert.equal(finalView.view.waitingForYou, true);
   assert.match(finalView.view.turnStop?.detail ?? "", new RegExp(SLEEP_INTERRUPTED_MESSAGE));
   assert.deepEqual(daemonStore(daemon).listDarkWakeAndSleepMetaKeys(bee2.beeId), []);
@@ -536,4 +558,235 @@ test("archiving and deleting sessions cleans up dark-wake schedule keys and slee
   await waitFor(async () => !(await client.request<ViewResult>("view", { beeId: delBee.beeId })).view.exists, "deleted", 10_000);
   assert.deepEqual(store.listDarkWakeAndSleepMetaKeys(delBee.beeId), []);
   assert.deepEqual(store.listDarkWakeAndSleepMetaKeys(), []);
+});
+
+test("claude, grok, kimi, and muse connection loss without sleep keeps main view on linux and awake darwin; reports sleep_interrupted only with >= 1s sleep", () => {
+  const cases = [
+    {
+      name: "claude",
+      signals: claudeAdapter.parseLine(JSON.stringify({ type: "result", subtype: "error", is_error: true, result: "API Error: Connection error (ECONNRESET)" })),
+    },
+    {
+      name: "grok",
+      signals: grokAdapter({ cwd: BASE_TMP }).parseLine(JSON.stringify({ jsonrpc: "2.0", id: 1001, error: { code: -32000, message: "stream disconnected before completion" } })),
+    },
+    {
+      name: "kimi",
+      signals: kimiAdapter({ cwd: BASE_TMP }).parseLine(JSON.stringify({ jsonrpc: "2.0", id: 1001, error: { code: -32000, message: "fetch failed: socket hang up" } })),
+    },
+    {
+      name: "muse",
+      signals: museAdapter({ cwd: BASE_TMP }).parseLine(JSON.stringify({ jsonrpc: "2.0", method: "turn/completed", params: { sessionId: "s-1", terminal: "failed", error: { message: "network error: ETIMEDOUT" } } })),
+    },
+  ];
+
+  for (const c of cases) {
+    const ended = c.signals.find(s => s.kind === "turn_ended");
+    assert.ok(ended && ended.kind === "turn_ended", `${c.name} emits turn_ended`);
+    assert.equal(ended.stop, undefined, `${c.name} never sets stop directly`);
+    assert.equal(typeof ended.errorDetail, "string", `${c.name} carries errorDetail hint`);
+
+    for (const scenario of [
+      { label: "linux-no-sleep", platform: "linux" as const, sleepDeltaMs: 0, expectSleep: false },
+      { label: "darwin-no-sleep", platform: "darwin" as const, sleepDeltaMs: 0, expectSleep: false },
+      { label: "darwin-1ms-jitter", platform: "darwin" as const, sleepDeltaMs: 1, expectSleep: false },
+      { label: "darwin-real-sleep", platform: "darwin" as const, sleepDeltaMs: 2_000, expectSleep: true },
+    ]) {
+      const dir = mkdtempSync(join(BASE_TMP, `hb-conn-${c.name}-${scenario.label}-`));
+      try {
+        const store = new CoreStore(join(dir, "hive.sqlite"));
+        let asleepMs = 5_000;
+        const hostPower = new HostPowerMonitor({
+          platform: scenario.platform,
+          ...(scenario.platform === "darwin" ? {
+            read: () => ({ capabilities: HOST_CAP_CPU | HOST_CAP_GRAPHICS | 0x0c, onBattery: false, asleepMs }),
+            readAsleepMs: () => asleepMs,
+          } : {}),
+        });
+        const obsQueue: DriverObservation[] = [];
+        const driver: RuntimeDriver = {
+          start() {},
+          stop() { return { hadProcess: false }; },
+          deliver() { return { accepted: true }; },
+          interrupt() { return { interrupted: false, reason: "idle" }; },
+          hasProcess() { return true; },
+          observe() { return obsQueue.splice(0); },
+          snapshotLive() { return []; },
+        };
+        const core = new DaemonCore({
+          store,
+          driver,
+          hostPower,
+          now: Date.now,
+          log: () => {},
+          policy: { bootHangTimeoutSteps: 60_000, commandsPerStep: 8, idleWindowSteps: null, i1DeadlineSteps: null },
+        });
+
+        const beeId = `${c.name}-bee`;
+        store.createBee({ id: beeId, name: beeId, agent: c.name, substrate: "hsr", cwd: dir });
+        store.updateRuntimeState(beeId, 1, "running", { pid: 1001, pidStartedAt: Date.now() });
+        store.updateRuntimeState(beeId, 1, "idle");
+        core.step();
+
+        obsQueue.push({ beeId, generation: 1, kind: "turn_started" });
+        core.step();
+        asleepMs += scenario.sleepDeltaMs;
+        obsQueue.push({ beeId, generation: 1, kind: "turn_ended", errorDetail: ended.errorDetail });
+        core.step();
+
+        const view = store.view(beeId, { readCursor: Date.now() + 10_000 });
+        if (scenario.expectSleep) {
+          assert.equal(view.turnStop?.reason, "sleep_interrupted", `${c.name} ${scenario.label}`);
+          assert.equal(view.turnStop?.stopReason, "sleep", `${c.name} ${scenario.label}`);
+          assert.equal(view.waitingForYou, true, `${c.name} ${scenario.label}`);
+          assert.match(view.turnStop?.detail ?? "", new RegExp(SLEEP_INTERRUPTED_MESSAGE));
+        } else {
+          assert.equal(view.turnStop, undefined, `${c.name} ${scenario.label} must have no turnStop`);
+          store.updateRuntimeState(beeId, 1, "stopped", { exitCause: "stopped_by_system" });
+          const stoppedView = store.view(beeId, { readCursor: Date.now() + 10_000 });
+          assert.equal(stoppedView.turnStop, undefined, `${c.name} ${scenario.label} stopped must have no turnStop`);
+          assert.equal(stoppedView.waitingForYou, false, `${c.name} ${scenario.label} stopped with read output must not need user`);
+        }
+        store.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }
+});
+
+test("1 ms asleepMs rounding jitter on codex connection loss is not treated as sleep and does not retry", { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(BASE_TMP, "hb-jitter-codex-"));
+  const failTrigger = join(root, "fail");
+  let reading: HostPowerReading = { capabilities: HOST_CAP_CPU | HOST_CAP_GRAPHICS | 0x0c, onBattery: true, asleepMs: 10_000 };
+  const rig = makeDaemonDir({
+    tickMs: 25,
+    agents: {
+      codex: {
+        command: process.execPath,
+        args: [SLEEP_CODEX],
+        adapter: "codex",
+        env: { SLEEP_CODEX_FAIL_TRIGGER: failTrigger },
+      },
+    },
+  });
+  const daemon = new HiveDaemon(loadNodeConfig(rig.dir), {
+    keychainReader: async () => null,
+    hostPowerPlatform: "darwin",
+    readHostPower: () => ({ ...reading }),
+    readHostAsleepMs: () => reading.asleepMs,
+  });
+  let client: RpcClient | undefined;
+  t.after(async () => {
+    client?.close();
+    await daemon.shutdown({ preserveRuntimes: false });
+    rig.cleanup();
+    rmSync(root, { recursive: true, force: true });
+    process.env.TMPDIR = BASE_TMP;
+  });
+  await daemon.start();
+  client = await RpcClient.connect(daemon.cfg.socketPath, 5_000);
+
+  const bee = await client.request<SpawnResult>("spawn", { name: "jitter-bee", agent: "codex", cwd: root });
+  await waitFor(async () => (await client.request<ViewResult>("view", { beeId: bee.beeId })).runtime?.state === "idle", "bee idle", 15_000);
+  await client.request<SendRpcResult>("send", { beeId: bee.beeId, body: "@sleep-fail-nowork", senderKind: "automation" });
+  await waitFor(async () => (await client.request<ViewResult>("view", { beeId: bee.beeId })).runtime?.state === "running", "turn running", 10_000);
+
+  reading = { capabilities: HOST_CAP_CPU | HOST_CAP_GRAPHICS | 0x0c, onBattery: true, asleepMs: 10_001 };
+  writeFileSync(failTrigger, "1");
+
+  const stopped = await waitFor(async () => {
+    const v = await client.request<ViewResult>("view", { beeId: bee.beeId });
+    return v.runtime?.state === "stopped" && v.view.turnStop ? v : null;
+  }, "stops with provider_error", 10_000);
+  await sleep(150);
+  assert.equal((await client.request<ViewResult>("view", { beeId: bee.beeId })).runtime?.generation, 1);
+  assert.equal(stopped.view.turnStop?.reason, "provider_error");
+  assert.deepEqual(daemonStore(daemon).listDarkWakeAndSleepMetaKeys(bee.beeId), []);
+});
+
+test("step SQL and native call cost: zero SQL when idle or on linux, zero full hostPower calls and one clock-only read per busy darwin step", () => {
+  for (const platform of ["linux", "darwin"] as const) {
+    const dir = mkdtempSync(join(BASE_TMP, `hb-step-cost-${platform}-`));
+    try {
+      const store = new CoreStore(join(dir, "hive.sqlite"));
+      let fullCalls = 0;
+      let clockCalls = 0;
+      const hostPower = new HostPowerMonitor({
+        platform,
+        ...(platform === "darwin" ? {
+          read: () => { fullCalls += 1; return { capabilities: HOST_CAP_CPU | HOST_CAP_GRAPHICS | 0x0c, onBattery: false, asleepMs: 5_000 }; },
+          readAsleepMs: () => { clockCalls += 1; return 5_000; },
+        } : {}),
+      });
+      const activities: Array<{ beeId: string; generation: number }> = [];
+      const driver: RuntimeDriver & { observeTurnActivity: () => Array<{ beeId: string; generation: number }> } = {
+        start() {},
+        stop() { return { hadProcess: false }; },
+        deliver() { return { accepted: true }; },
+        interrupt() { return { interrupted: false, reason: "idle" }; },
+        hasProcess() { return true; },
+        observe() { return []; },
+        observeTurnActivity() { return activities.splice(0); },
+        snapshotLive() { return []; },
+      };
+      const core = new DaemonCore({
+        store,
+        driver,
+        hostPower,
+        now: Date.now,
+        log: () => {},
+        policy: { bootHangTimeoutSteps: 60_000, commandsPerStep: 8, idleWindowSteps: null, i1DeadlineSteps: null },
+      });
+      const beeIds: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        const id = `bee-${i}`;
+        store.createBee({ id, name: id, agent: "codex", substrate: "hsr", cwd: dir });
+        store.updateRuntimeState(id, 1, "running", { pid: 1000 + i, pidStartedAt: Date.now() });
+        store.updateRuntimeState(id, 1, "idle");
+        beeIds.push(id);
+      }
+      core.step();
+
+      let sqlCount = 0;
+      const rawStore = store as unknown as { stmt: (sql: string) => Record<string, unknown> };
+      const origStmt = rawStore.stmt.bind(store);
+      rawStore.stmt = (sql: string) => {
+        const s = origStmt(sql);
+        return new Proxy(s, {
+          get(target, prop) {
+            if (prop === "all" || prop === "get" || prop === "run") {
+              return (...args: unknown[]) => {
+                sqlCount += 1;
+                return (target[prop] as (...a: unknown[]) => unknown)(...args);
+              };
+            }
+            const v = target[prop as string];
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+      };
+
+      sqlCount = 0;
+      fullCalls = 0;
+      clockCalls = 0;
+      core.step();
+      assert.equal(sqlCount, 0, `${platform} idle step executes zero SQL`);
+      assert.equal(fullCalls, 0, `${platform} idle step executes zero full hostPower calls`);
+      assert.equal(clockCalls, 0, `${platform} idle step executes zero clock-only calls`);
+
+      sqlCount = 0;
+      fullCalls = 0;
+      clockCalls = 0;
+      for (const id of beeIds) activities.push({ beeId: id, generation: 1 });
+      core.step();
+      assert.equal(sqlCount, 0, `${platform} busy activity step executes zero SQL`);
+      assert.equal(fullCalls, 0, `${platform} busy activity step executes zero full hostPower calls`);
+      assert.equal(clockCalls, platform === "darwin" ? 1 : 0, `${platform} busy activity step executes at most one clock-only call`);
+
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

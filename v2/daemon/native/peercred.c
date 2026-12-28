@@ -144,31 +144,33 @@ static napi_value process_inspect(napi_env e,napi_callback_info info) {
   number(e,o,"pid",b.pid); number(e,o,"uid",b.uid); number(e,o,"ppid",b.ppid); number(e,o,"pgid",b.pgid); number(e,o,"startedAtMs",b.started); number(e,o,"waitStatus",b.wait_status); return o;
 }
 static napi_value host_power(napi_env e,napi_callback_info info) {
-  (void)info;
 #ifdef __APPLE__
-  napi_value o,b;
+  size_t argc=1; napi_value arg,o,b; bool clock_only=false;
+  if(napi_get_cb_info(e,info,&argc,&arg,NULL,NULL)==napi_ok&&argc>=1) napi_get_value_bool(e,arg,&clock_only);
   napi_create_object(e,&o);
   napi_set_named_property(e,o,"capabilities",js_null(e));
   napi_set_named_property(e,o,"onBattery",js_null(e));
   napi_set_named_property(e,o,"asleepMs",js_null(e));
-  io_service_t root=IOServiceGetMatchingService(0,IOServiceMatching("IOPMrootDomain"));
-  if(root) {
-    CFTypeRef prop=IORegistryEntryCreateCFProperty(root,CFSTR("System Capabilities"),kCFAllocatorDefault,0);
-    int32_t caps=0;
-    if(prop&&CFGetTypeID(prop)==CFNumberGetTypeID()&&CFNumberGetValue((CFNumberRef)prop,kCFNumberSInt32Type,&caps)) {
-      number(e,o,"capabilities",(double)(uint32_t)caps);
+  if(!clock_only) {
+    io_service_t root=IOServiceGetMatchingService(0,IOServiceMatching("IOPMrootDomain"));
+    if(root) {
+      CFTypeRef prop=IORegistryEntryCreateCFProperty(root,CFSTR("System Capabilities"),kCFAllocatorDefault,0);
+      int32_t caps=0;
+      if(prop&&CFGetTypeID(prop)==CFNumberGetTypeID()&&CFNumberGetValue((CFNumberRef)prop,kCFNumberSInt32Type,&caps)) {
+        number(e,o,"capabilities",(double)(uint32_t)caps);
+      }
+      if(prop) CFRelease(prop);
+      IOObjectRelease(root);
     }
-    if(prop) CFRelease(prop);
-    IOObjectRelease(root);
-  }
-  CFTypeRef ps=IOPSCopyPowerSourcesInfo();
-  if(ps) {
-    CFStringRef src=IOPSGetProvidingPowerSourceType(ps);
-    if(src) {
-      napi_get_boolean(e,CFEqual(src,CFSTR(kIOPSBatteryPowerValue)),&b);
-      napi_set_named_property(e,o,"onBattery",b);
+    CFTypeRef ps=IOPSCopyPowerSourcesInfo();
+    if(ps) {
+      CFStringRef src=IOPSGetProvidingPowerSourceType(ps);
+      if(src) {
+        napi_get_boolean(e,CFEqual(src,CFSTR(kIOPSBatteryPowerValue)),&b);
+        napi_set_named_property(e,o,"onBattery",b);
+      }
+      CFRelease(ps);
     }
-    CFRelease(ps);
   }
   mach_timebase_info_data_t tb;
   uint64_t cont=mach_continuous_time();
@@ -180,6 +182,7 @@ static napi_value host_power(napi_env e,napi_callback_info info) {
   }
   return o;
 #else
+  (void)info;
   return js_null(e);
 #endif
 }

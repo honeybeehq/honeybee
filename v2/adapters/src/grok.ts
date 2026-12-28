@@ -28,7 +28,6 @@
 import {
   bootedToIdle,
   isAuthNeededMessage,
-  isConnectionLossMessage,
   isResourceBlockedMessage,
   parseJsonLine,
   successfulTurnClears,
@@ -216,10 +215,7 @@ export function grokAdapter(opts: GrokAdapterOptions): HarnessAdapter {
         const err = asObject(msg.error);
         const message = String(err?.message ?? "grok session/prompt failed");
         const signals = promptErrorSignals(err, "grok session/prompt failed");
-        const stop = signals.length === 0 && isConnectionLossMessage(message)
-          ? { reason: "provider_error" as const, stopReason: "connection_lost", detail: message.slice(0, 500) }
-          : undefined;
-        signals.push({ kind: "turn_ended", ...(stop ? { stop } : {}) });
+        signals.push({ kind: "turn_ended", ...(signals.length === 0 ? { errorDetail: message.slice(0, 500) } : {}) });
         return signals;
       }
       return [...successfulTurnClears(), { kind: "turn_ended" }];

@@ -2142,6 +2142,7 @@ export class RuntimeHost implements RuntimeDriver {
           ...(outcome.quiet !== undefined ? { endedQuiet: outcome.quiet } : {}),
           ...(lastMessage === null ? {} : { lastMessage }),
           ...(effectiveStop ? { stop: effectiveStop } : {}),
+          ...(signal.errorDetail ? { errorDetail: signal.errorDetail } : {}),
           ...(newlyFailed || p.threadFailed ? { threadFailed: true } : {}),
           ...(held ? { held } : {}),
           ...(sleepTurn ? { sleepTurn } : {}),
