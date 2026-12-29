@@ -90,7 +90,7 @@ A start is held while the Mac is in a dark wake on battery: the CPU capability i
 
 A turn counts as interrupted by sleep when it ends with an error that reads as connection loss (not 400/401/403/429, rate-limit, quota, auth or refusal text), or a running runtime exits as `crashed` with an exit detail that reads that way, and the Mac's asleep time grew by at least 1 s since the turn started or since its last observed activity. Codex, Claude, Grok, Kimi and Muse turn errors qualify; other harnesses qualify only through the crash exit.
 
-A Codex bee (an agent named `codex` or one using the codex adapter) is retried once, when all of these hold: the turn was watched from its start, no model output, reasoning, tool call or file change was seen, at least one message was delivered in it, and none of those messages has been retried already. The retry re-sends the same mail as new messages and waits for a full wake, and for the stopped runtime when the thread failed. A new message from the operator or a human cancels a waiting retry. The record of what was retried is cleared when a later turn ends without a connection-loss error. Every other case is left for the person: other harnesses, a turn that had started work, a re-adopted turn, or mail already retried.
+A Codex bee (an agent named `codex` or one using the codex adapter) is retried once, when all of these hold: the turn was watched from its start, no model output, reasoning, tool call or file change was seen, at least one message was delivered in it, and none of those messages has been retried already. The retry re-sends the same mail as new messages. It waits under the same hold rule as automated starts (so it goes out on AC power, on an unreadable power reading and after the 10 min release), and for the stopped runtime when the thread failed. The whole retry is held, even when the original mail was human; this is the one exception to "Not held: human chat" above. A new message from the operator or a human cancels a waiting retry. The record of what was retried is cleared whenever a turn ends with no retry pending: a clean turn, any other error, a connection-loss error with no sleep measured, or an interrupted turn that is left for the person (a crash exit that is not retried clears it too). Every other case is left for the person: other harnesses, a turn that had started work, a re-adopted turn, or mail already retried.
 
 ### In the bee view
 
@@ -98,7 +98,7 @@ A Codex bee (an agent named `codex` or one using the codex adapter) is retried o
 - `turnStop.reason: "sleep_interrupted"` with `stopReason`:
   - `sleep_retry_pending` ("Interrupted by Mac sleep; will retry after full wake"): a retry is queued.
   - `sleep` ("Stopped because the Mac went to sleep: <error>", cut to 500 characters): no retry.
-- `waitingForYou` is true for `sleep` once the bee is not working. For `sleep_retry_pending` it is false, and a bee that would otherwise show as waiting because it is idle or has unread output does not.
+- `waitingForYou` follows whether a retry is still pending, not `stopReason`. While one is pending, the interruption, idleness and unread output do not count as waiting for you; other reasons (`auth_needed`, a held runtime start, a stopped thread lock, a missing agy account, a held delivery confirmation) still do. With no retry pending, a `sleep_interrupted` stop counts once the bee is not working. That includes a `sleep_retry_pending` stop whose retry has been sent or cancelled by a new human message: it keeps that value until the next turn replaces it.
 
 ## skep
 
