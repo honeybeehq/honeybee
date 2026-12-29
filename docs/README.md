@@ -59,7 +59,7 @@ A send is attributed to its caller. A CLI send from inside a bee uses `HIVE_BEE_
 
 When Codex reports a bee's thread as `systemError`, or a turn fails and Codex says it will not retry, Honeybee records the failure in the bee view's `turnStop` (`reason: "provider_error"`, `stopReason: "systemError"` or `"failed"`, the error text in `detail`) and stops the runtime (`stopped_by_system`). The next message starts a new runtime generation that resumes the same thread.
 
-A failed turn that Codex does not mark as final records the same `turnStop` but leaves the runtime up. A turn failure recognised as a sign-in or usage-limit error raises the `auth_needed` or `resource_blocked` flag instead; `systemError` stops the runtime whatever caused it. A bee with a `provider_error` stop counts as waiting for you while it is not working.
+A failed turn that Codex does not mark as final records the same `turnStop` but leaves the runtime up. A turn failure recognised as a sign-in or usage-limit error raises the `auth_needed` or `resource_blocked` flag instead; `systemError` stops the runtime whatever caused it. A bee with a `provider_error` stop counts as waiting for you while it is not working. A connection-loss failure that follows a Mac sleep is recorded as `sleep_interrupted` instead of `provider_error` (see [Mac sleep](#mac-sleep-held-starts-and-interrupted-turns)); the runtime is still stopped for a `systemError`.
 
 ### Codex thread open elsewhere
 
@@ -73,6 +73,32 @@ The detail names the holder when Honeybee can find it. It looks at who has `<COD
 | `held by <app> (pid N) (<reason>; not ended automatically)` | The holder looks like an earlier runner of this bee, but Honeybee did not end it: the reason in parentheses is the failed status-file or identity check (for example `missing_birth`, `pid_reused`, `hive_dir_mismatch`), or a handover, move, handoff or thread operation in progress. Stop it by hand. |
 | `ended an earlier Honeybee runner that held the thread lock` | The holder was a verified live runner of an earlier generation of this bee, and Honeybee ended it (SIGTERM, then SIGKILL). |
 | `holding process could not be determined` | No holder was found, or the lock path could not be worked out. |
+
+## Mac sleep: held starts and interrupted turns
+
+Both behaviours exist only on macOS with the native power bridge loaded; elsewhere nothing is held and no turn is marked `sleep_interrupted`. There is no config key for either: the 15 s recheck, 10 min release and 1 s sleep threshold below are fixed.
+
+### Held automated starts
+
+A start is held while the Mac is in a dark wake on battery: the CPU capability is on, the graphics capability is off, and the Mac reports battery power. Any other reading, including an unreadable one, is not a hold.
+
+- **Held:** automated mail, meaning anything that is not human input. That covers automation, system and peer-bee mail and a parent's spawn prompt. It is held whatever its urgency, but only when no real turn is running. It blocks a wake or system revive only when every pending message is automated; if a human message is also pending, the start goes ahead and the automated mail waits behind it. While held, older undelivered copies of the same scheduled automation send with an identical body are cancelled and the newest is kept.
+- **Not held:** human chat, paired-phone input, answers to a question, and ordinary sends from the operator or a human. Mail to a bee that is mid-turn is not held either.
+- **Ends when:** the reading is no longer a dark wake on battery (full wake or AC power), or the bee has no automated mail left, or it is archived. The reading is rechecked every 15 s. If the Mac's asleep time has not grown by 1 s for 10 min the hold is released anyway, and stays released until a full-wake reading or fresh sleep.
+
+### Turns interrupted by sleep
+
+A turn counts as interrupted by sleep when it ends with an error that reads as connection loss (not 400/401/403/429, rate-limit, quota, auth or refusal text), or a running runtime exits as `crashed` with an exit detail that reads that way, and the Mac's asleep time grew by at least 1 s since the turn started or since its last observed activity. Codex, Claude, Grok, Kimi and Muse turn errors qualify; other harnesses qualify only through the crash exit.
+
+A Codex bee (an agent named `codex` or one using the codex adapter) is retried once, when all of these hold: the turn was watched from its start, no model output, reasoning, tool call or file change was seen, at least one message was delivered in it, and none of those messages has been retried already. The retry re-sends the same mail as new messages and waits for a full wake, and for the stopped runtime when the thread failed. A new message from the operator or a human cancels a waiting retry. The record of what was retried is cleared when a later turn ends without a connection-loss error. Every other case is left for the person: other harnesses, a turn that had started work, a re-adopted turn, or mail already retried.
+
+### In the bee view
+
+- `darkWakeHold`: `{ code: "mac_dark_wake", message, since, heldMessageIds }` while a start is held. For a waiting retry, `heldMessageIds` are the original messages. It does not change `waitingForYou`.
+- `turnStop.reason: "sleep_interrupted"` with `stopReason`:
+  - `sleep_retry_pending` ("Interrupted by Mac sleep; will retry after full wake"): a retry is queued.
+  - `sleep` ("Stopped because the Mac went to sleep: <error>", cut to 500 characters): no retry.
+- `waitingForYou` is true for `sleep` once the bee is not working. For `sleep_retry_pending` it is false, and a bee that would otherwise show as waiting because it is idle or has unread output does not.
 
 ## skep
 
